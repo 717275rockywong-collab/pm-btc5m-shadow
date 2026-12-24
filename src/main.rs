@@ -2,6 +2,7 @@ mod api;
 mod config;
 mod db;
 mod defense;
+mod engine;
 mod feeds;
 mod pricing;
 mod simulator;
@@ -29,11 +30,12 @@ async fn main() -> Result<()> {
 
     let state = AppState::new(cfg)?;
 
-    // Spawn read-only market data feeds & asynchronous raw JSONL recorder
+    // Spawn read-only market data feeds, recorder, and Plan B/C shadow orchestrator
     tokio::spawn(feeds::run_binance_feed(state.clone()));
     tokio::spawn(feeds::run_coinbase_feed(state.clone()));
     tokio::spawn(feeds::run_polymarket_poller(state.clone()));
     tokio::spawn(feeds::run_raw_recorder(state.clone()));
+    tokio::spawn(engine::run_shadow_orchestrator(state.clone()));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], state.cfg.port));
     let app = api::build_router(state);
