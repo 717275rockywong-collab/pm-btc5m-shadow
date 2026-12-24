@@ -1,4 +1,4 @@
-# Fly.io configuration for pm-btc5m-shadow (READ-ONLY Shadow Paper Trading)
+# Fly.io configuration for pm-btc5m-shadow (READ-ONLY Shadow Paper Trading v2 — TWAP60)
 # Create volume first: fly volumes create shadow_data --region hkg --size 1
 app = "pm-btc5m-shadow"
 primary_region = "hkg"
@@ -10,6 +10,12 @@ primary_region = "hkg"
   PORT = "8080"
   DATA_DIR = "/data"
   RUST_LOG = "info"
+  EWMA_LAMBDA = "0.96"
+  SIGMA_MIN = "0.000035"
+  ORACLE_NOISE_USD = "4.5"
+  BASE_EDGE = "0.02"
+  EST_SLIPPAGE_BASE = "0.003"
+  FEED_HEARTBEAT_TIMEOUT_MS = "5000"
 
 [mounts]
   source = "shadow_data"

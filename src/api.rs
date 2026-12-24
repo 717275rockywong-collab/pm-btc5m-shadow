@@ -1,7 +1,7 @@
 use crate::db::{
     self, build_launch_gates, compute_ledger_metrics, recent_events, recent_trades,
 };
-use crate::state::AppState;
+use crate::state::{AppState, EvalTelemetry};
 use axum::{
     extract::State,
     response::{Html, IntoResponse, Json},
@@ -14,15 +14,18 @@ use tower_http::cors::{Any, CorsLayer};
 #[derive(Serialize)]
 struct PaperSnapshotResponse {
     mode: &'static str,
+    strategy_version: &'static str,
     uptime_secs: u64,
     initial_bankroll: f64,
     calibration_version: String,
     feed_health: crate::state::FeedHealth,
     spot_mid: f64,
     spot_spread: f64,
+    basis_bn_cb: Option<f64>,
     sigma_ewma: f64,
     vol_quantile: f64,
     active_window: Option<WindowSummary>,
+    last_eval: Option<EvalTelemetry>,
     watchdog: crate::defense::HardWatchdog,
     gates: Vec<db::GateStatus>,
     all_gates_passed: bool,
@@ -48,6 +51,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "mode": "SHADOW_READ_ONLY",
+        "strategy_version": "plan-c-v2-twap60",
         "feed_status": fh.status,
     }))
 }
@@ -76,15 +80,18 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
 
     Json(PaperSnapshotResponse {
         mode: "SHADOW_READ_ONLY",
+        strategy_version: "plan-c-v2-twap60",
         uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
         initial_bankroll: initial,
         calibration_version: inner.calibration.version_id.clone(),
         feed_health,
         spot_mid: inner.last_spot_mid,
         spot_spread: inner.last_spot_spread,
+        basis_bn_cb: inner.ema_basis_bn_cb,
         sigma_ewma: inner.vol_tracker.current_sigma(),
         vol_quantile: inner.vol_tracker.current_quantile(),
         active_window,
+        last_eval: inner.last_eval.clone(),
         watchdog: inner.watchdog.clone(),
         gates,
         all_gates_passed,
@@ -125,11 +132,12 @@ async fn paper_html_handler() -> Html<&'static str> {
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
-      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C）</h1>
+      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v2 — TWAP60）</h1>
       <div class="muted" id="sub">載入中...</div>
     </div>
     <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>
   </div>
+  <div class="card" id="evalbox" style="font-size:13px;"></div>
   <div class="grid4" id="gates"></div>
   <div class="card">
     <h2 style="font-size:15px;">方案 B（純公式對照）vs 方案 C（軟封禁 + 硬熔斷）</h2>
@@ -151,7 +159,12 @@ async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
   document.getElementById('sub').textContent =
-    `BTC 現貨 $${d.spot_mid.toFixed(2)} | 行情狀態 ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'} | 校準 ${d.calibration_version}`;
+    `BTC USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'}`;
+  if(d.last_eval){
+    const e = d.last_eval;
+    document.getElementById('evalbox').textContent =
+      `[${e.window_id}] T=${e.time_remaining_s.toFixed(1)}s | K=$${e.strike_k.toFixed(2)} | E[TWAP60]=$${e.mu_twap.toFixed(2)} | T_eff=${e.t_eff_s.toFixed(1)}s | UP p=${(e.up_p_fair*100).toFixed(1)}% ask=${e.up_best_ask??'--'} ev=${e.up_ev!=null?(e.up_ev*100).toFixed(2)+'%':'--'} | DN p=${(e.dn_p_fair*100).toFixed(1)}% ask=${e.dn_best_ask??'--'} ev=${e.dn_ev!=null?(e.dn_ev*100).toFixed(2)+'%':'--'} | 狀態: ${e.status_reason}`;
+  }
   document.getElementById('gates').innerHTML = d.gates.map(g =>
     `<div class="card"><div class="muted">${g.label}</div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><strong style="font-size:20px;">${g.current_display}</strong><span class="badge ${g.passed?'pass':'fail'}">${g.passed?'PASS':'FAIL'}</span></div></div>`
   ).join('');

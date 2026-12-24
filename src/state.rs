@@ -6,6 +6,7 @@ use crate::simulator::BookLevel;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -46,6 +47,27 @@ pub struct FeedHealth {
     pub polymarket_age_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EvalTelemetry {
+    pub eval_ts: f64,
+    pub window_id: String,
+    pub time_remaining_s: f64,
+    pub spot_usd: f64,
+    pub basis_bn_cb: f64,
+    pub strike_k: f64,
+    pub mu_twap: f64,
+    pub t_eff_s: f64,
+    pub sigma_eff: f64,
+    pub vol_quantile: f64,
+    pub up_p_fair: f64,
+    pub up_best_ask: Option<f64>,
+    pub up_ev: Option<f64>,
+    pub dn_p_fair: f64,
+    pub dn_best_ask: Option<f64>,
+    pub dn_ev: Option<f64>,
+    pub status_reason: String,
+}
+
 pub struct InnerState {
     pub binance: Option<CexQuote>,
     pub coinbase: Option<CexQuote>,
@@ -58,7 +80,78 @@ pub struct InnerState {
     pub last_feed_healthy: bool,
     pub last_spot_mid: f64,
     pub last_spot_spread: f64,
+    pub ema_basis_bn_cb: Option<f64>,
+    /// 1-second sampled basis-neutral BTC/USD history (unix_sec, price)
+    pub price_history_1s: VecDeque<(i64, f64)>,
+    /// Seeded 1-minute Coinbase TWAP proxy keyed by minute start unix_sec
+    pub candle_twap_fallback: BTreeMap<i64, f64>,
+    pub last_eval: Option<EvalTelemetry>,
     pub started_at_ts: f64,
+}
+
+impl InnerState {
+    pub fn record_price_1s(&mut self, sec: i64, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        if let Some((last_sec, last_p)) = self.price_history_1s.back_mut() {
+            if *last_sec == sec {
+                *last_p = price;
+                return;
+            }
+        }
+        self.price_history_1s.push_back((sec, price));
+        while self.price_history_1s.len() > 1200 {
+            self.price_history_1s.pop_front();
+        }
+    }
+
+    /// Trailing 60s TWAP ending at `end_sec`: average of [end_sec - 59, end_sec].
+    /// Falls back to seeded Coinbase 1m candle average if engine started mid-window.
+    pub fn twap60_at(&self, end_sec: i64) -> Option<f64> {
+        let start = end_sec - 59;
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &(ts, p) in self.price_history_1s.iter().rev() {
+            if ts < start {
+                break;
+            }
+            if ts <= end_sec {
+                sum += p;
+                cnt += 1;
+            }
+        }
+        if cnt >= 25 {
+            return Some(sum / cnt as f64);
+        }
+        // Fallback: 1-minute candle covering [end_sec - 60, end_sec)
+        let minute_key = ((end_sec - 60) / 60) * 60;
+        self.candle_twap_fallback.get(&minute_key).copied()
+    }
+
+    /// Average of realized ticks inside the closing 60s TWAP window [close_sec - 60, now_sec].
+    pub fn twap_so_far(&self, close_sec: i64, now_sec: i64) -> Option<f64> {
+        let start = close_sec - 60;
+        if now_sec < start {
+            return None;
+        }
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &(ts, p) in self.price_history_1s.iter().rev() {
+            if ts < start {
+                break;
+            }
+            if ts <= now_sec {
+                sum += p;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            Some(sum / cnt as f64)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,7 +165,6 @@ impl AppState {
         let conn = init_db(&cfg.db_path())?;
         let mut bandit = BanditManager::new(cfg.base_edge);
 
-        // Restore persisted 6-bucket W_k state
         let saved = db::load_buckets(&conn)?;
         let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         if saved.is_empty() {
@@ -98,8 +190,8 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine started (READ-ONLY). Bankroll=${:.2}, Calibration={}",
-                cfg.initial_bankroll, calibration.version_id
+                "Shadow engine v2 (TWAP60) started (READ-ONLY). Bankroll=${:.2}, sigma_min={:.6}, base_edge={:.3}, oracle_noise=${:.2}",
+                cfg.initial_bankroll, cfg.sigma_min, cfg.base_edge, cfg.oracle_noise_usd
             ),
             None,
         );
@@ -118,6 +210,10 @@ impl AppState {
                 last_feed_healthy: false,
                 last_spot_mid: 0.0,
                 last_spot_spread: 0.0,
+                ema_basis_bn_cb: None,
+                price_history_1s: VecDeque::with_capacity(1200),
+                candle_twap_fallback: BTreeMap::new(),
+                last_eval: None,
                 started_at_ts: now_ts,
             })),
         })

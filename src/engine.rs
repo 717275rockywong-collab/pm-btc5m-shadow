@@ -1,8 +1,8 @@
 use crate::db;
 use crate::defense::{classify_attribution, classify_bucket, BucketState};
-use crate::pricing::{digital_d2, dynamic_taker_fee, kelly_stake_usd, net_ev, student_t_cdf};
+use crate::pricing::{dynamic_taker_fee, kelly_stake_usd, net_ev, twap60_fair_prob};
 use crate::simulator::{sample_latency_ms, walk_asks_for_fill, BookLevel};
-use crate::state::AppState;
+use crate::state::{AppState, EvalTelemetry};
 use rusqlite::params;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -16,9 +16,9 @@ fn now_sec() -> f64 {
 #[derive(Debug, Clone)]
 struct PendingSignal {
     trade_uid: String,
-    ledger_type: &'static str, // "plan_c" | "plan_b" | "probe"
+    ledger_type: &'static str,
     window_id: String,
-    direction: &'static str,   // "UP" | "DOWN"
+    direction: &'static str,
     bucket_id: String,
     bucket_state_at_sig: String,
     signal_ts: f64,
@@ -41,7 +41,6 @@ struct PendingSignal {
     latency_ms: u64,
 }
 
-/// Inserts a blocked/skipped signal record (e.g. SOFT_BAN or WATCHDOG) for B/C comparison metrics.
 fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &str, reason: &str) {
     let inner = state.inner.lock().unwrap();
     let _ = inner.db.execute(
@@ -91,7 +90,6 @@ fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &st
     );
 }
 
-/// Spawns delayed execution (150-250ms) and walks the latest Polymarket L2 ask book.
 fn spawn_delayed_fill(state: AppState, sig: PendingSignal) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(sig.latency_ms)).await;
@@ -197,13 +195,14 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
                 params![sig.trade_uid, fill_price, spot_at_fill, spread_at_fill, fill_ts],
             );
             info!(
-                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} ev={:.4} latency={}ms",
+                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} ev={:.4} latency={}ms",
                 sig.ledger_type,
                 sig.window_id,
                 sig.direction,
                 sig.bucket_id,
                 fill_price,
                 outcome.shares.unwrap_or(0.0),
+                sig.p_true,
                 outcome.ev_after_fill.unwrap_or(0.0),
                 sig.latency_ms
             );
@@ -216,7 +215,6 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     }
 }
 
-/// Computes +3s and +10s markouts for open filled trades.
 fn update_markouts(state: &AppState, ts: f64) {
     let inner = state.inner.lock().unwrap();
     let spot_now = inner.last_spot_mid;
@@ -258,7 +256,6 @@ fn update_markouts(state: &AppState, ts: f64) {
             continue;
         }
 
-        // Estimate current mid price for that direction from active book if matching
         let mid_now = inner
             .active_window
             .as_ref()
@@ -300,32 +297,39 @@ fn update_markouts(state: &AppState, ts: f64) {
     }
 }
 
-/// Settles closed 5-minute windows, attributes losses, updates Bandit W_k, and checks Hard Watchdog.
+/// Settles closed windows using official Polymarket Gamma TWAP60 outcome when available,
+/// falling back to local TWAP60(close_ts) >= TWAP60(open_ts) only after 15 minutes.
 fn settle_closed_windows(state: &AppState, ts: f64) {
     let initial = state.cfg.initial_bankroll;
     let mut inner = state.inner.lock().unwrap();
     let spot_now = inner.last_spot_mid;
-    if spot_now <= 0.0 {
-        return;
-    }
 
-    let closable: Vec<(String, f64)> = {
+    let closable: Vec<(String, f64, Option<f64>, Option<i64>)> = {
         let Ok(mut stmt) = inner.db.prepare(
-            "SELECT window_id, strike_k FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND strike_k IS NOT NULL",
+            "SELECT window_id, close_ts, strike_k, outcome FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND (outcome IS NOT NULL OR close_ts <= ?2)",
         ) else {
             return;
         };
-        stmt.query_map(params![ts], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok()
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
+        stmt.query_map(params![ts, ts - 900.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
     };
 
-    for (win_id, strike_k) in closable {
-        let outcome = if spot_now >= strike_k { 1i64 } else { 0i64 };
+    for (win_id, close_ts, maybe_k, maybe_official) in closable {
+        let (outcome, settle_source, settle_px) = if let Some(off) = maybe_official {
+            (off, "GAMMA_OFFICIAL", spot_now)
+        } else {
+            let tw_close = inner.twap60_at(close_ts.round() as i64).unwrap_or(spot_now);
+            let k = maybe_k.unwrap_or(tw_close);
+            (if tw_close >= k { 1i64 } else { 0i64 }, "LOCAL_TWAP60_FALLBACK", tw_close)
+        };
+
         let _ = inner.db.execute(
             "UPDATE market_windows SET settle_price=?1, outcome=?2, status='SETTLED', updated_at=?3 WHERE window_id=?4",
-            params![spot_now, outcome, ts, win_id],
+            params![settle_px, outcome, ts, win_id],
         );
 
         let trades: Vec<(String, String, String, String, f64, f64, f64, f64)> = {
@@ -447,18 +451,23 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             }
 
             info!(
-                "[SETTLED] {} {} {} won={} net_pnl=${:.2} attr={}",
-                ledger_type, win_id, dir, won, net_pnl, attribution
+                "[SETTLED] ({}) {} {} {} won={} net_pnl=${:.2} attr={}",
+                settle_source, ledger_type, win_id, dir, won, net_pnl, attribution
             );
         }
     }
 }
 
-/// Evaluates Late-Window pricing signals and schedules simulated fills for Plan B, Plan C, and Probe.
+/// Evaluates Late-Window TWAP60 structural pricing signals and records live EvalTelemetry.
 fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
     let ts = now_sec();
     let health = state.feed_health();
     if !health.all_healthy {
+        let mut inner = state.inner.lock().unwrap();
+        if let Some(ev) = inner.last_eval.as_mut() {
+            ev.eval_ts = ts;
+            ev.status_reason = format!("FEED_{}", health.status);
+        }
         return;
     }
 
@@ -499,164 +508,238 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
             return;
         }
 
-        let time_remaining_s = win.close_ts - ts;
-        if time_remaining_s <= 15.0 || time_remaining_s > cfg.window_max_secs || time_remaining_s < cfg.window_min_secs {
-            return;
-        }
-
+        let time_remaining_s = (win.close_ts - ts).max(0.0);
         let spot_mid = inner.last_spot_mid;
         let spot_spread = inner.last_spot_spread;
+        let basis_bn_cb = inner.ema_basis_bn_cb.unwrap_or(0.0);
         let sigma = inner.vol_tracker.current_sigma();
         let vol_q = inner.vol_tracker.current_quantile();
-        let d2 = digital_d2(spot_mid, strike_k, sigma, time_remaining_s);
-        let p_fair_up = student_t_cdf(d2, cfg.student_t_df);
+        let tw_so_far = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
+
+        // Always compute TWAP60 fair prob for live telemetry even outside [16, 90]s
+        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob(
+            spot_mid,
+            strike_k,
+            tw_so_far,
+            sigma,
+            time_remaining_s,
+            cfg.oracle_noise_usd,
+            cfg.student_t_df,
+        );
         let p_fair_down = 1.0 - p_fair_up;
 
-        let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
-        let bucket_snap = inner.bandit.buckets.get(&bucket_id).cloned();
-        let Some(bucket) = bucket_snap else {
-            return;
+        let up_best_ask = win.up_asks.first().map(|l| l.price);
+        let dn_best_ask = win.down_asks.first().map(|l| l.price);
+
+        let up_ev = up_best_ask.map(|ask| {
+            let p_true = inner.calibration.apply(p_fair_up);
+            let fee = dynamic_taker_fee(ask);
+            net_ev(p_true, ask, fee, cfg.est_slippage_base)
+        });
+        let dn_ev = dn_best_ask.map(|ask| {
+            let p_true = inner.calibration.apply(p_fair_down);
+            let fee = dynamic_taker_fee(ask);
+            net_ev(p_true, ask, fee, cfg.est_slippage_base)
+        });
+
+        let mut status_reason = if time_remaining_s <= 15.0 {
+            "NO_ENTRY_FINAL_15S".to_string()
+        } else if time_remaining_s > cfg.window_max_secs {
+            format!("WAITING_LATE_WINDOW ({:.0}s > {:.0}s)", time_remaining_s, cfg.window_max_secs)
+        } else if time_remaining_s < cfg.window_min_secs {
+            "NO_ENTRY_BELOW_MIN_SECS".to_string()
+        } else {
+            "SCANNING_PRICE_BAND".to_string()
         };
 
-        let candidates: [(&'static str, f64, Option<f64>); 2] = [
-            ("UP", p_fair_up, win.up_asks.first().map(|l| l.price)),
-            ("DOWN", p_fair_down, win.down_asks.first().map(|l| l.price)),
-        ];
+        let in_window = time_remaining_s > 15.0
+            && time_remaining_s <= cfg.window_max_secs
+            && time_remaining_s >= cfg.window_min_secs;
 
-        for (dir, p_fair, maybe_ask) in candidates {
-            let Some(best_ask) = maybe_ask else {
-                continue;
-            };
-            if best_ask < cfg.price_min || best_ask > cfg.price_max {
-                continue;
-            }
+        if in_window {
+            let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
+            if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
+                let candidates: [(&'static str, f64, Option<f64>); 2] = [
+                    ("UP", p_fair_up, up_best_ask),
+                    ("DOWN", p_fair_down, dn_best_ask),
+                ];
 
-            let p_true = inner.calibration.apply(p_fair);
-            let fee = dynamic_taker_fee(best_ask);
-            let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
-            if ev <= cfg.base_edge {
-                continue;
-            }
+                let mut any_in_band = false;
+                let mut any_triggered = false;
 
-            // 1. Control Ledger: Plan B (no soft-ban, no hard watchdog)
-            let key_b = format!("plan_b:{}:{}", win.window_id, dir);
-            if !evaluated_keys.contains(&key_b) {
-                evaluated_keys.insert(key_b);
-                let all_in_cost = best_ask + fee + cfg.est_slippage_base;
-                let (kf, notional) = kelly_stake_usd(
-                    bankroll_b,
-                    p_true,
-                    all_in_cost,
-                    cfg.kelly_multiplier,
-                    cfg.max_exposure_pct,
-                    1.0,
-                );
-                if notional >= 0.50 {
-                    signals_to_spawn.push(PendingSignal {
-                        trade_uid: format!("b-{}", Uuid::new_v4()),
-                        ledger_type: "plan_b",
-                        window_id: win.window_id.clone(),
-                        direction: dir,
-                        bucket_id: bucket_id.clone(),
-                        bucket_state_at_sig: bucket.state.as_str().to_string(),
-                        signal_ts: ts,
-                        time_remaining_s,
-                        spot_s_at_sig: spot_mid,
-                        cex_spread_at_sig: spot_spread,
-                        strike_k,
-                        sigma_ewma: sigma,
-                        vol_quantile: vol_q,
-                        d2,
-                        p_fair,
-                        p_true,
-                        best_ask_at_sig: best_ask,
-                        est_slippage: cfg.est_slippage_base,
-                        min_edge_used: cfg.base_edge,
-                        ev_at_sig: ev,
-                        kelly_fraction: kf,
-                        w_k_at_sig: bucket.w_k,
-                        target_notional_usd: notional,
-                        latency_ms: sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms),
-                    });
-                }
-            }
-
-            // 2. Main Ledger: Plan C (full Bandit soft-ban + Hard Watchdog)
-            let key_c = format!("plan_c:{}:{}", win.window_id, dir);
-            if !evaluated_keys.contains(&key_c) {
-                evaluated_keys.insert(key_c);
-                let min_edge_k = inner.bandit.effective_min_edge(bucket.w_k, bucket.state);
-                let throttle = inner.bandit.kelly_throttle_factor(&bucket_id);
-                let all_in_cost = best_ask + fee + cfg.est_slippage_base;
-
-                let base_sig = PendingSignal {
-                    trade_uid: format!("c-{}", Uuid::new_v4()),
-                    ledger_type: "plan_c",
-                    window_id: win.window_id.clone(),
-                    direction: dir,
-                    bucket_id: bucket_id.clone(),
-                    bucket_state_at_sig: bucket.state.as_str().to_string(),
-                    signal_ts: ts,
-                    time_remaining_s,
-                    spot_s_at_sig: spot_mid,
-                    cex_spread_at_sig: spot_spread,
-                    strike_k,
-                    sigma_ewma: sigma,
-                    vol_quantile: vol_q,
-                    d2,
-                    p_fair,
-                    p_true,
-                    best_ask_at_sig: best_ask,
-                    est_slippage: cfg.est_slippage_base,
-                    min_edge_used: min_edge_k,
-                    ev_at_sig: ev,
-                    kelly_fraction: 0.0,
-                    w_k_at_sig: bucket.w_k,
-                    target_notional_usd: 0.0,
-                    latency_ms: sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms),
-                };
-
-                if inner.watchdog.kill_switch_active {
-                    let reason = inner
-                        .watchdog
-                        .trigger_reason
-                        .clone()
-                        .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
-                    blocked_to_record.push((base_sig.clone(), "BLOCKED_WATCHDOG", reason));
-                    let mut probe_sig = base_sig;
-                    probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                    probe_sig.ledger_type = "probe";
-                    probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
-                    signals_to_spawn.push(probe_sig);
-                } else if bucket.state == BucketState::SOFT_BAN {
-                    blocked_to_record.push((
-                        base_sig.clone(),
-                        "MISSED_SLIPPAGE",
-                        "SOFT_BAN_BLOCKED".to_string(),
-                    ));
-                    let mut probe_sig = base_sig;
-                    probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                    probe_sig.ledger_type = "probe";
-                    probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
-                    signals_to_spawn.push(probe_sig);
-                } else if ev > min_edge_k {
-                    let (kf, notional) = kelly_stake_usd(
-                        bankroll_c,
-                        p_true,
-                        all_in_cost,
-                        cfg.kelly_multiplier,
-                        cfg.max_exposure_pct,
-                        throttle,
-                    );
-                    if notional >= 0.50 {
-                        let mut sig = base_sig;
-                        sig.kelly_fraction = kf;
-                        sig.target_notional_usd = notional;
-                        signals_to_spawn.push(sig);
+                for (dir, p_fair, maybe_ask) in candidates {
+                    let Some(best_ask) = maybe_ask else {
+                        continue;
+                    };
+                    if best_ask < cfg.price_min || best_ask > cfg.price_max {
+                        continue;
                     }
+                    any_in_band = true;
+
+                    let p_true = inner.calibration.apply(p_fair);
+                    let fee = dynamic_taker_fee(best_ask);
+                    let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
+                    if ev <= cfg.base_edge {
+                        status_reason = format!(
+                            "{}_ASK_{:.2}_EV_{:+.3}_BELOW_EDGE_{:.3}",
+                            dir, best_ask, ev, cfg.base_edge
+                        );
+                        continue;
+                    }
+                    any_triggered = true;
+                    status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
+
+                    // 1. Control Ledger: Plan B
+                    let key_b = format!("plan_b:{}:{}", win.window_id, dir);
+                    if !evaluated_keys.contains(&key_b) {
+                        evaluated_keys.insert(key_b);
+                        let all_in_cost = best_ask + fee + cfg.est_slippage_base;
+                        let (kf, notional) = kelly_stake_usd(
+                            bankroll_b,
+                            p_true,
+                            all_in_cost,
+                            cfg.kelly_multiplier,
+                            cfg.max_exposure_pct,
+                            1.0,
+                        );
+                        if notional >= 0.50 {
+                            signals_to_spawn.push(PendingSignal {
+                                trade_uid: format!("b-{}", Uuid::new_v4()),
+                                ledger_type: "plan_b",
+                                window_id: win.window_id.clone(),
+                                direction: dir,
+                                bucket_id: bucket_id.clone(),
+                                bucket_state_at_sig: bucket.state.as_str().to_string(),
+                                signal_ts: ts,
+                                time_remaining_s,
+                                spot_s_at_sig: spot_mid,
+                                cex_spread_at_sig: spot_spread,
+                                strike_k,
+                                sigma_ewma: sigma,
+                                vol_quantile: vol_q,
+                                d2,
+                                p_fair,
+                                p_true,
+                                best_ask_at_sig: best_ask,
+                                est_slippage: cfg.est_slippage_base,
+                                min_edge_used: cfg.base_edge,
+                                ev_at_sig: ev,
+                                kelly_fraction: kf,
+                                w_k_at_sig: bucket.w_k,
+                                target_notional_usd: notional,
+                                latency_ms: sample_latency_ms(
+                                    cfg.latency_min_ms,
+                                    cfg.latency_max_ms,
+                                ),
+                            });
+                        }
+                    }
+
+                    // 2. Main Ledger: Plan C
+                    let key_c = format!("plan_c:{}:{}", win.window_id, dir);
+                    if !evaluated_keys.contains(&key_c) {
+                        evaluated_keys.insert(key_c);
+                        let min_edge_k = inner.bandit.effective_min_edge(bucket.w_k, bucket.state);
+                        let throttle = inner.bandit.kelly_throttle_factor(&bucket_id);
+                        let all_in_cost = best_ask + fee + cfg.est_slippage_base;
+
+                        let base_sig = PendingSignal {
+                            trade_uid: format!("c-{}", Uuid::new_v4()),
+                            ledger_type: "plan_c",
+                            window_id: win.window_id.clone(),
+                            direction: dir,
+                            bucket_id: bucket_id.clone(),
+                            bucket_state_at_sig: bucket.state.as_str().to_string(),
+                            signal_ts: ts,
+                            time_remaining_s,
+                            spot_s_at_sig: spot_mid,
+                            cex_spread_at_sig: spot_spread,
+                            strike_k,
+                            sigma_ewma: sigma,
+                            vol_quantile: vol_q,
+                            d2,
+                            p_fair,
+                            p_true,
+                            best_ask_at_sig: best_ask,
+                            est_slippage: cfg.est_slippage_base,
+                            min_edge_used: min_edge_k,
+                            ev_at_sig: ev,
+                            kelly_fraction: 0.0,
+                            w_k_at_sig: bucket.w_k,
+                            target_notional_usd: 0.0,
+                            latency_ms: sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms),
+                        };
+
+                        if inner.watchdog.kill_switch_active {
+                            let reason = inner
+                                .watchdog
+                                .trigger_reason
+                                .clone()
+                                .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
+                            blocked_to_record.push((base_sig.clone(), "BLOCKED_WATCHDOG", reason));
+                            let mut probe_sig = base_sig;
+                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                            probe_sig.ledger_type = "probe";
+                            probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
+                            signals_to_spawn.push(probe_sig);
+                        } else if bucket.state == BucketState::SOFT_BAN {
+                            blocked_to_record.push((
+                                base_sig.clone(),
+                                "MISSED_SLIPPAGE",
+                                "SOFT_BAN_BLOCKED".to_string(),
+                            ));
+                            let mut probe_sig = base_sig;
+                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                            probe_sig.ledger_type = "probe";
+                            probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
+                            signals_to_spawn.push(probe_sig);
+                        } else if ev > min_edge_k {
+                            let (kf, notional) = kelly_stake_usd(
+                                bankroll_c,
+                                p_true,
+                                all_in_cost,
+                                cfg.kelly_multiplier,
+                                cfg.max_exposure_pct,
+                                throttle,
+                            );
+                            if notional >= 0.50 {
+                                let mut sig = base_sig;
+                                sig.kelly_fraction = kf;
+                                sig.target_notional_usd = notional;
+                                signals_to_spawn.push(sig);
+                            }
+                        }
+                    }
+                }
+
+                if !any_in_band && !any_triggered {
+                    status_reason = format!(
+                        "ASK_OUT_OF_BAND (UP={:?}, DN={:?})",
+                        up_best_ask, dn_best_ask
+                    );
                 }
             }
         }
+
+        inner.last_eval = Some(EvalTelemetry {
+            eval_ts: ts,
+            window_id: win.window_id,
+            time_remaining_s,
+            spot_usd: spot_mid,
+            basis_bn_cb,
+            strike_k,
+            mu_twap,
+            t_eff_s,
+            sigma_eff: sigma,
+            vol_quantile: vol_q,
+            up_p_fair: p_fair_up,
+            up_best_ask,
+            up_ev,
+            dn_p_fair: p_fair_down,
+            dn_best_ask,
+            dn_ev,
+            status_reason,
+        });
     }
 
     for (sig, status, reason) in blocked_to_record {
@@ -668,9 +751,8 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
     }
 }
 
-/// Main background orchestrator loop for Plan B / C shadow execution, Markout tracking, and window settlement.
 pub async fn run_shadow_orchestrator(state: AppState) {
-    info!("Shadow orchestrator loop started (eval=500ms, Late-Window 16–90s)");
+    info!("Shadow orchestrator v2 (TWAP60) started (eval=500ms, Late-Window 16–90s)");
     let mut evaluated_keys: HashSet<String> = HashSet::new();
     let mut tick_count: u64 = 0;
 

@@ -42,59 +42,119 @@ impl CalibrationModel {
     }
 }
 
-/// EWMA ultra-short-term volatility tracker with rolling quantile estimation.
+/// 1-second grid EWMA + 10m realized volatility blender with empirical quantile tracking.
+/// Blending eliminates both tick-level bid-ask bounce noise and single-second calm-spell collapse.
 #[derive(Debug, Clone)]
 pub struct EwmaVolTracker {
     lambda: f64,
     sigma_min: f64,
-    var: f64,
-    last_price: Option<f64>,
-    last_ts: Option<f64>,
-    history: VecDeque<f64>,
+    ewma_var: f64,
+    last_bar_sec: Option<i64>,
+    last_bar_price: Option<f64>,
+    ret_sq_1s: VecDeque<f64>,   // rolling 600s of 1s log-return^2
+    history: VecDeque<f64>,     // rolling sigma history for quantile regime [0, 1]
     max_history: usize,
     pub updates: usize,
 }
 
 impl EwmaVolTracker {
     pub fn new(lambda: f64, sigma_min: f64) -> Self {
+        let init_sigma = 0.00008_f64.max(sigma_min);
         Self {
             lambda,
             sigma_min,
-            var: sigma_min * sigma_min,
-            last_price: None,
-            last_ts: None,
-            history: VecDeque::with_capacity(600),
-            max_history: 600,
+            ewma_var: init_sigma * init_sigma,
+            last_bar_sec: None,
+            last_bar_price: None,
+            ret_sq_1s: VecDeque::with_capacity(600),
+            history: VecDeque::with_capacity(900),
+            max_history: 900,
             updates: 0,
         }
     }
 
-    /// Updates EWMA variance normalized per second (using log return^2 / dt).
-    pub fn update(&mut self, price: f64, ts_sec: f64) {
-        if price <= 0.0 {
+    /// Seeds volatility and quantile distribution from historical 1-minute close prices
+    /// (oldest -> newest) so the engine has realistic vol regimes from second 0.
+    pub fn seed_from_1m_closes(&mut self, closes: &[f64]) {
+        let floor_var = self.sigma_min * self.sigma_min;
+        let mut vars_per_sec = Vec::new();
+        for w in closes.windows(2) {
+            if w[0] > 0.0 && w[1] > 0.0 {
+                let r = (w[1] / w[0]).ln();
+                let v_sec = ((r * r) / 60.0).max(floor_var);
+                vars_per_sec.push(v_sec);
+            }
+        }
+        if vars_per_sec.is_empty() {
             return;
         }
-        if let (Some(prev_p), Some(prev_ts)) = (self.last_price, self.last_ts) {
-            let dt = (ts_sec - prev_ts).max(0.25);
-            let r = (price / prev_p).ln();
-            let inst_var_per_sec = (r * r) / dt;
-            let floor_var = self.sigma_min * self.sigma_min;
-            let next_var = self.lambda * self.var + (1.0 - self.lambda) * inst_var_per_sec;
-            self.var = next_var.max(floor_var);
-
-            let sigma = self.var.sqrt();
+        // Populate quantile history from rolling 5-minute windows
+        for i in 0..vars_per_sec.len() {
+            let start = i.saturating_sub(4);
+            let slice = &vars_per_sec[start..=i];
+            let avg_v = slice.iter().sum::<f64>() / slice.len() as f64;
+            let sig = avg_v.sqrt().max(self.sigma_min);
             if self.history.len() >= self.max_history {
                 self.history.pop_front();
             }
-            self.history.push_back(sigma);
+            self.history.push_back(sig);
+        }
+        // Set initial EWMA & 10m realized proxy from last 10 minutes
+        let recent_start = vars_per_sec.len().saturating_sub(10);
+        let recent = &vars_per_sec[recent_start..];
+        let avg_recent = (recent.iter().sum::<f64>() / recent.len() as f64).max(floor_var);
+        self.ewma_var = avg_recent;
+        for _ in 0..60 {
+            if self.ret_sq_1s.len() >= 600 {
+                self.ret_sq_1s.pop_front();
+            }
+            self.ret_sq_1s.push_back(avg_recent);
+        }
+        self.updates = self.updates.max(recent.len());
+    }
+
+    /// Updates once per 1-second bucket with basis-neutral USD composite spot price.
+    pub fn update_1s(&mut self, price: f64, sec: i64) {
+        if price <= 0.0 {
+            return;
+        }
+        if let (Some(prev_sec), Some(prev_p)) = (self.last_bar_sec, self.last_bar_price) {
+            if sec <= prev_sec {
+                self.last_bar_price = Some(price);
+                return;
+            }
+            let dt = (sec - prev_sec).clamp(1, 30) as f64;
+            let r = (price / prev_p).ln();
+            let var_per_sec = (r * r) / dt;
+            let floor_var = self.sigma_min * self.sigma_min;
+            let next_ewma = self.lambda * self.ewma_var + (1.0 - self.lambda) * var_per_sec;
+            self.ewma_var = next_ewma.max(floor_var);
+
+            if self.ret_sq_1s.len() >= 600 {
+                self.ret_sq_1s.pop_front();
+            }
+            self.ret_sq_1s.push_back(var_per_sec);
+
+            let sig = self.current_sigma();
+            if self.history.len() >= self.max_history {
+                self.history.pop_front();
+            }
+            self.history.push_back(sig);
             self.updates += 1;
         }
-        self.last_price = Some(price);
-        self.last_ts = Some(ts_sec);
+        self.last_bar_sec = Some(sec);
+        self.last_bar_price = Some(price);
     }
 
     pub fn current_sigma(&self) -> f64 {
-        self.var.sqrt().max(self.sigma_min)
+        let floor_var = self.sigma_min * self.sigma_min;
+        let realized_var = if self.ret_sq_1s.len() >= 20 {
+            self.ret_sq_1s.iter().sum::<f64>() / self.ret_sq_1s.len() as f64
+        } else {
+            self.ewma_var
+        };
+        let blended = (0.5 * self.ewma_var + 0.5 * realized_var).max(floor_var);
+        blended.sqrt()
     }
 
     /// Empirical quantile [0, 1] of current sigma within recent window history.
@@ -112,17 +172,52 @@ impl EwmaVolTracker {
     }
 }
 
-/// Digital option standardized distance:
-/// d2 = (ln(S_t / K) - (sigma^2 / 2) * T) / (sigma * sqrt(T))
-pub fn digital_d2(spot: f64, strike_k: f64, sigma_per_sqrt_sec: f64, time_remaining_s: f64) -> f64 {
-    let t = time_remaining_s.max(1e-6);
-    let sigma = sigma_per_sqrt_sec.max(1e-9);
-    let ln_moneyness = (spot / strike_k).ln();
-    let drift = 0.5 * sigma * sigma * t;
-    (ln_moneyness - drift) / (sigma * t.sqrt())
+/// Exact Polymarket 60-second TWAP Asian-option pricing using Student-t fat-tail CDF.
+/// Settlement is Up (1) iff TWAP60(close_ts) >= TWAP60(open_ts).
+///
+/// - When T <= 60s: alpha = (60 - T)/60 is already locked in as `twap_so_far`.
+///   Expected terminal TWAP: mu_twap = alpha * twap_so_far + (T/60) * spot.
+///   Integrated Brownian variance: T_eff = T^3 / (3 * 60^2).
+/// - When T > 60s: mu_twap = spot, T_eff = (T - 60) + 20.
+/// - Plus `oracle_noise_usd` variance term to model Chainlink TWAP60 vs Coinbase/Binance basis.
+///
+/// Returns (mu_twap, t_eff_s, d2, p_fair_up).
+pub fn twap60_fair_prob(
+    spot: f64,
+    strike_k: f64,
+    twap_so_far: Option<f64>,
+    sigma_per_sqrt_sec: f64,
+    time_remaining_s: f64,
+    oracle_noise_usd: f64,
+    df: f64,
+) -> (f64, f64, f64, f64) {
+    const W: f64 = 60.0;
+    let t = time_remaining_s.max(0.5);
+    let sigma = sigma_per_sqrt_sec.max(1e-7);
+
+    let (mu_twap, t_eff) = if t < W {
+        let elapsed = (W - t).clamp(0.0, W);
+        let realized = twap_so_far.unwrap_or(spot);
+        let mu = (elapsed / W) * realized + (t / W) * spot;
+        let te = (t * t * t) / (3.0 * W * W);
+        (mu, te)
+    } else {
+        (spot, (t - W) + (W / 3.0))
+    };
+
+    let oracle_var = if spot > 0.0 {
+        (oracle_noise_usd / spot).powi(2)
+    } else {
+        0.0
+    };
+    let var_total = (sigma * sigma * t_eff + oracle_var).max(1e-16);
+    let std_total = var_total.sqrt();
+    let d2 = ((mu_twap / strike_k).ln() - 0.5 * sigma * sigma * t_eff) / std_total;
+    let p_up = student_t_cdf(d2, df);
+    (mu_twap, t_eff, d2, p_up)
 }
 
-/// Dynamic Polymarket Taker Fee:
+/// Dynamic Polymarket Taker Fee (verified Nov 2026 schedule for BTC 5m/15m):
 /// Fee = 0.05 * P_mkt * (1 - P_mkt)
 pub fn dynamic_taker_fee(price: f64) -> f64 {
     let p = price.clamp(0.0, 1.0);
@@ -141,7 +236,7 @@ pub fn kelly_stake_usd(
     all_in_cost: f64,
     kelly_multiplier: f64,
     max_exposure_pct: f64,
-    w_k_throttle_factor: f64, // 1.0 for ALLOW, w_k^2 for THROTTLE
+    w_k_throttle_factor: f64,
 ) -> (f64, f64) {
     if all_in_cost <= 0.0 || all_in_cost >= 1.0 || p_true <= all_in_cost {
         return (0.0, 0.0);
@@ -153,7 +248,6 @@ pub fn kelly_stake_usd(
 }
 
 /// Student-t CDF F_{t, nu}(x) computed via regularized incomplete beta function.
-/// Exact for nu > 0, no external heavy dependencies.
 pub fn student_t_cdf(x: f64, df: f64) -> f64 {
     if x == 0.0 {
         return 0.5;
@@ -167,7 +261,6 @@ pub fn student_t_cdf(x: f64, df: f64) -> f64 {
     }
 }
 
-/// Lanczos approximation for ln(Gamma(z))
 fn ln_gamma(z: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.9999999999998099,
@@ -193,7 +286,6 @@ fn ln_gamma(z: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
 }
 
-/// Lentz continued fraction for regularized incomplete beta I_x(a, b)
 fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
@@ -229,7 +321,6 @@ fn beta_cf(x: f64, a: f64, b: f64) -> f64 {
         let m_f = m as f64;
         let m2 = 2.0 * m_f;
 
-        // Even step
         let aa = m_f * (b - m_f) * x / ((qam + m2) * (a + m2));
         d = 1.0 + aa * d;
         if d.abs() < FPMIN {
@@ -242,7 +333,6 @@ fn beta_cf(x: f64, a: f64, b: f64) -> f64 {
         d = 1.0 / d;
         h *= d * c;
 
-        // Odd step
         let aa = -(a + m_f) * (qab + m_f) * x / ((a + m2) * (qap + m2));
         d = 1.0 + aa * d;
         if d.abs() < FPMIN {
@@ -269,18 +359,27 @@ mod tests {
     #[test]
     fn student_t_cdf_symmetry_and_known_values() {
         assert!((student_t_cdf(0.0, 4.0) - 0.5).abs() < 1e-10);
-        // For df=4, t=2.131847 -> 0.95
         let p = student_t_cdf(2.131847, 4.0);
         assert!((p - 0.95).abs() < 1e-4, "expected ~0.95 got {p}");
         assert!((student_t_cdf(1.5, 4.0) + student_t_cdf(-1.5, 4.0) - 1.0).abs() < 1e-10);
     }
 
     #[test]
+    fn twap60_variance_reduction_inside_final_minute() {
+        let (_, t_eff_30, _, p_twap) = twap60_fair_prob(49060.0, 49000.0, Some(49050.0), 0.00010, 30.0, 4.5, 4.0);
+        assert!((t_eff_30 - 2.5).abs() < 1e-6);
+        assert!(p_twap > 0.95);
+
+        let (_, t_eff_75, _, _) = twap60_fair_prob(49060.0, 49000.0, None, 0.00010, 75.0, 4.5, 4.0);
+        assert!((t_eff_75 - 35.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn taker_fee_and_ev_math() {
         let fee = dynamic_taker_fee(0.85);
         assert!((fee - 0.05 * 0.85 * 0.15).abs() < 1e-12);
-        let ev = net_ev(0.90, 0.85, fee, 0.004);
-        assert!(ev > 0.035);
+        let ev = net_ev(0.90, 0.85, fee, 0.003);
+        assert!(ev > 0.038);
     }
 
     #[test]
