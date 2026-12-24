@@ -1,4 +1,4 @@
-# Fly.io configuration for pm-btc5m-shadow (READ-ONLY Shadow Paper Trading v2 — TWAP60)
+# Fly.io configuration for pm-btc5m-shadow (READ-ONLY Shadow Paper Trading v3 — TWAP60 Value)
 # Create volume first: fly volumes create shadow_data --region hkg --size 1
 app = "pm-btc5m-shadow"
 primary_region = "hkg"
@@ -10,11 +10,21 @@ primary_region = "hkg"
   PORT = "8080"
   DATA_DIR = "/data"
   RUST_LOG = "info"
+  WINDOW_MIN_SECS = "16"
+  WINDOW_MAX_SECS = "90"
+  PRICE_MIN = "0.15"
+  PRICE_MAX = "0.94"
   EWMA_LAMBDA = "0.96"
   SIGMA_MIN = "0.000035"
+  STUDENT_T_DF = "5.0"
   ORACLE_NOISE_USD = "4.5"
-  BASE_EDGE = "0.02"
-  EST_SLIPPAGE_BASE = "0.003"
+  BASE_EDGE = "0.03"
+  EST_SLIPPAGE_BASE = "0.004"
+  KELLY_MULTIPLIER = "0.18"
+  MAX_EXPOSURE_PCT = "0.04"
+  MAX_VALUE_EXPOSURE_PCT = "0.02"
+  WATCHDOG_MAX_DAILY_DRAWDOWN_PCT = "0.035"
+  WATCHDOG_MAX_CONSEC_LOSSES = "5"
   FEED_HEARTBEAT_TIMEOUT_MS = "5000"
 
 [mounts]

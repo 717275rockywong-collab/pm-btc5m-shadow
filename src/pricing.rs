@@ -154,7 +154,7 @@ impl EwmaVolTracker {
         } else {
             self.ewma_var
         };
-        let blended = (0.5 * self.ewma_var + 0.5 * realized_var).max(floor_var);
+        let blended = (0.30 * self.ewma_var + 0.70 * realized_var).max(floor_var);
         blended.sqrt()
     }
 

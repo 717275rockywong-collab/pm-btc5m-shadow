@@ -51,7 +51,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "mode": "SHADOW_READ_ONLY",
-        "strategy_version": "plan-c-v2-twap60",
+        "strategy_version": "plan-c-v3-twap60-value",
         "feed_status": fh.status,
     }))
 }
@@ -80,7 +80,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
 
     Json(PaperSnapshotResponse {
         mode: "SHADOW_READ_ONLY",
-        strategy_version: "plan-c-v2-twap60",
+        strategy_version: "plan-c-v3-twap60-value",
         uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
         initial_bankroll: initial,
         calibration_version: inner.calibration.version_id.clone(),

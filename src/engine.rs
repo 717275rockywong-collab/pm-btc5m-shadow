@@ -589,6 +589,13 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                     any_triggered = true;
                     status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
 
+                    // Conservative tiered cap: 2% max on mid/underdog plays (< $0.70), 4% on favorites (>= $0.70)
+                    let eff_cap = if best_ask < 0.70 {
+                        cfg.max_value_exposure_pct
+                    } else {
+                        cfg.max_exposure_pct
+                    };
+
                     // 1. Control Ledger: Plan B
                     let key_b = format!("plan_b:{}:{}", win.window_id, dir);
                     if !evaluated_keys.contains(&key_b) {
@@ -599,7 +606,7 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                             p_true,
                             all_in_cost,
                             cfg.kelly_multiplier,
-                            cfg.max_exposure_pct,
+                            eff_cap,
                             1.0,
                         );
                         if notional >= 0.50 {
@@ -699,7 +706,7 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                                 p_true,
                                 all_in_cost,
                                 cfg.kelly_multiplier,
-                                cfg.max_exposure_pct,
+                                eff_cap,
                                 throttle,
                             );
                             if notional >= 0.50 {
