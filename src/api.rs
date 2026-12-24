@@ -1,0 +1,193 @@
+use crate::db::{
+    self, build_launch_gates, compute_ledger_metrics, recent_events, recent_trades,
+};
+use crate::state::AppState;
+use axum::{
+    extract::State,
+    response::{Html, IntoResponse, Json},
+    routing::get,
+    Router,
+};
+use serde::Serialize;
+use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Serialize)]
+struct PaperSnapshotResponse {
+    mode: &'static str,
+    uptime_secs: u64,
+    initial_bankroll: f64,
+    calibration_version: String,
+    feed_health: crate::state::FeedHealth,
+    spot_mid: f64,
+    spot_spread: f64,
+    sigma_ewma: f64,
+    vol_quantile: f64,
+    active_window: Option<WindowSummary>,
+    watchdog: crate::defense::HardWatchdog,
+    gates: Vec<db::GateStatus>,
+    all_gates_passed: bool,
+    plan_c: db::LedgerMetrics,
+    plan_b: db::LedgerMetrics,
+    probe: db::LedgerMetrics,
+    buckets: Vec<crate::defense::BucketSnapshot>,
+    recent_trades: Vec<db::RecentTradeRow>,
+    recent_events: Vec<db::SystemEventRow>,
+}
+
+#[derive(Serialize)]
+struct WindowSummary {
+    window_id: String,
+    strike_k: Option<f64>,
+    time_remaining_s: f64,
+    up_best_ask: Option<f64>,
+    down_best_ask: Option<f64>,
+}
+
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let fh = state.feed_health();
+    Json(serde_json::json!({
+        "ok": true,
+        "mode": "SHADOW_READ_ONLY",
+        "feed_status": fh.status,
+    }))
+}
+
+async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let feed_health = state.feed_health();
+    let initial = state.cfg.initial_bankroll;
+
+    let inner = state.inner.lock().unwrap();
+    let plan_c = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
+    let plan_b = compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default();
+    let probe = compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default();
+    let gates = build_launch_gates(&plan_c, initial);
+    let all_gates_passed = gates.iter().all(|g| g.passed);
+    let buckets = inner.bandit.snapshot_sorted();
+    let trades = recent_trades(&inner.db, 20).unwrap_or_default();
+    let events = recent_events(&inner.db, 20).unwrap_or_default();
+    let active_window = inner.active_window.as_ref().map(|w| WindowSummary {
+        window_id: w.window_id.clone(),
+        strike_k: w.strike_k,
+        time_remaining_s: (w.close_ts - now_ts).max(0.0),
+        up_best_ask: w.up_asks.first().map(|l| l.price),
+        down_best_ask: w.down_asks.first().map(|l| l.price),
+    });
+
+    Json(PaperSnapshotResponse {
+        mode: "SHADOW_READ_ONLY",
+        uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
+        initial_bankroll: initial,
+        calibration_version: inner.calibration.version_id.clone(),
+        feed_health,
+        spot_mid: inner.last_spot_mid,
+        spot_spread: inner.last_spot_spread,
+        sigma_ewma: inner.vol_tracker.current_sigma(),
+        vol_quantile: inner.vol_tracker.current_quantile(),
+        active_window,
+        watchdog: inner.watchdog.clone(),
+        gates,
+        all_gates_passed,
+        plan_c,
+        plan_b,
+        probe,
+        buckets,
+        recent_trades: trades,
+        recent_events: events,
+    })
+}
+
+async fn paper_html_handler() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BTC 5m Shadow Paper Trading (/paper)</title>
+<style>
+  body { margin:0; padding:24px; background:#0B0D13; color:#fff; font-family:-apple-system,BlinkMacSystemFont,"Inter","Noto Sans TC",sans-serif; }
+  .wrap { max-width:1160px; margin:0 auto; display:grid; gap:16px; }
+  .card { background:#151822; border:1px solid rgba(255,255,255,.07); border-radius:16px; padding:18px; }
+  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  .pass { background:rgba(16,185,129,.16); color:#34D399; }
+  .fail { background:rgba(244,63,94,.16); color:#FB7185; }
+  .warn { background:rgba(245,158,11,.16); color:#FBBF24; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid rgba(255,255,255,.06); font-variant-numeric:tabular-nums; }
+  th { color:#8B92A5; font-weight:500; }
+  h1, h2 { margin:0 0 12px 0; }
+  .muted { color:#8B92A5; font-size:13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <div>
+      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C）</h1>
+      <div class="muted" id="sub">載入中...</div>
+    </div>
+    <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>
+  </div>
+  <div class="grid4" id="gates"></div>
+  <div class="card">
+    <h2 style="font-size:15px;">方案 B（純公式對照）vs 方案 C（軟封禁 + 硬熔斷）</h2>
+    <table>
+      <thead><tr><th>指標</th><th>方案 B</th><th>方案 C</th></tr></thead>
+      <tbody id="compare"></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2 style="font-size:15px;">6 狀態桶 Contextual Bandit 快照</h2>
+    <table>
+      <thead><tr><th>桶 ID</th><th>波動區間</th><th>時間段</th><th>W_k</th><th>燈號</th><th>Min_Edge_k</th><th>樣本 / 探針</th></tr></thead>
+      <tbody id="buckets"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+async function refresh(){
+  const r = await fetch('/paper.json');
+  const d = await r.json();
+  document.getElementById('sub').textContent =
+    `BTC 現貨 $${d.spot_mid.toFixed(2)} | 行情狀態 ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'} | 校準 ${d.calibration_version}`;
+  document.getElementById('gates').innerHTML = d.gates.map(g =>
+    `<div class="card"><div class="muted">${g.label}</div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><strong style="font-size:20px;">${g.current_display}</strong><span class="badge ${g.passed?'pass':'fail'}">${g.passed?'PASS':'FAIL'}</span></div></div>`
+  ).join('');
+  const rows = [
+    ['總成交筆數', d.plan_b.filled_trades, d.plan_c.filled_trades],
+    ['跳過率 (Skip Rate)', d.plan_b.skip_rate_pct.toFixed(1)+'%', d.plan_c.skip_rate_pct.toFixed(1)+'%'],
+    ['實際勝率 / 預測勝率', `${d.plan_b.actual_win_rate_pct.toFixed(1)}% / ${d.plan_b.avg_pred_prob_pct.toFixed(1)}%`, `${d.plan_c.actual_win_rate_pct.toFixed(1)}% / ${d.plan_c.avg_pred_prob_pct.toFixed(1)}%`],
+    ['校準誤差', d.plan_b.calibration_error_pct.toFixed(2)+'%', d.plan_c.calibration_error_pct.toFixed(2)+'%'],
+    ['逆向選擇中招率', d.plan_b.adverse_selection_rate_pct.toFixed(1)+'%', d.plan_c.adverse_selection_rate_pct.toFixed(1)+'%'],
+    ['攔截劣勢訊號', d.plan_b.blocked_by_bandit, d.plan_c.blocked_by_bandit],
+    ['累計淨利 (USD)', '$'+d.plan_b.net_pnl.toFixed(2), '$'+d.plan_c.net_pnl.toFixed(2)],
+    ['最大回撤 (USD)', '$'+d.plan_b.max_drawdown_usd.toFixed(2), '$'+d.plan_c.max_drawdown_usd.toFixed(2)],
+  ];
+  document.getElementById('compare').innerHTML = rows.map(x => `<tr><td>${x[0]}</td><td>${x[1]}</td><td>${x[2]}</td></tr>`).join('');
+  document.getElementById('buckets').innerHTML = d.buckets.map(b =>
+    `<tr><td>${b.bucket_id}</td><td>${b.vol_regime}</td><td>${b.time_regime}</td><td>${b.w_k.toFixed(2)}</td><td><span class="badge ${b.state==='ALLOW'?'pass':b.state==='THROTTLE'?'warn':'fail'}">${b.state}</span></td><td>${(b.min_edge_k*100).toFixed(2)}%</td><td>${b.sample_count} / ${b.probe_count}</td></tr>`
+  ).join('');
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>"#,
+    )
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/paper", get(paper_html_handler))
+        .route("/paper.json", get(paper_json_handler))
+        .layer(cors)
+        .with_state(state)
+}
