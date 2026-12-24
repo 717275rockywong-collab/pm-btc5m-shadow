@@ -142,17 +142,25 @@ pub async fn run_coinbase_feed(state: AppState) {
     }
 }
 
-fn parse_levels(arr: Option<&Vec<Value>>) -> Vec<BookLevel> {
+fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
     let mut out = Vec::new();
     if let Some(items) = arr {
-        for item in items.iter().take(15) {
+        for item in items {
             let p = item["price"].as_str().and_then(|s| s.parse::<f64>().ok());
             let s = item["size"].as_str().and_then(|s| s.parse::<f64>().ok());
             if let (Some(price), Some(size)) = (p, s) {
-                out.push(BookLevel { price, size });
+                if price > 0.0 && price < 1.0 && size > 0.0 {
+                    out.push(BookLevel { price, size });
+                }
             }
         }
     }
+    if sort_asc {
+        out.sort_by(|a, b| a.price.partial_cmp(&b.price).unwrap_or(std::cmp::Ordering::Equal));
+    } else {
+        out.sort_by(|a, b| b.price.partial_cmp(&a.price).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    out.truncate(25);
     out
 }
 
@@ -191,8 +199,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                             .await
                         {
                             if let Ok(b) = r.json::<Value>().await {
-                                up_asks = parse_levels(b["asks"].as_array());
-                                up_bids = parse_levels(b["bids"].as_array());
+                                up_asks = parse_levels(b["asks"].as_array(), true);
+                                up_bids = parse_levels(b["bids"].as_array(), false);
                             }
                         }
 
@@ -202,8 +210,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                             .await
                         {
                             if let Ok(b) = r.json::<Value>().await {
-                                down_asks = parse_levels(b["asks"].as_array());
-                                down_bids = parse_levels(b["bids"].as_array());
+                                down_asks = parse_levels(b["asks"].as_array(), true);
+                                down_bids = parse_levels(b["bids"].as_array(), false);
                             }
                         }
 
@@ -213,15 +221,16 @@ pub async fn run_polymarket_poller(state: AppState) {
                             .as_ref()
                             .map(|w| w.window_id != slug)
                             .unwrap_or(true);
+                        let both_ready = inner.binance.is_some() && inner.coinbase.is_some();
                         let strike_k = if is_new {
-                            if inner.last_spot_mid > 0.0 {
+                            if both_ready && inner.last_spot_mid > 0.0 {
                                 Some(inner.last_spot_mid)
                             } else {
                                 None
                             }
                         } else {
                             inner.active_window.as_ref().and_then(|w| w.strike_k).or_else(|| {
-                                if inner.last_spot_mid > 0.0 {
+                                if both_ready && inner.last_spot_mid > 0.0 {
                                     Some(inner.last_spot_mid)
                                 } else {
                                     None
