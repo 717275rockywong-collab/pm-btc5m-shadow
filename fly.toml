@@ -1,0 +1,21 @@
+# fly.toml app configuration file generated for pm-btc5m-shadow on 2026-12-24T00:15:06Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'pm-btc5m-shadow'
+primary_region = 'iad'
+
+[build]
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
+
+[[vm]]
+  memory = '256mb'
+  cpu_kind = 'shared'
+  cpus = 1
