@@ -114,13 +114,14 @@ impl EwmaVolTracker {
     }
 
     /// Updates once per 1-second bucket with basis-neutral USD composite spot price.
+    /// IMPORTANT: Never overwrite `last_bar_price` within the same second, otherwise
+    /// only the tiny millisecond gap across the second boundary gets measured.
     pub fn update_1s(&mut self, price: f64, sec: i64) {
         if price <= 0.0 {
             return;
         }
         if let (Some(prev_sec), Some(prev_p)) = (self.last_bar_sec, self.last_bar_price) {
             if sec <= prev_sec {
-                self.last_bar_price = Some(price);
                 return;
             }
             let dt = (sec - prev_sec).clamp(1, 30) as f64;
@@ -391,6 +392,20 @@ mod tests {
         let (f_throt, stake_throt) = kelly_stake_usd(200.0, 0.90, 0.85, 0.20, 0.04, 0.25);
         assert!(f_throt < f);
         assert!(stake_throt < stake);
+    }
+
+    #[test]
+    fn update_1s_preserves_full_second_return() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000035);
+        // Simulate intra-second drift from 50000 -> 50050 across 20 sub-second ticks
+        vt.update_1s(50000.0, 100);
+        for i in 1..20 {
+            vt.update_1s(50000.0 + i as f64 * 2.5, 100);
+        }
+        vt.update_1s(50050.0, 101);
+        // Full 1s move is 0.1% -> sigma must be far above SIGMA_MIN=0.000035
+        let sig = vt.current_sigma();
+        assert!(sig > 0.00018, "expected elevated sigma from 0.1%/1s jump, got {sig}");
     }
 
     #[test]
