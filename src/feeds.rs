@@ -109,7 +109,7 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
 
 /// Read-only Binance BTC/USDT bookTicker WebSocket feed (TCP_NODELAY + single-lock update).
 pub async fn run_binance_feed(state: AppState) {
-    let url = "wss://stream.binance.com:9443/ws/btcusdt@bookTicker";
+    let url = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker";
     loop {
         info!("Connecting read-only Binance WS (TCP_NODELAY): {}", url);
         match connect_async_with_config(url, None, true).await {
