@@ -1,7 +1,7 @@
 # Fly.io configuration for pm-btc5m-shadow (READ-ONLY Shadow Paper Trading v5 — Guard & Reset)
 # Create volume first: fly volumes create shadow_data --region hkg --size 1
 app = "pm-btc5m-shadow"
-primary_region = "hkg"
+primary_region = "fra"
 
 [build]
   dockerfile = "Dockerfile"
