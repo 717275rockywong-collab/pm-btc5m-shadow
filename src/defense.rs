@@ -135,7 +135,7 @@ impl BanditManager {
             "ADVERSE_SELECTION" => {
                 b.adverse_count += 1;
                 b.consecutive_pos_probes = 0;
-                -0.25
+                -0.20
             }
             "NORMAL_VARIANCE" => {
                 // Hard rule: never penalize normal variance
@@ -153,7 +153,7 @@ impl BanditManager {
                 if is_probe {
                     b.consecutive_pos_probes += 1;
                 }
-                0.08
+                0.10
             }
             _ => 0.0,
         };
@@ -366,10 +366,12 @@ mod tests {
 
     #[test]
     fn bandit_soft_ban_and_hysteresis_recovery() {
-        let mut bm = BanditManager::new(0.025);
-        // 3 adverse hits drop W_k from 1.0 -> 0.75 -> 0.50 -> 0.25 (SOFT_BAN)
+        let mut bm = BanditManager::new(0.03);
+        // 4 adverse hits drop W_k from 1.0 -> 0.80 -> 0.60 -> 0.40 -> 0.20 (SOFT_BAN)
         bm.apply_attribution("LOW_LATE", "ADVERSE_SELECTION", false);
         assert_eq!(bm.buckets["LOW_LATE"].state, BucketState::ALLOW);
+        bm.apply_attribution("LOW_LATE", "ADVERSE_SELECTION", false);
+        assert_eq!(bm.buckets["LOW_LATE"].state, BucketState::THROTTLE);
         bm.apply_attribution("LOW_LATE", "ADVERSE_SELECTION", false);
         assert_eq!(bm.buckets["LOW_LATE"].state, BucketState::THROTTLE);
         bm.apply_attribution("LOW_LATE", "ADVERSE_SELECTION", false);
@@ -381,11 +383,14 @@ mod tests {
         bm.apply_attribution("LOW_LATE", "NORMAL_VARIANCE", true);
         assert!((bm.buckets["LOW_LATE"].w_k - w_before).abs() < 1e-12);
 
-        // Recover via 5 clean probes (0.25 + 5*0.08 = 0.65 -> THROTTLE)
+        // Recover via 5 clean probes (0.20 + 5*0.10 = 0.70 >= 0.65 -> THROTTLE)
         for _ in 0..5 {
             bm.apply_attribution("LOW_LATE", "CLEAN_WIN", true);
         }
         assert_eq!(bm.buckets["LOW_LATE"].state, BucketState::THROTTLE);
+        // One more clean win recovers to ALLOW
+        bm.apply_attribution("LOW_LATE", "CLEAN_WIN", false);
+        assert_eq!(bm.buckets["LOW_LATE"].state, BucketState::ALLOW);
     }
 
     #[test]

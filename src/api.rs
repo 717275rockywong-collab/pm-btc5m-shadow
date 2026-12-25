@@ -1,7 +1,7 @@
 use crate::db::{
     self, build_launch_gates, compute_ledger_metrics, recent_events, recent_trades,
 };
-use crate::state::{AppState, EvalTelemetry};
+use crate::state::{AppState, EvalTelemetry, STRATEGY_VERSION};
 use axum::{
     extract::State,
     response::{Html, IntoResponse, Json},
@@ -15,6 +15,7 @@ use tower_http::cors::{Any, CorsLayer};
 struct PaperSnapshotResponse {
     mode: &'static str,
     strategy_version: &'static str,
+    ledger_epoch: String,
     uptime_secs: u64,
     initial_bankroll: f64,
     calibration_version: String,
@@ -51,7 +52,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "mode": "SHADOW_READ_ONLY",
-        "strategy_version": "plan-c-v4-twap60-ws-prior",
+        "strategy_version": STRATEGY_VERSION,
+        "ledger_epoch": state.cfg.ledger_epoch,
         "feed_status": fh.status,
     }))
 }
@@ -80,7 +82,8 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
 
     Json(PaperSnapshotResponse {
         mode: "SHADOW_READ_ONLY",
-        strategy_version: "plan-c-v4-twap60-ws-prior",
+        strategy_version: STRATEGY_VERSION,
+        ledger_epoch: state.cfg.ledger_epoch.clone(),
         uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
         initial_bankroll: initial,
         calibration_version: inner.calibration.version_id.clone(),
@@ -132,7 +135,7 @@ async fn paper_html_handler() -> Html<&'static str> {
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
-      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v2 — TWAP60）</h1>
+      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v5 — 校準防護版）</h1>
       <div class="muted" id="sub">載入中...</div>
     </div>
     <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>

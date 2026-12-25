@@ -712,8 +712,8 @@ fn evaluate_once(
                     }
                     any_in_band = true;
 
-                    // Tiered minimum edge: low-price value zone (< $0.50) demands higher edge margin
-                    let band_base_edge = if best_ask < 0.50 {
+                    // Tiered minimum edge: mid-price band (< $0.65) demands higher edge margin
+                    let band_base_edge = if best_ask < 0.65 {
                         cfg.value_min_edge
                     } else {
                         cfg.base_edge
@@ -731,7 +731,7 @@ fn evaluate_once(
                     any_triggered = true;
                     status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
 
-                    // Conservative tiered cap: 2% max on mid/underdog plays (< $0.70), 4% on favorites (>= $0.70)
+                    // Conservative tiered cap: 1% max on mid-band (< $0.70), 2% on favorites (>= $0.70)
                     let eff_cap = if best_ask < 0.70 {
                         cfg.max_value_exposure_pct
                     } else {
@@ -932,7 +932,7 @@ fn evaluate_once(
 }
 
 pub async fn run_shadow_orchestrator(state: AppState) {
-    info!("Shadow orchestrator v4 (TWAP60+WS+Prior) started (eval=500ms, Late-Window 16–90s)");
+    info!("Shadow orchestrator v5 (epoch={}, guard-reset) started (eval=500ms, Late-Window 16–90s)", state.cfg.ledger_epoch);
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
     let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();
     let mut tick_count: u64 = 0;

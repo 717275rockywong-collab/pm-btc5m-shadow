@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::db::{self, init_db};
+use crate::db::{self, init_db_with_epoch};
 use crate::defense::{BanditManager, HardWatchdog};
 use crate::pricing::{CalibrationModel, EwmaVolTracker};
 use crate::simulator::BookLevel;
@@ -8,6 +8,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+pub const STRATEGY_VERSION: &str = "plan-c-v5-guard-reset";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CexQuote {
@@ -182,7 +184,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: AppConfig) -> Result<Self> {
-        let conn = init_db(&cfg.db_path())?;
+        let (conn, archived_from) = init_db_with_epoch(
+            &cfg.db_path(),
+            &cfg.ledger_epoch,
+            STRATEGY_VERSION,
+            cfg.initial_bankroll,
+        )?;
         let mut bandit = BanditManager::new(cfg.base_edge);
 
         let saved = db::load_buckets(&conn)?;
@@ -192,7 +199,12 @@ impl AppState {
                 db::save_bucket(&conn, &b, now_ts)?;
             }
         } else {
-            for b in saved {
+            for mut b in saved {
+                // Enforce invariant: min_edge_k may never sit below configured base_edge
+                if b.min_edge_k < cfg.base_edge {
+                    b.min_edge_k = bandit.effective_min_edge(b.w_k, b.state);
+                    let _ = db::save_bucket(&conn, &b, now_ts);
+                }
                 bandit.buckets.insert(b.bucket_id.clone(), b);
             }
         }
@@ -229,18 +241,36 @@ impl AppState {
         );
         let vol_tracker = EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min);
 
+        if let Some(ref arch) = archived_from {
+            db::log_event(
+                &conn,
+                "LEDGER_EPOCH_RESET",
+                "INFO",
+                &format!(
+                    "Archived legacy DB -> {} | Reset ledgers & bankroll to ${:.2} (epoch={})",
+                    arch, cfg.initial_bankroll, cfg.ledger_epoch
+                ),
+                None,
+            );
+        }
+
         db::log_event(
             &conn,
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v4 (TWAP60+WS+Prior) started (READ-ONLY). Bankroll=${:.2}, oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, exact_strike={}",
+                "Shadow engine v5 (epoch={}) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, kelly={:.2}, cap={:.1}%/{:.1}%",
+                cfg.ledger_epoch,
                 plan_c_bankroll,
+                cfg.price_min,
+                cfg.price_max,
                 cfg.oracle_noise_bps,
                 cfg.base_edge,
                 cfg.value_min_edge,
                 cfg.market_prior_alpha,
-                cfg.require_exact_strike
+                cfg.kelly_multiplier,
+                cfg.max_exposure_pct * 100.0,
+                cfg.max_value_exposure_pct * 100.0
             ),
             None,
         );

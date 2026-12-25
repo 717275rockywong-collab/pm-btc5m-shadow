@@ -57,6 +57,108 @@ pub struct SystemEventRow {
     pub summary: String,
 }
 
+fn sanitize_epoch_label(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "legacy".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn read_meta_epoch(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM engine_meta WHERE key = 'ledger_epoch'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        r#"
+        INSERT INTO engine_meta (key, value, updated_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        "#,
+        params![key, value, chrono::Utc::now().timestamp_millis() as f64 / 1000.0],
+    )?;
+    Ok(())
+}
+
+/// Initializes SQLite schema and performs a safe, idempotent archive-and-reset when
+/// `engine_meta.ledger_epoch` is missing (legacy pre-v5 DB) or differs from `ledger_epoch`.
+/// Raw JSONL tick recordings under `raw/` are never touched.
+/// Returns `(connection, archived_db_path_if_reset)`.
+pub fn init_db_with_epoch(
+    db_path: &str,
+    ledger_epoch: &str,
+    strategy_version: &str,
+    initial_bankroll: f64,
+) -> Result<(Connection, Option<String>)> {
+    let path = Path::new(db_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut archived_from: Option<String> = None;
+    if path.exists() {
+        let existing_epoch = {
+            let existing_conn = Connection::open(db_path)?;
+            let ep = read_meta_epoch(&existing_conn);
+            if ep.as_deref() != Some(ledger_epoch) {
+                let _ = existing_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            ep
+        };
+
+        if existing_epoch.as_deref() != Some(ledger_epoch) {
+            let old_label = sanitize_epoch_label(existing_epoch.as_deref().unwrap_or("legacy"));
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("shadow");
+            let ts_ms = chrono::Utc::now().timestamp_millis();
+            let archive_name = format!("{}_archive_{}_{}.db", stem, old_label, ts_ms);
+            let archive_path = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(&archive_name),
+                _ => Path::new(&archive_name).to_path_buf(),
+            };
+            fs::rename(path, &archive_path)?;
+            let _ = fs::remove_file(format!("{}-wal", db_path));
+            let _ = fs::remove_file(format!("{}-shm", db_path));
+            archived_from = Some(archive_path.to_string_lossy().to_string());
+        }
+    }
+
+    let conn = init_db(db_path)?;
+    write_meta(&conn, "ledger_epoch", ledger_epoch)?;
+    write_meta(&conn, "strategy_version", strategy_version)?;
+    write_meta(&conn, "initial_bankroll", &format!("{:.2}", initial_bankroll))?;
+    if let Some(ref arch) = archived_from {
+        write_meta(&conn, "archived_from", arch)?;
+        write_meta(
+            &conn,
+            "reset_at_ts",
+            &format!("{:.3}", chrono::Utc::now().timestamp_millis() as f64 / 1000.0),
+        )?;
+    }
+
+    Ok((conn, archived_from))
+}
+
 pub fn init_db(db_path: &str) -> Result<Connection> {
     if let Some(parent) = Path::new(db_path).parent() {
         fs::create_dir_all(parent)?;
@@ -67,6 +169,12 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS engine_meta (
+            key             TEXT PRIMARY KEY,
+            value           TEXT NOT NULL,
+            updated_at      REAL NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS market_windows (
             window_id       TEXT PRIMARY KEY,
@@ -419,4 +527,91 @@ pub fn recent_events(conn: &Connection, limit: usize) -> Result<Vec<SystemEventR
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn epoch_reset_archives_legacy_db_and_is_idempotent() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pm_shadow_epoch_test_{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shadow.db");
+        let db_str = db_path.to_string_lossy().to_string();
+
+        // 1. Seed a legacy DB (no engine_meta) with a trade and poisoned SOFT_BAN bucket
+        {
+            let conn = Connection::open(&db_str).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, trade_uid TEXT, ledger_type TEXT, fill_status TEXT, won INTEGER, p_true REAL, net_pnl REAL, attribution TEXT, skip_reason TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_trades (trade_uid, ledger_type, fill_status, won, p_true, net_pnl, attribution) VALUES ('old-1', 'plan_c', 'FILLED', 0, 0.7, -4.45, 'ADVERSE_SELECTION')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 2. First boot under v5 epoch archives legacy DB and resets cleanly
+        let (conn_v5, archived) =
+            init_db_with_epoch(&db_str, "v5-20261225", "plan-c-v5-guard-reset", 200.0).unwrap();
+        let arch_path = archived.expect("expected legacy DB to be archived");
+        assert!(Path::new(&arch_path).exists());
+        let old_count: i64 = conn_v5
+            .query_row("SELECT COUNT(*) FROM paper_trades", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_count, 0);
+        let m = compute_ledger_metrics(&conn_v5, "plan_c", 200.0).unwrap();
+        assert!((m.bankroll - 200.0).abs() < 1e-9);
+        assert_eq!(m.settled_trades, 0);
+
+        // Confirm archived DB still retains old row
+        let arch_conn = Connection::open(&arch_path).unwrap();
+        let arch_count: i64 = arch_conn
+            .query_row("SELECT COUNT(*) FROM paper_trades", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(arch_count, 1);
+        drop(arch_conn);
+
+        // 3. Insert a v5 trade and re-open with SAME epoch -> must NOT wipe
+        conn_v5
+            .execute(
+                r#"
+                INSERT INTO paper_trades (
+                    trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
+                    signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
+                    sigma_ewma, vol_quantile, d2, p_fair, p_true, best_ask_at_sig, est_slippage,
+                    min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
+                    fill_status, created_at
+                ) VALUES (
+                    'v5-1', 'plan_c', 'w1', 'DOWN', 'LOW_LATE', 'ALLOW',
+                    1.0, 40.0, 49000.0, 0.1, 49010.0,
+                    0.0001, 0.4, 1.0, 0.8, 0.78, 0.72, 0.004,
+                    0.03, 0.04, 0.01, 1.0, 180.0,
+                    'FILLED', 1.0
+                )
+                "#,
+                [],
+            )
+            .unwrap();
+        drop(conn_v5);
+
+        let (conn_again, archived_again) =
+            init_db_with_epoch(&db_str, "v5-20261225", "plan-c-v5-guard-reset", 200.0).unwrap();
+        assert!(archived_again.is_none());
+        let kept_count: i64 = conn_again
+            .query_row("SELECT COUNT(*) FROM paper_trades", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept_count, 1);
+        drop(conn_again);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

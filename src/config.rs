@@ -6,6 +6,7 @@ use std::env;
 pub struct AppConfig {
     pub port: u16,
     pub initial_bankroll: f64,
+    pub ledger_epoch: String,
     pub data_dir: String,
     pub calibration_file: String,
 
@@ -15,14 +16,14 @@ pub struct AppConfig {
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v4 + variance-matched Student-t)
+    // Math pricing (TWAP60 v5 + variance-matched Student-t + stronger market prior)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
     pub oracle_noise_usd: f64,
     pub oracle_noise_bps: f64,
     pub base_edge: f64,
-    pub value_min_edge: f64, // Higher required edge in low-price band (< $0.50)
+    pub value_min_edge: f64, // Higher required edge in mid-price band (< $0.65)
     pub market_prior_alpha: f64, // Weight on model vs Polymarket midpoint [0.30, 1.0]
     pub vol_shock_ratio_max: f64, // Pause new entries when fast/10m sigma spikes above this ratio
     pub require_exact_strike: bool, // Fail-closed when strike_k came from OHLC/spot fallback
@@ -57,9 +58,16 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
 
 impl AppConfig {
     pub fn from_env() -> Result<Self> {
+        let ledger_epoch = env::var("LEDGER_EPOCH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "v5-20261225".to_string());
+
         let cfg = Self {
             port: env_parse("PORT", 8080),
             initial_bankroll: env_parse("SHADOW_INITIAL_BANKROLL", 200.0),
+            ledger_epoch,
             data_dir: env::var("DATA_DIR").unwrap_or_else(|_| "./data".to_string()),
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
@@ -67,8 +75,8 @@ impl AppConfig {
             // Hard no-entry zone T <= 15s preserved; scan Late-Window [16, 90]s
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
-            // v4 keeps value band [$0.15, $0.94] but requires higher edge (<$0.50) + market-prior shrinkage
-            price_min: env_parse("PRICE_MIN", 0.15),
+            // v5 excludes [$0.15, $0.54] underdog phantom-EV zone; trades [$0.55, $0.94]
+            price_min: env_parse("PRICE_MIN", 0.55),
             price_max: env_parse("PRICE_MAX", 0.94),
 
             // 1s EWMA (lambda=0.96) + fast defensive EWMA + 10m realized vol; variance-matched Student-t df=5.0
@@ -76,24 +84,25 @@ impl AppConfig {
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 1.2),
             base_edge: env_parse("BASE_EDGE", 0.03),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.70),
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.60),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
-            kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.18),
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.04),
-            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.02),
+            kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
+            // Single-trade cap 2% ($4 on $200) sits cleanly below 3.5% Watchdog ($7) & $8 launch gate
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.02),
+            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
 
             latency_min_ms: env_parse("LATENCY_MIN_MS", 150),
             latency_max_ms: env_parse("LATENCY_MAX_MS", 250),
 
             // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate)
             watchdog_max_daily_drawdown_pct: env_parse("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT", 0.035),
-            watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 5),
+            watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 4),
 
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
