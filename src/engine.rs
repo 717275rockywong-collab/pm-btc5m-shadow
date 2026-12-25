@@ -1,16 +1,28 @@
 use crate::db;
-use crate::defense::{classify_attribution, classify_bucket, BucketState};
-use crate::pricing::{dynamic_taker_fee, kelly_stake_usd, net_ev, twap60_fair_prob};
-use crate::simulator::{sample_latency_ms, walk_asks_for_fill, BookLevel};
+use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
+use crate::pricing::{
+    apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, net_ev,
+    twap60_fair_prob_with_basis,
+};
+use crate::simulator::{sample_latency_ms, walk_asks_for_fill_with_min_edge, BookLevel};
 use crate::state::{AppState, EvalTelemetry};
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 fn now_sec() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+fn book_mid_and_spread(bids: &[BookLevel], asks: &[BookLevel]) -> (Option<f64>, Option<f64>) {
+    match (bids.first(), asks.first()) {
+        (Some(b), Some(a)) if a.price >= b.price => {
+            (Some((b.price + a.price) * 0.5), Some(a.price - b.price))
+        }
+        _ => (None, None),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -99,18 +111,19 @@ fn spawn_delayed_fill(state: AppState, sig: PendingSignal) {
 
 fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let fill_ts = now_sec();
-    let price_max = state.cfg.price_max;
+    let cfg = &state.cfg;
+    let price_max = cfg.price_max;
 
-    let inner = state.inner.lock().unwrap();
-    let latest_asks: Vec<BookLevel> = inner
+    let mut inner = state.inner.lock().unwrap();
+    let (latest_asks, latest_bids, close_ts_opt) = inner
         .active_window
         .as_ref()
         .filter(|w| w.window_id == sig.window_id)
         .map(|w| {
             if sig.direction == "UP" {
-                w.up_asks.clone()
+                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
             } else {
-                w.down_asks.clone()
+                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
             }
         })
         .unwrap_or_default();
@@ -118,13 +131,59 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let spot_at_fill = inner.last_spot_mid;
     let spread_at_fill = inner.last_spot_spread;
 
-    let outcome = walk_asks_for_fill(
+    // Recompute fair probability & market-shrunk p_true post-latency so mid-flight spot
+    // reversals properly trigger MISSED_SLIPPAGE instead of filling at a stale edge.
+    let p_true_at_fill = if let Some(close_ts) = close_ts_opt {
+        let rem_s = (close_ts - fill_ts).max(0.5);
+        let sigma_now = inner.vol_tracker.current_sigma();
+        let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
+        let drift = inner.basis_drift_usd();
+        let (_, _, _, p_up_now) = twap60_fair_prob_with_basis(
+            spot_at_fill,
+            sig.strike_k,
+            tw_now,
+            sigma_now,
+            rem_s,
+            cfg.oracle_noise_usd,
+            cfg.oracle_noise_bps,
+            drift,
+            cfg.student_t_df,
+        );
+        let p_raw = if sig.direction == "UP" {
+            p_up_now
+        } else {
+            1.0 - p_up_now
+        };
+        let p_cal = inner.calibration.apply(p_raw);
+        let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
+        apply_market_prior_shrinkage(p_cal, mid_now, sp_now, cfg.market_prior_alpha)
+    } else {
+        sig.p_true
+    };
+
+    // Require at least half of the target edge (floor 0.5%) to survive latency & slippage
+    let min_fill_edge = (sig.min_edge_used * 0.5).max(0.005);
+    let outcome = walk_asks_for_fill_with_min_edge(
         &latest_asks,
         sig.target_notional_usd,
         sig.best_ask_at_sig,
-        sig.p_true,
+        p_true_at_fill,
         price_max,
+        min_fill_edge,
     );
+
+    // Release opposing-hedge reservation if the delayed fill missed
+    if outcome.status != "FILLED" && (sig.ledger_type == "plan_b" || sig.ledger_type == "plan_c") {
+        let win_key = format!("{}:{}", sig.ledger_type, sig.window_id);
+        if inner
+            .filled_window_dir
+            .get(&win_key)
+            .map(|d| d.as_str() == sig.direction)
+            .unwrap_or(false)
+        {
+            inner.filled_window_dir.remove(&win_key);
+        }
+    }
 
     let depth_json = serde_json::to_string(&latest_asks).unwrap_or_else(|_| "[]".to_string());
 
@@ -162,7 +221,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             sig.vol_quantile,
             sig.d2,
             sig.p_fair,
-            sig.p_true,
+            p_true_at_fill,
             sig.best_ask_at_sig,
             sig.est_slippage,
             sig.min_edge_used,
@@ -195,13 +254,14 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
                 params![sig.trade_uid, fill_price, spot_at_fill, spread_at_fill, fill_ts],
             );
             info!(
-                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} ev={:.4} latency={}ms",
+                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} (sig={:.3}) ev={:.4} latency={}ms",
                 sig.ledger_type,
                 sig.window_id,
                 sig.direction,
                 sig.bucket_id,
                 fill_price,
                 outcome.shares.unwrap_or(0.0),
+                p_true_at_fill,
                 sig.p_true,
                 outcome.ev_after_fill.unwrap_or(0.0),
                 sig.latency_ms
@@ -256,7 +316,8 @@ fn update_markouts(state: &AppState, ts: f64) {
             continue;
         }
 
-        let mid_now = inner
+        // Realizable exit price = best bid (never fabricate fill_price if the window rotated)
+        let Some(exit_px) = inner
             .active_window
             .as_ref()
             .filter(|w| w.window_id == win_id)
@@ -267,31 +328,32 @@ fn update_markouts(state: &AppState, ts: f64) {
                     (&w.down_bids, &w.down_asks)
                 };
                 match (bids.first(), asks.first()) {
-                    (Some(b), Some(a)) => Some((b.price + a.price) * 0.5),
-                    (None, Some(a)) => Some(a.price),
-                    (Some(b), None) => Some(b.price),
+                    (Some(b), _) => Some(b.price),
+                    (None, Some(a)) => Some((a.price - 0.01).max(0.0)),
                     _ => None,
                 }
             })
-            .unwrap_or(fill_price);
+        else {
+            continue;
+        };
 
         let adverse_spot_move = if dir == "UP" {
             spot_at_fill - spot_now
         } else {
             spot_now - spot_at_fill
         };
-        let markout = mid_now - fill_price;
+        let markout = exit_px - fill_price;
 
         if ts_3s.is_none() && age >= 3.0 {
             let _ = inner.db.execute(
                 "UPDATE markouts SET ts_3s=?1, mid_3s=?2, spot_3s=?3, markout_3s=?4, spot_move_3s=?5, updated_at=?1 WHERE trade_uid=?6",
-                params![ts, mid_now, spot_now, markout, adverse_spot_move, uid],
+                params![ts, exit_px, spot_now, markout, adverse_spot_move, uid],
             );
         }
         if ts_10s.is_none() && age >= 10.0 {
             let _ = inner.db.execute(
                 "UPDATE markouts SET ts_10s=?1, mid_10s=?2, spot_10s=?3, markout_10s=?4, spot_move_10s=?5, updated_at=?1 WHERE trade_uid=?6",
-                params![ts, mid_now, spot_now, markout, adverse_spot_move, uid],
+                params![ts, exit_px, spot_now, markout, adverse_spot_move, uid],
             );
         }
     }
@@ -324,7 +386,11 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
         } else {
             let tw_close = inner.twap60_at(close_ts.round() as i64).unwrap_or(spot_now);
             let k = maybe_k.unwrap_or(tw_close);
-            (if tw_close >= k { 1i64 } else { 0i64 }, "LOCAL_TWAP60_FALLBACK", tw_close)
+            (
+                if tw_close >= k { 1i64 } else { 0i64 },
+                "LOCAL_TWAP60_FALLBACK",
+                tw_close,
+            )
         };
 
         let _ = inner.db.execute(
@@ -332,10 +398,10 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             params![settle_px, outcome, ts, win_id],
         );
 
-        let trades: Vec<(String, String, String, String, f64, f64, f64, f64)> = {
+        let trades: Vec<(String, String, String, String, f64, f64, f64, f64, f64, f64)> = {
             let Ok(mut stmt) = inner.db.prepare(
                 r#"
-                SELECT trade_uid, ledger_type, direction, bucket_id, shares, notional_usd, taker_fee, ev_at_sig
+                SELECT trade_uid, ledger_type, direction, bucket_id, shares, notional_usd, taker_fee, ev_at_sig, spot_s_at_sig, sigma_ewma
                 FROM paper_trades
                 WHERE window_id = ?1 AND fill_status = 'FILLED' AND won IS NULL
                 "#,
@@ -352,6 +418,8 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
                 ))
             })
             .ok()
@@ -359,28 +427,63 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             .unwrap_or_default()
         };
 
-        for (uid, ledger_type, dir, bucket_id, shares, notional, taker_fee, ev_at_sig) in trades {
+        for (
+            uid,
+            ledger_type,
+            dir,
+            bucket_id,
+            shares,
+            notional,
+            taker_fee,
+            ev_at_sig,
+            spot_s_at_sig,
+            sigma_ewma,
+        ) in trades
+        {
             let won = (dir == "UP" && outcome == 1) || (dir == "DOWN" && outcome == 0);
             let payout = if won { shares } else { 0.0 };
             let net_pnl = payout - notional;
             let gross_pnl = payout - (notional - taker_fee);
 
-            let (m3, m10, sm3, sm10, spread_fill): (f64, f64, f64, f64, f64) = inner
+            let (m3, m10, sm3, sm10, spread_fill, spot_at_fill): (
+                Option<f64>,
+                Option<f64>,
+                f64,
+                f64,
+                f64,
+                f64,
+            ) = inner
                 .db
                 .query_row(
-                    "SELECT COALESCE(markout_3s, 0.0), COALESCE(markout_10s, 0.0), COALESCE(spot_move_3s, 0.0), COALESCE(spot_move_10s, 0.0), COALESCE(spread_at_fill, 0.5) FROM markouts WHERE trade_uid = ?1",
-                    params![uid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    "SELECT markout_3s, markout_10s, COALESCE(spot_move_3s, 0.0), COALESCE(spot_move_10s, 0.0), COALESCE(spread_at_fill, 0.5), COALESCE(spot_at_fill, ?2) FROM markouts WHERE trade_uid = ?1",
+                    params![uid, spot_s_at_sig],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
-                .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.5));
+                .unwrap_or((None, None, 0.0, 0.0, 0.5, spot_s_at_sig));
 
-            let (attribution, adverse_flag) =
-                classify_attribution(won, ev_at_sig, m3, m10, sm3, sm10, spread_fill);
+            let (attribution, adverse_flag) = classify_attribution_vol(
+                won,
+                ev_at_sig,
+                m3,
+                m10,
+                sm3,
+                sm10,
+                spread_fill,
+                spot_at_fill,
+                sigma_ewma,
+            );
 
-            let cur_bankroll = db::compute_ledger_metrics(&inner.db, &ledger_type, initial)
-                .map(|m| m.bankroll)
-                .unwrap_or(initial);
+            let cur_bankroll = match ledger_type.as_str() {
+                "plan_c" => inner.plan_c_bankroll,
+                "plan_b" => inner.plan_b_bankroll,
+                _ => initial,
+            };
             let bankroll_after = cur_bankroll + net_pnl;
+            if ledger_type == "plan_c" {
+                inner.plan_c_bankroll = bankroll_after;
+            } else if ledger_type == "plan_b" {
+                inner.plan_b_bankroll = bankroll_after;
+            }
 
             let _ = inner.db.execute(
                 r#"
@@ -413,7 +516,11 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                         db::log_event(
                             &inner.db,
                             "BUCKET_TRANSITION",
-                            if next_state == BucketState::SOFT_BAN { "WARN" } else { "INFO" },
+                            if next_state == BucketState::SOFT_BAN {
+                                "WARN"
+                            } else {
+                                "INFO"
+                            },
                             &format!(
                                 "Bucket {} transitioned {} -> {}",
                                 bucket_id,
@@ -459,7 +566,11 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
 }
 
 /// Evaluates Late-Window TWAP60 structural pricing signals and records live EvalTelemetry.
-fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
+fn evaluate_once(
+    state: &AppState,
+    last_attempt_ts: &mut HashMap<String, (f64, f64)>,
+    blocked_window_keys: &mut HashMap<String, f64>,
+) {
     let ts = now_sec();
     let health = state.feed_health();
     if !health.all_healthy {
@@ -477,12 +588,8 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
 
     {
         let mut inner = state.inner.lock().unwrap();
-        let bankroll_c = db::compute_ledger_metrics(&inner.db, "plan_c", cfg.initial_bankroll)
-            .map(|m| m.bankroll)
-            .unwrap_or(cfg.initial_bankroll);
-        let bankroll_b = db::compute_ledger_metrics(&inner.db, "plan_b", cfg.initial_bankroll)
-            .map(|m| m.bankroll)
-            .unwrap_or(cfg.initial_bankroll);
+        let bankroll_c = inner.plan_c_bankroll;
+        let bankroll_b = inner.plan_b_bankroll;
 
         if inner.watchdog.maybe_rollover_day(bankroll_c) {
             db::log_event(
@@ -512,42 +619,69 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
         let spot_mid = inner.last_spot_mid;
         let spot_spread = inner.last_spot_spread;
         let basis_bn_cb = inner.ema_basis_bn_cb.unwrap_or(0.0);
+        let basis_drift = inner.basis_drift_usd();
         let sigma = inner.vol_tracker.current_sigma();
+        let vol_shock = inner.vol_tracker.vol_shock_ratio();
         let vol_q = inner.vol_tracker.current_quantile();
         let tw_so_far = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
 
-        // Always compute TWAP60 fair prob for live telemetry even outside [16, 90]s
-        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob(
+        // Variance-matched Student-t TWAP60 fair probability with proportional bps + basis drift noise
+        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_with_basis(
             spot_mid,
             strike_k,
             tw_so_far,
             sigma,
             time_remaining_s,
             cfg.oracle_noise_usd,
+            cfg.oracle_noise_bps,
+            basis_drift,
             cfg.student_t_df,
         );
         let p_fair_down = 1.0 - p_fair_up;
 
         let up_best_ask = win.up_asks.first().map(|l| l.price);
         let dn_best_ask = win.down_asks.first().map(|l| l.price);
+        let (up_mid, up_sp) = book_mid_and_spread(&win.up_bids, &win.up_asks);
+        let (dn_mid, dn_sp) = book_mid_and_spread(&win.down_bids, &win.down_asks);
+
+        let p_true_up = apply_market_prior_shrinkage(
+            inner.calibration.apply(p_fair_up),
+            up_mid,
+            up_sp,
+            cfg.market_prior_alpha,
+        );
+        let p_true_dn = apply_market_prior_shrinkage(
+            inner.calibration.apply(p_fair_down),
+            dn_mid,
+            dn_sp,
+            cfg.market_prior_alpha,
+        );
 
         let up_ev = up_best_ask.map(|ask| {
-            let p_true = inner.calibration.apply(p_fair_up);
             let fee = dynamic_taker_fee(ask);
-            net_ev(p_true, ask, fee, cfg.est_slippage_base)
+            net_ev(p_true_up, ask, fee, cfg.est_slippage_base)
         });
         let dn_ev = dn_best_ask.map(|ask| {
-            let p_true = inner.calibration.apply(p_fair_down);
             let fee = dynamic_taker_fee(ask);
-            net_ev(p_true, ask, fee, cfg.est_slippage_base)
+            net_ev(p_true_dn, ask, fee, cfg.est_slippage_base)
         });
 
         let mut status_reason = if time_remaining_s <= 15.0 {
             "NO_ENTRY_FINAL_15S".to_string()
         } else if time_remaining_s > cfg.window_max_secs {
-            format!("WAITING_LATE_WINDOW ({:.0}s > {:.0}s)", time_remaining_s, cfg.window_max_secs)
+            format!(
+                "WAITING_LATE_WINDOW ({:.0}s > {:.0}s)",
+                time_remaining_s, cfg.window_max_secs
+            )
         } else if time_remaining_s < cfg.window_min_secs {
             "NO_ENTRY_BELOW_MIN_SECS".to_string()
+        } else if cfg.require_exact_strike && !win.strike_k_is_exact {
+            "STRIKE_K_UNVERIFIED_FALLBACK".to_string()
+        } else if vol_shock > cfg.vol_shock_ratio_max {
+            format!(
+                "VOL_SHOCK_PAUSE ({:.2}x > {:.2}x)",
+                vol_shock, cfg.vol_shock_ratio_max
+            )
         } else {
             "SCANNING_PRICE_BAND".to_string()
         };
@@ -555,19 +689,21 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
         let in_window = time_remaining_s > 15.0
             && time_remaining_s <= cfg.window_max_secs
             && time_remaining_s >= cfg.window_min_secs;
+        let gates_ok = (!cfg.require_exact_strike || win.strike_k_is_exact)
+            && vol_shock <= cfg.vol_shock_ratio_max;
 
-        if in_window {
+        if in_window && gates_ok {
             let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
             if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
-                let candidates: [(&'static str, f64, Option<f64>); 2] = [
-                    ("UP", p_fair_up, up_best_ask),
-                    ("DOWN", p_fair_down, dn_best_ask),
+                let candidates: [(&'static str, f64, f64, Option<f64>); 2] = [
+                    ("UP", p_fair_up, p_true_up, up_best_ask),
+                    ("DOWN", p_fair_down, p_true_dn, dn_best_ask),
                 ];
 
                 let mut any_in_band = false;
                 let mut any_triggered = false;
 
-                for (dir, p_fair, maybe_ask) in candidates {
+                for (dir, p_fair, p_true, maybe_ask) in candidates {
                     let Some(best_ask) = maybe_ask else {
                         continue;
                     };
@@ -576,13 +712,19 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                     }
                     any_in_band = true;
 
-                    let p_true = inner.calibration.apply(p_fair);
+                    // Tiered minimum edge: low-price value zone (< $0.50) demands higher edge margin
+                    let band_base_edge = if best_ask < 0.50 {
+                        cfg.value_min_edge
+                    } else {
+                        cfg.base_edge
+                    };
+
                     let fee = dynamic_taker_fee(best_ask);
                     let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
-                    if ev <= cfg.base_edge {
+                    if ev <= band_base_edge {
                         status_reason = format!(
                             "{}_ASK_{:.2}_EV_{:+.3}_BELOW_EDGE_{:.3}",
-                            dir, best_ask, ev, cfg.base_edge
+                            dir, best_ask, ev, band_base_edge
                         );
                         continue;
                     }
@@ -596,10 +738,15 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                         cfg.max_exposure_pct
                     };
 
-                    // 1. Control Ledger: Plan B
-                    let key_b = format!("plan_b:{}:{}", win.window_id, dir);
-                    if !evaluated_keys.contains(&key_b) {
-                        evaluated_keys.insert(key_b);
+                    // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + retry cooldown)
+                    let win_key_b = format!("plan_b:{}", win.window_id);
+                    let dir_key_b = format!("plan_b:{}:{}", win.window_id, dir);
+                    let cooled_b = last_attempt_ts
+                        .get(&dir_key_b)
+                        .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
+                        .unwrap_or(true);
+                    if !inner.filled_window_dir.contains_key(&win_key_b) && cooled_b {
+                        last_attempt_ts.insert(dir_key_b, (ts, win.close_ts));
                         let all_in_cost = best_ask + fee + cfg.est_slippage_base;
                         let (kf, notional) = kelly_stake_usd(
                             bankroll_b,
@@ -610,6 +757,9 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                             1.0,
                         );
                         if notional >= 0.50 {
+                            inner
+                                .filled_window_dir
+                                .insert(win_key_b, dir.to_string());
                             signals_to_spawn.push(PendingSignal {
                                 trade_uid: format!("b-{}", Uuid::new_v4()),
                                 ledger_type: "plan_b",
@@ -629,7 +779,7 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                                 p_true,
                                 best_ask_at_sig: best_ask,
                                 est_slippage: cfg.est_slippage_base,
-                                min_edge_used: cfg.base_edge,
+                                min_edge_used: band_base_edge,
                                 ev_at_sig: ev,
                                 kelly_fraction: kf,
                                 w_k_at_sig: bucket.w_k,
@@ -642,11 +792,18 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                         }
                     }
 
-                    // 2. Main Ledger: Plan C
-                    let key_c = format!("plan_c:{}:{}", win.window_id, dir);
-                    if !evaluated_keys.contains(&key_c) {
-                        evaluated_keys.insert(key_c);
-                        let min_edge_k = inner.bandit.effective_min_edge(bucket.w_k, bucket.state);
+                    // 2. Main Ledger: Plan C (full Bandit soft-ban + Hard Watchdog + opposing-hedge lock)
+                    let win_key_c = format!("plan_c:{}", win.window_id);
+                    let dir_key_c = format!("plan_c:{}:{}", win.window_id, dir);
+                    let cooled_c = last_attempt_ts
+                        .get(&dir_key_c)
+                        .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
+                        .unwrap_or(true);
+                    if !inner.filled_window_dir.contains_key(&win_key_c) && cooled_c {
+                        let min_edge_k = inner
+                            .bandit
+                            .effective_min_edge(bucket.w_k, bucket.state)
+                            .max(band_base_edge);
                         let throttle = inner.bandit.kelly_throttle_factor(&bucket_id);
                         let all_in_cost = best_ask + fee + cfg.est_slippage_base;
 
@@ -678,29 +835,42 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                         };
 
                         if inner.watchdog.kill_switch_active {
-                            let reason = inner
-                                .watchdog
-                                .trigger_reason
-                                .clone()
-                                .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
-                            blocked_to_record.push((base_sig.clone(), "BLOCKED_WATCHDOG", reason));
-                            let mut probe_sig = base_sig;
-                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                            probe_sig.ledger_type = "probe";
-                            probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
-                            signals_to_spawn.push(probe_sig);
+                            if !blocked_window_keys.contains_key(&dir_key_c) {
+                                blocked_window_keys.insert(dir_key_c, win.close_ts);
+                                let reason = inner
+                                    .watchdog
+                                    .trigger_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
+                                blocked_to_record.push((
+                                    base_sig.clone(),
+                                    "BLOCKED_WATCHDOG",
+                                    reason,
+                                ));
+                                let mut probe_sig = base_sig;
+                                probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                                probe_sig.ledger_type = "probe";
+                                probe_sig.target_notional_usd =
+                                    (cfg.initial_bankroll * 0.01).max(1.0);
+                                signals_to_spawn.push(probe_sig);
+                            }
                         } else if bucket.state == BucketState::SOFT_BAN {
-                            blocked_to_record.push((
-                                base_sig.clone(),
-                                "MISSED_SLIPPAGE",
-                                "SOFT_BAN_BLOCKED".to_string(),
-                            ));
-                            let mut probe_sig = base_sig;
-                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                            probe_sig.ledger_type = "probe";
-                            probe_sig.target_notional_usd = (cfg.initial_bankroll * 0.01).max(1.0);
-                            signals_to_spawn.push(probe_sig);
+                            if !blocked_window_keys.contains_key(&dir_key_c) {
+                                blocked_window_keys.insert(dir_key_c, win.close_ts);
+                                blocked_to_record.push((
+                                    base_sig.clone(),
+                                    "BLOCKED_SOFT_BAN",
+                                    "SOFT_BAN_BLOCKED".to_string(),
+                                ));
+                                let mut probe_sig = base_sig;
+                                probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                                probe_sig.ledger_type = "probe";
+                                probe_sig.target_notional_usd =
+                                    (cfg.initial_bankroll * 0.01).max(1.0);
+                                signals_to_spawn.push(probe_sig);
+                            }
                         } else if ev > min_edge_k {
+                            last_attempt_ts.insert(dir_key_c, (ts, win.close_ts));
                             let (kf, notional) = kelly_stake_usd(
                                 bankroll_c,
                                 p_true,
@@ -710,6 +880,9 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
                                 throttle,
                             );
                             if notional >= 0.50 {
+                                inner
+                                    .filled_window_dir
+                                    .insert(win_key_c, dir.to_string());
                                 let mut sig = base_sig;
                                 sig.kelly_fraction = kf;
                                 sig.target_notional_usd = notional;
@@ -759,19 +932,22 @@ fn evaluate_once(state: &AppState, evaluated_keys: &mut HashSet<String>) {
 }
 
 pub async fn run_shadow_orchestrator(state: AppState) {
-    info!("Shadow orchestrator v2 (TWAP60) started (eval=500ms, Late-Window 16–90s)");
-    let mut evaluated_keys: HashSet<String> = HashSet::new();
+    info!("Shadow orchestrator v4 (TWAP60+WS+Prior) started (eval=500ms, Late-Window 16–90s)");
+    let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
+    let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();
     let mut tick_count: u64 = 0;
 
     loop {
         let ts = now_sec();
-        evaluate_once(&state, &mut evaluated_keys);
+        evaluate_once(&state, &mut last_attempt_ts, &mut blocked_window_keys);
         update_markouts(&state, ts);
         settle_closed_windows(&state, ts);
 
         tick_count += 1;
-        if tick_count % 600 == 0 && evaluated_keys.len() > 2000 {
-            evaluated_keys.clear();
+        // Prune only expired windows (never blindly wipe active window keys)
+        if tick_count % 120 == 0 {
+            last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
+            blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;

@@ -6,7 +6,7 @@ use crate::simulator::BookLevel;
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -28,11 +28,14 @@ pub struct ActiveWindow {
     pub open_ts: f64,
     pub close_ts: f64,
     pub strike_k: Option<f64>,
+    pub strike_k_is_exact: bool,
     pub up_asks: Vec<BookLevel>,
     pub up_bids: Vec<BookLevel>,
     pub down_asks: Vec<BookLevel>,
     pub down_bids: Vec<BookLevel>,
     pub last_book_ts: f64,
+    pub ws_last_ts: f64,
+    pub book_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +84,11 @@ pub struct InnerState {
     pub last_spot_mid: f64,
     pub last_spot_spread: f64,
     pub ema_basis_bn_cb: Option<f64>,
+    pub last_inst_basis: Option<f64>,
+    pub plan_c_bankroll: f64,
+    pub plan_b_bankroll: f64,
+    /// Tracks settled/filled or in-flight direction per "ledger:window_id" to forbid opposing hedges
+    pub filled_window_dir: HashMap<String, String>,
     /// 1-second sampled basis-neutral BTC/USD history (unix_sec, price)
     pub price_history_1s: VecDeque<(i64, f64)>,
     /// Seeded 1-minute Coinbase TWAP proxy keyed by minute start unix_sec
@@ -107,8 +115,8 @@ impl InnerState {
     }
 
     /// Trailing 60s TWAP ending at `end_sec`: average of [end_sec - 59, end_sec].
-    /// Falls back to seeded Coinbase 1m candle average if engine started mid-window.
-    pub fn twap60_at(&self, end_sec: i64) -> Option<f64> {
+    /// Returns `(twap_opt, is_exact)` where `is_exact` is true only when backed by >= 25 real 1s ticks.
+    pub fn twap60_at_with_exactness(&self, end_sec: i64) -> (Option<f64>, bool) {
         let start = end_sec - 59;
         let mut sum = 0.0;
         let mut cnt = 0usize;
@@ -122,16 +130,21 @@ impl InnerState {
             }
         }
         if cnt >= 25 {
-            return Some(sum / cnt as f64);
+            return (Some(sum / cnt as f64), true);
         }
         // Fallback: 1-minute candle covering [end_sec - 60, end_sec)
         let minute_key = ((end_sec - 60) / 60) * 60;
-        self.candle_twap_fallback.get(&minute_key).copied()
+        (self.candle_twap_fallback.get(&minute_key).copied(), false)
     }
 
-    /// Average of realized ticks inside the closing 60s TWAP window [close_sec - 60, now_sec].
+    pub fn twap60_at(&self, end_sec: i64) -> Option<f64> {
+        self.twap60_at_with_exactness(end_sec).0
+    }
+
+    /// Average of realized ticks inside the closing 60s TWAP window [close_sec - 59, now_sec].
+    /// Aligned to the exact 60 integer-second definition used by `twap60_at_with_exactness`.
     pub fn twap_so_far(&self, close_sec: i64, now_sec: i64) -> Option<f64> {
-        let start = close_sec - 60;
+        let start = close_sec - 59;
         if now_sec < start {
             return None;
         }
@@ -150,6 +163,13 @@ impl InnerState {
             Some(sum / cnt as f64)
         } else {
             None
+        }
+    }
+
+    pub fn basis_drift_usd(&self) -> f64 {
+        match (self.last_inst_basis, self.ema_basis_bn_cb) {
+            (Some(inst), Some(ema)) => (inst - ema).abs(),
+            _ => 0.0,
         }
     }
 }
@@ -177,9 +197,33 @@ impl AppState {
             }
         }
 
+        let plan_c_bankroll = db::compute_ledger_metrics(&conn, "plan_c", cfg.initial_bankroll)
+            .map(|m| m.bankroll)
+            .unwrap_or(cfg.initial_bankroll);
+        let plan_b_bankroll = db::compute_ledger_metrics(&conn, "plan_b", cfg.initial_bankroll)
+            .map(|m| m.bankroll)
+            .unwrap_or(cfg.initial_bankroll);
+
+        let mut filled_window_dir = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c')",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    filled_window_dir.insert(format!("{}:{}", row.0, row.1), row.2);
+                }
+            }
+        }
+
         let calibration = CalibrationModel::load_or_default(&cfg.calibration_file);
         let watchdog = HardWatchdog::new(
-            cfg.initial_bankroll,
+            plan_c_bankroll,
             cfg.watchdog_max_daily_drawdown_pct,
             cfg.watchdog_max_consec_losses,
         );
@@ -190,8 +234,13 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v2 (TWAP60) started (READ-ONLY). Bankroll=${:.2}, sigma_min={:.6}, base_edge={:.3}, oracle_noise=${:.2}",
-                cfg.initial_bankroll, cfg.sigma_min, cfg.base_edge, cfg.oracle_noise_usd
+                "Shadow engine v4 (TWAP60+WS+Prior) started (READ-ONLY). Bankroll=${:.2}, oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, exact_strike={}",
+                plan_c_bankroll,
+                cfg.oracle_noise_bps,
+                cfg.base_edge,
+                cfg.value_min_edge,
+                cfg.market_prior_alpha,
+                cfg.require_exact_strike
             ),
             None,
         );
@@ -211,6 +260,10 @@ impl AppState {
                 last_spot_mid: 0.0,
                 last_spot_spread: 0.0,
                 ema_basis_bn_cb: None,
+                last_inst_basis: None,
+                plan_c_bankroll,
+                plan_b_bankroll,
+                filled_window_dir,
                 price_history_1s: VecDeque::with_capacity(1200),
                 candle_twap_fallback: BTreeMap::new(),
                 last_eval: None,

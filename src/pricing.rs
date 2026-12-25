@@ -42,17 +42,20 @@ impl CalibrationModel {
     }
 }
 
-/// 1-second grid EWMA + 10m realized volatility blender with empirical quantile tracking.
-/// Blending eliminates both tick-level bid-ask bounce noise and single-second calm-spell collapse.
+/// 1-second grid EWMA + fast defensive EWMA + 10m realized volatility tracker.
+/// Blending eliminates tick-level bid-ask bounce noise; the fast defensive max prevents
+/// lagging during sudden volatility spikes (toxic-flow breakouts).
 #[derive(Debug, Clone)]
 pub struct EwmaVolTracker {
     lambda: f64,
+    lambda_fast: f64,
     sigma_min: f64,
     ewma_var: f64,
+    fast_ewma_var: f64,
     last_bar_sec: Option<i64>,
     last_bar_price: Option<f64>,
-    ret_sq_1s: VecDeque<f64>,   // rolling 600s of 1s log-return^2
-    history: VecDeque<f64>,     // rolling sigma history for quantile regime [0, 1]
+    ret_sq_1s: VecDeque<f64>, // rolling 600s of 1s log-return^2
+    history: VecDeque<f64>,   // rolling sigma history for quantile regime [0, 1]
     max_history: usize,
     pub updates: usize,
 }
@@ -62,8 +65,10 @@ impl EwmaVolTracker {
         let init_sigma = 0.00008_f64.max(sigma_min);
         Self {
             lambda,
+            lambda_fast: 0.82,
             sigma_min,
             ewma_var: init_sigma * init_sigma,
+            fast_ewma_var: init_sigma * init_sigma,
             last_bar_sec: None,
             last_bar_price: None,
             ret_sq_1s: VecDeque::with_capacity(600),
@@ -104,6 +109,7 @@ impl EwmaVolTracker {
         let recent = &vars_per_sec[recent_start..];
         let avg_recent = (recent.iter().sum::<f64>() / recent.len() as f64).max(floor_var);
         self.ewma_var = avg_recent;
+        self.fast_ewma_var = avg_recent;
         for _ in 0..60 {
             if self.ret_sq_1s.len() >= 600 {
                 self.ret_sq_1s.pop_front();
@@ -129,7 +135,10 @@ impl EwmaVolTracker {
             let var_per_sec = (r * r) / dt;
             let floor_var = self.sigma_min * self.sigma_min;
             let next_ewma = self.lambda * self.ewma_var + (1.0 - self.lambda) * var_per_sec;
+            let next_fast =
+                self.lambda_fast * self.fast_ewma_var + (1.0 - self.lambda_fast) * var_per_sec;
             self.ewma_var = next_ewma.max(floor_var);
+            self.fast_ewma_var = next_fast.max(floor_var);
 
             if self.ret_sq_1s.len() >= 600 {
                 self.ret_sq_1s.pop_front();
@@ -147,6 +156,22 @@ impl EwmaVolTracker {
         self.last_bar_price = Some(price);
     }
 
+    pub fn baseline_10m_sigma(&self) -> f64 {
+        let floor_var = self.sigma_min * self.sigma_min;
+        let realized_var = if self.ret_sq_1s.len() >= 20 {
+            self.ret_sq_1s.iter().sum::<f64>() / self.ret_sq_1s.len() as f64
+        } else {
+            self.ewma_var
+        };
+        realized_var.max(floor_var).sqrt()
+    }
+
+    pub fn fast_sigma(&self) -> f64 {
+        let floor_var = self.sigma_min * self.sigma_min;
+        self.fast_ewma_var.max(floor_var).sqrt()
+    }
+
+    /// Asymmetric defensive sigma: never lags behind a sudden multi-second vol spike.
     pub fn current_sigma(&self) -> f64 {
         let floor_var = self.sigma_min * self.sigma_min;
         let realized_var = if self.ret_sq_1s.len() >= 20 {
@@ -154,8 +179,21 @@ impl EwmaVolTracker {
         } else {
             self.ewma_var
         };
-        let blended = (0.30 * self.ewma_var + 0.70 * realized_var).max(floor_var);
-        blended.sqrt()
+        let blended = 0.30 * self.ewma_var + 0.70 * realized_var;
+        blended.max(self.fast_ewma_var).max(floor_var).sqrt()
+    }
+
+    /// Ratio of fast defensive sigma (~5s) to 10m baseline sigma.
+    /// Values >> 2.0 indicate an active volatility shock.
+    pub fn vol_shock_ratio(&self) -> f64 {
+        if self.ret_sq_1s.len() < 30 {
+            return 1.0;
+        }
+        let base = self.baseline_10m_sigma();
+        if base <= 0.0 {
+            return 1.0;
+        }
+        self.fast_sigma() / base
     }
 
     /// Empirical quantile [0, 1] of current sigma within recent window history.
@@ -173,23 +211,26 @@ impl EwmaVolTracker {
     }
 }
 
-/// Exact Polymarket 60-second TWAP Asian-option pricing using Student-t fat-tail CDF.
+/// Exact Polymarket 60-second TWAP Asian-option pricing using variance-matched Student-t CDF.
 /// Settlement is Up (1) iff TWAP60(close_ts) >= TWAP60(open_ts).
 ///
-/// - When T <= 60s: alpha = (60 - T)/60 is already locked in as `twap_so_far`.
-///   Expected terminal TWAP: mu_twap = alpha * twap_so_far + (T/60) * spot.
-///   Integrated Brownian variance: T_eff = T^3 / (3 * 60^2).
-/// - When T > 60s: mu_twap = spot, T_eff = (T - 60) + 20.
-/// - Plus `oracle_noise_usd` variance term to model Chainlink TWAP60 vs Coinbase/Binance basis.
+/// Key v4 fixes:
+/// - Variance-matched scaling `sqrt(df / (df - 2))` so Student-t introduces fat tails
+///   without artificially inflating standard deviation by ~29% at df=5.
+/// - Proportional oracle noise (`max(oracle_noise_usd, spot * oracle_noise_bps / 10000)`)
+///   plus live cross-venue basis drift variance.
 ///
 /// Returns (mu_twap, t_eff_s, d2, p_fair_up).
-pub fn twap60_fair_prob(
+#[allow(clippy::too_many_arguments)]
+pub fn twap60_fair_prob_with_basis(
     spot: f64,
     strike_k: f64,
     twap_so_far: Option<f64>,
     sigma_per_sqrt_sec: f64,
     time_remaining_s: f64,
     oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    basis_drift_usd: f64,
     df: f64,
 ) -> (f64, f64, f64, f64) {
     const W: f64 = 60.0;
@@ -206,16 +247,71 @@ pub fn twap60_fair_prob(
         (spot, (t - W) + (W / 3.0))
     };
 
+    let eff_oracle_usd = oracle_noise_usd
+        .max(spot.max(0.0) * (oracle_noise_bps.max(0.0) / 10_000.0))
+        .hypot(basis_drift_usd.abs() * 0.5);
     let oracle_var = if spot > 0.0 {
-        (oracle_noise_usd / spot).powi(2)
+        (eff_oracle_usd / spot).powi(2)
     } else {
         0.0
     };
     let var_total = (sigma * sigma * t_eff + oracle_var).max(1e-16);
     let std_total = var_total.sqrt();
     let d2 = ((mu_twap / strike_k).ln() - 0.5 * sigma * sigma * t_eff) / std_total;
-    let p_up = student_t_cdf(d2, df);
+
+    // Variance-matched Student-t: Var(t_df) = df / (df - 2) for df > 2
+    let t_scale = if df > 2.0 {
+        (df / (df - 2.0)).sqrt()
+    } else {
+        1.0
+    };
+    let p_up = student_t_cdf(d2 * t_scale, df);
     (mu_twap, t_eff, d2, p_up)
+}
+
+#[allow(dead_code)]
+pub fn twap60_fair_prob(
+    spot: f64,
+    strike_k: f64,
+    twap_so_far: Option<f64>,
+    sigma_per_sqrt_sec: f64,
+    time_remaining_s: f64,
+    oracle_noise_usd: f64,
+    df: f64,
+) -> (f64, f64, f64, f64) {
+    twap60_fair_prob_with_basis(
+        spot,
+        strike_k,
+        twap_so_far,
+        sigma_per_sqrt_sec,
+        time_remaining_s,
+        oracle_noise_usd,
+        0.0,
+        0.0,
+        df,
+    )
+}
+
+/// Shrinks calibrated model probability toward Polymarket L2 midpoint when a healthy
+/// two-sided book is present (spread <= 0.12), cutting false-EV entries caused by
+/// unobserved market information or oracle basis lag.
+pub fn apply_market_prior_shrinkage(
+    p_model: f64,
+    p_mkt_mid: Option<f64>,
+    market_spread: Option<f64>,
+    alpha: f64,
+) -> f64 {
+    let p_m = p_model.clamp(1e-6, 1.0 - 1e-6);
+    let a = alpha.clamp(0.0, 1.0);
+    if a >= 0.999 {
+        return p_m;
+    }
+    match (p_mkt_mid, market_spread) {
+        (Some(mid), Some(sp)) if mid > 0.01 && mid < 0.99 && (0.0..=0.12).contains(&sp) => {
+            (a * p_m + (1.0 - a) * mid).clamp(1e-6, 1.0 - 1e-6)
+        }
+        _ => p_m,
+    }
 }
 
 /// Dynamic Polymarket Taker Fee (verified Nov 2026 schedule for BTC 5m/15m):
@@ -419,5 +515,32 @@ mod tests {
             b: -0.5,
         };
         assert!(platt.apply(0.88) < 0.88);
+    }
+
+    #[test]
+    fn market_prior_shrinkage_blends_healthy_book_and_ignores_wide_book() {
+        let shrunk = apply_market_prior_shrinkage(0.70, Some(0.50), Some(0.02), 0.70);
+        assert!((shrunk - 0.64).abs() < 1e-9);
+        // Wide spread (> 0.12) leaves model untouched
+        let untouched = apply_market_prior_shrinkage(0.70, Some(0.50), Some(0.20), 0.70);
+        assert!((untouched - 0.70).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vol_shock_ratio_detects_sudden_breakout() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000035);
+        // Calm 60s baseline
+        let mut px = 95000.0;
+        for s in 1..=60 {
+            px += if s % 2 == 0 { 2.0 } else { -2.0 };
+            vt.update_1s(px, s);
+        }
+        assert!(vt.vol_shock_ratio() < 1.5);
+        // Sudden 5s breakout (~0.25% moves)
+        for s in 61..=65 {
+            px += 240.0;
+            vt.update_1s(px, s);
+        }
+        assert!(vt.vol_shock_ratio() > 2.2);
     }
 }

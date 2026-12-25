@@ -24,8 +24,13 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v2 (TWAP60 READ-ONLY) | bankroll=${:.2} | sigma_min={:.6} | base_edge={:.3} | oracle_noise=${:.2} | port={}",
-        cfg.initial_bankroll, cfg.sigma_min, cfg.base_edge, cfg.oracle_noise_usd, cfg.port
+        "Starting pm-btc5m-shadow v4 (TWAP60+WS+Prior READ-ONLY) | bankroll=${:.2} | oracle_bps={:.1} | base_edge={:.3} | value_edge={:.3} | alpha={:.2} | port={}",
+        cfg.initial_bankroll,
+        cfg.oracle_noise_bps,
+        cfg.base_edge,
+        cfg.value_min_edge,
+        cfg.market_prior_alpha,
+        cfg.port
     );
 
     let state = AppState::new(cfg)?;
@@ -33,10 +38,11 @@ async fn main() -> Result<()> {
     // Seed volatility regimes and recent TWAP60 proxy before/alongside live feeds
     feeds::seed_candles_from_coinbase(state.clone()).await;
 
-    // Spawn read-only market data feeds, official settlement poller, recorder, and Plan B/C orchestrator
+    // Spawn read-only market data feeds, CLOB WS, official settlement poller, recorder, and Plan B/C orchestrator
     tokio::spawn(feeds::run_binance_feed(state.clone()));
     tokio::spawn(feeds::run_coinbase_feed(state.clone()));
     tokio::spawn(feeds::run_polymarket_poller(state.clone()));
+    tokio::spawn(feeds::run_polymarket_ws(state.clone()));
     tokio::spawn(feeds::run_settlement_poller(state.clone()));
     tokio::spawn(feeds::run_raw_recorder(state.clone()));
     tokio::spawn(engine::run_shadow_orchestrator(state.clone()));

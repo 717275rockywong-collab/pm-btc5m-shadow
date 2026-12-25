@@ -29,13 +29,14 @@ pub fn sample_latency_ms(min_ms: u64, max_ms: u64) -> u64 {
 /// Enforces:
 /// - Must have sufficient ask liquidity
 /// - VWAP must not exceed price_max (0.94)
-/// - Post-fill EV must remain > 0
-pub fn walk_asks_for_fill(
+/// - Post-fill EV must remain > 0 and >= min_fill_edge
+pub fn walk_asks_for_fill_with_min_edge(
     asks: &[BookLevel],
     target_notional_usd: f64,
     best_ask_at_sig: f64,
     p_true: f64,
     price_max: f64,
+    min_fill_edge: f64,
 ) -> FillOutcome {
     if asks.is_empty() || target_notional_usd <= 0.0 {
         return FillOutcome {
@@ -117,6 +118,21 @@ pub fn walk_asks_for_fill(
         };
     }
 
+    if ev_after < min_fill_edge {
+        return FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: Some(vwap),
+            realized_slippage: Some(realized_slippage),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: Some(ev_after),
+            skip_reason: Some(format!(
+                "EV_BELOW_MIN_FILL_EDGE ({ev_after:.4} < {min_fill_edge:.4})"
+            )),
+        };
+    }
+
     let total_fee = fee_per_share * filled_shares;
     let total_notional = filled_cost_ex_fee + total_fee;
 
@@ -130,6 +146,24 @@ pub fn walk_asks_for_fill(
         ev_after_fill: Some(ev_after),
         skip_reason: None,
     }
+}
+
+#[allow(dead_code)]
+pub fn walk_asks_for_fill(
+    asks: &[BookLevel],
+    target_notional_usd: f64,
+    best_ask_at_sig: f64,
+    p_true: f64,
+    price_max: f64,
+) -> FillOutcome {
+    walk_asks_for_fill_with_min_edge(
+        asks,
+        target_notional_usd,
+        best_ask_at_sig,
+        p_true,
+        price_max,
+        0.0,
+    )
 }
 
 #[cfg(test)]
@@ -163,5 +197,14 @@ mod tests {
         let out = walk_asks_for_fill(&asks, 5.0, 0.86, 0.91, 0.94);
         assert_eq!(out.status, "MISSED_SLIPPAGE");
         assert!(out.skip_reason.unwrap().contains("EV_TURNED_NEGATIVE"));
+    }
+
+    #[test]
+    fn misses_when_ev_below_min_fill_edge() {
+        let asks = vec![BookLevel { price: 0.56, size: 20.0 }];
+        // p_true = 0.582 -> fee = 0.05*0.56*0.44 = 0.01232 -> ev_after = 0.00968 (< 0.015)
+        let out = walk_asks_for_fill_with_min_edge(&asks, 4.0, 0.54, 0.582, 0.94, 0.015);
+        assert_eq!(out.status, "MISSED_SLIPPAGE");
+        assert!(out.skip_reason.unwrap().contains("EV_BELOW_MIN_FILL_EDGE"));
     }
 }

@@ -25,6 +25,7 @@ fn update_spot_composite(state: &AppState) {
     if let (Some(b), Some(c)) = (&inner.binance, &inner.coinbase) {
         if (ts - b.recv_ts) < 3.0 && (ts - c.recv_ts) < 3.0 {
             let inst_basis = b.mid - c.mid;
+            inner.last_inst_basis = Some(inst_basis);
             let next = match inner.ema_basis_bn_cb {
                 Some(prev) => 0.98 * prev + 0.02 * inst_basis,
                 None => inst_basis,
@@ -300,100 +301,129 @@ pub async fn run_polymarket_poller(state: AppState) {
         }
 
         if cached_slug == slug && !cached_up.is_empty() && !cached_dn.is_empty() {
-            let up_url = format!("https://clob.polymarket.com/book?token_id={}", cached_up);
-            let dn_url = format!("https://clob.polymarket.com/book?token_id={}", cached_dn);
-            let (up_res, dn_res) = tokio::join!(client.get(&up_url).send(), client.get(&dn_url).send());
-
-            let mut up_asks = Vec::new();
-            let mut up_bids = Vec::new();
-            let mut down_asks = Vec::new();
-            let mut down_bids = Vec::new();
-            let mut got_book = false;
-
-            if let Ok(r) = up_res {
-                if let Ok(b) = r.json::<Value>().await {
-                    up_asks = parse_levels(b["asks"].as_array(), true);
-                    up_bids = parse_levels(b["bids"].as_array(), false);
-                    got_book = true;
-                }
-            }
-            if let Ok(r) = dn_res {
-                if let Ok(b) = r.json::<Value>().await {
-                    down_asks = parse_levels(b["asks"].as_array(), true);
-                    down_bids = parse_levels(b["bids"].as_array(), false);
-                    got_book = true;
-                }
-            }
-
-            if got_book {
-                let mut inner = state.inner.lock().unwrap();
-                let is_new = inner
+            // Skip REST /book polling when the real-time CLOB WebSocket is actively updating this window
+            let ws_is_fresh = {
+                let inner = state.inner.lock().unwrap();
+                inner
                     .active_window
                     .as_ref()
-                    .map(|w| w.window_id != slug)
-                    .unwrap_or(true);
+                    .map(|w| w.window_id == slug && w.ws_last_ts > 0.0 && (now_sec() - w.ws_last_ts) < 2.5)
+                    .unwrap_or(false)
+            };
 
-                // Strike K = trailing TWAP60 at open_ts (from 1s buffer or Coinbase 1m candle seed)
-                let strike_k = if is_new {
-                    inner.twap60_at(bucket_start).or_else(|| {
-                        if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
-                            Some(inner.last_spot_mid)
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    inner
+            if !ws_is_fresh {
+                let up_url = format!("https://clob.polymarket.com/book?token_id={}", cached_up);
+                let dn_url = format!("https://clob.polymarket.com/book?token_id={}", cached_dn);
+                let (up_res, dn_res) =
+                    tokio::join!(client.get(&up_url).send(), client.get(&dn_url).send());
+
+                let mut up_asks = Vec::new();
+                let mut up_bids = Vec::new();
+                let mut down_asks = Vec::new();
+                let mut down_bids = Vec::new();
+                let mut got_book = false;
+
+                if let Ok(r) = up_res {
+                    if let Ok(b) = r.json::<Value>().await {
+                        up_asks = parse_levels(b["asks"].as_array(), true);
+                        up_bids = parse_levels(b["bids"].as_array(), false);
+                        got_book = true;
+                    }
+                }
+                if let Ok(r) = dn_res {
+                    if let Ok(b) = r.json::<Value>().await {
+                        down_asks = parse_levels(b["asks"].as_array(), true);
+                        down_bids = parse_levels(b["bids"].as_array(), false);
+                        got_book = true;
+                    }
+                }
+
+                if got_book {
+                    let mut inner = state.inner.lock().unwrap();
+                    let is_new = inner
                         .active_window
                         .as_ref()
-                        .and_then(|w| w.strike_k)
-                        .or_else(|| inner.twap60_at(bucket_start))
-                        .or_else(|| {
-                            if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
-                                Some(inner.last_spot_mid)
-                            } else {
-                                None
-                            }
-                        })
-                };
+                        .map(|w| w.window_id != slug)
+                        .unwrap_or(true);
 
-                let book_ts = now_sec();
-                let win = ActiveWindow {
-                    window_id: slug.clone(),
-                    condition_id: cached_cond.clone(),
-                    up_token_id: cached_up.clone(),
-                    down_token_id: cached_dn.clone(),
-                    open_ts: bucket_start as f64,
-                    close_ts: (bucket_start + 300) as f64,
-                    strike_k,
-                    up_asks,
-                    up_bids,
-                    down_asks,
-                    down_bids,
-                    last_book_ts: book_ts,
-                };
-                let _ = inner.db.execute(
-                    r#"
-                    INSERT INTO market_windows (
-                        window_id, condition_id, up_token_id, down_token_id,
-                        open_ts, close_ts, strike_k, status, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ACTIVE', ?8)
-                    ON CONFLICT(window_id) DO UPDATE SET
-                        strike_k = COALESCE(market_windows.strike_k, excluded.strike_k),
-                        updated_at = excluded.updated_at
-                    "#,
-                    rusqlite::params![
-                        win.window_id,
-                        win.condition_id,
-                        win.up_token_id,
-                        win.down_token_id,
-                        win.open_ts,
-                        win.close_ts,
-                        win.strike_k,
-                        book_ts
-                    ],
-                );
-                inner.active_window = Some(win);
+                    // Strike K = trailing TWAP60 at open_ts; track whether backed by >= 25 real 1s ticks
+                    let (strike_k, strike_k_is_exact) = if is_new {
+                        let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
+                        if tw.is_some() {
+                            (tw, exact)
+                        } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
+                            (Some(inner.last_spot_mid), false)
+                        } else {
+                            (None, false)
+                        }
+                    } else {
+                        let existing = inner
+                            .active_window
+                            .as_ref()
+                            .map(|w| (w.strike_k, w.strike_k_is_exact))
+                            .unwrap_or((None, false));
+                        if existing.0.is_some() {
+                            existing
+                        } else {
+                            let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
+                            if tw.is_some() {
+                                (tw, exact)
+                            } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
+                                (Some(inner.last_spot_mid), false)
+                            } else {
+                                (None, false)
+                            }
+                        }
+                    };
+
+                    let book_ts = now_sec();
+                    let existing_ws_ts = inner
+                        .active_window
+                        .as_ref()
+                        .filter(|w| w.window_id == slug)
+                        .map(|w| w.ws_last_ts)
+                        .unwrap_or(0.0);
+
+                    let win = ActiveWindow {
+                        window_id: slug.clone(),
+                        condition_id: cached_cond.clone(),
+                        up_token_id: cached_up.clone(),
+                        down_token_id: cached_dn.clone(),
+                        open_ts: bucket_start as f64,
+                        close_ts: (bucket_start + 300) as f64,
+                        strike_k,
+                        strike_k_is_exact,
+                        up_asks,
+                        up_bids,
+                        down_asks,
+                        down_bids,
+                        last_book_ts: book_ts,
+                        ws_last_ts: existing_ws_ts,
+                        book_source: "REST".to_string(),
+                    };
+                    let _ = inner.db.execute(
+                        r#"
+                        INSERT INTO market_windows (
+                            window_id, condition_id, up_token_id, down_token_id,
+                            open_ts, close_ts, strike_k, status, updated_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ACTIVE', ?8)
+                        ON CONFLICT(window_id) DO UPDATE SET
+                            strike_k = COALESCE(market_windows.strike_k, excluded.strike_k),
+                            updated_at = excluded.updated_at
+                        "#,
+                        rusqlite::params![
+                            win.window_id,
+                            win.condition_id,
+                            win.up_token_id,
+                            win.down_token_id,
+                            win.open_ts,
+                            win.close_ts,
+                            win.strike_k,
+                            book_ts
+                        ],
+                    );
+                    inner.active_window = Some(win);
+                }
             }
         }
 
@@ -401,11 +431,298 @@ pub async fn run_polymarket_poller(state: AppState) {
     }
 }
 
+fn price_to_tick(price: f64) -> i64 {
+    (price * 1_000_000.0).round() as i64
+}
+
+fn tick_to_price(tick: i64) -> f64 {
+    tick as f64 / 1_000_000.0
+}
+
+#[derive(Default)]
+struct TickBookSide {
+    bids: std::collections::BTreeMap<i64, f64>,
+    asks: std::collections::BTreeMap<i64, f64>,
+    last_seq: Option<i64>,
+}
+
+impl TickBookSide {
+    fn replace_snapshot(&mut self, bids_arr: Option<&Vec<Value>>, asks_arr: Option<&Vec<Value>>) {
+        self.bids.clear();
+        self.asks.clear();
+        if let Some(items) = bids_arr {
+            for item in items {
+                if let (Some(p), Some(s)) = (
+                    item["price"].as_str().and_then(|x| x.parse::<f64>().ok()),
+                    item["size"].as_str().and_then(|x| x.parse::<f64>().ok()),
+                ) {
+                    if p > 0.0 && p < 1.0 && s > 0.0 {
+                        self.bids.insert(price_to_tick(p), s);
+                    }
+                }
+            }
+        }
+        if let Some(items) = asks_arr {
+            for item in items {
+                if let (Some(p), Some(s)) = (
+                    item["price"].as_str().and_then(|x| x.parse::<f64>().ok()),
+                    item["size"].as_str().and_then(|x| x.parse::<f64>().ok()),
+                ) {
+                    if p > 0.0 && p < 1.0 && s > 0.0 {
+                        self.asks.insert(price_to_tick(p), s);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_delta(&mut self, side: &str, price: f64, size: f64) {
+        if price <= 0.0 || price >= 1.0 {
+            return;
+        }
+        let tick = price_to_tick(price);
+        let map = match side {
+            "BUY" | "buy" => &mut self.bids,
+            "SELL" | "sell" => &mut self.asks,
+            _ => return,
+        };
+        if size <= 0.0 {
+            map.remove(&tick);
+        } else {
+            map.insert(tick, size);
+        }
+    }
+
+    fn top_bids(&self, limit: usize) -> Vec<BookLevel> {
+        self.bids
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|(&t, &size)| BookLevel {
+                price: tick_to_price(t),
+                size,
+            })
+            .collect()
+    }
+
+    fn top_asks(&self, limit: usize) -> Vec<BookLevel> {
+        self.asks
+            .iter()
+            .take(limit)
+            .map(|(&t, &size)| BookLevel {
+                price: tick_to_price(t),
+                size,
+            })
+            .collect()
+    }
+}
+
+fn process_clob_event(
+    event: &Value,
+    up_id: &str,
+    dn_id: &str,
+    up_book: &mut TickBookSide,
+    dn_book: &mut TickBookSide,
+) -> (bool, bool) {
+    let mut updated = false;
+    let mut seq_gap = false;
+
+    match event["event_type"].as_str() {
+        Some("book") => {
+            let asset = event["asset_id"].as_str().unwrap_or("");
+            if asset == up_id {
+                up_book.replace_snapshot(event["bids"].as_array(), event["asks"].as_array());
+                up_book.last_seq = event["seq"].as_i64();
+                updated = true;
+            } else if asset == dn_id {
+                dn_book.replace_snapshot(event["bids"].as_array(), event["asks"].as_array());
+                dn_book.last_seq = event["seq"].as_i64();
+                updated = true;
+            }
+        }
+        Some("price_change") => {
+            if let Some(changes) = event["price_changes"].as_array() {
+                for ch in changes {
+                    let asset = ch["asset_id"].as_str().unwrap_or("");
+                    let target = if asset == up_id {
+                        Some(up_book as &mut TickBookSide)
+                    } else if asset == dn_id {
+                        Some(dn_book as &mut TickBookSide)
+                    } else {
+                        None
+                    };
+                    let Some(book) = target else { continue };
+
+                    if let Some(seq) = ch["seq"].as_i64() {
+                        if let Some(prev) = book.last_seq {
+                            if seq > prev + 1 {
+                                seq_gap = true;
+                            }
+                        }
+                        book.last_seq = Some(seq);
+                    }
+
+                    let side = ch["side"].as_str().unwrap_or("");
+                    let price = ch["price"].as_str().and_then(|s| s.parse::<f64>().ok());
+                    let size = ch["size"].as_str().and_then(|s| s.parse::<f64>().ok());
+                    if let (Some(p), Some(s)) = (price, size) {
+                        book.apply_delta(side, p, s);
+                        updated = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (updated, seq_gap)
+}
+
+/// Real-time read-only Polymarket CLOB market WebSocket consumer.
+/// Automatically follows window rollovers and falls back seamlessly to REST polling if stalled.
+pub async fn run_polymarket_ws(state: AppState) {
+    let url = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
+
+    loop {
+        let target = {
+            let inner = state.inner.lock().unwrap();
+            inner.active_window.as_ref().map(|w| {
+                (
+                    w.window_id.clone(),
+                    w.up_token_id.clone(),
+                    w.down_token_id.clone(),
+                )
+            })
+        };
+        let Some((win_id, up_id, dn_id)) = target else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        };
+        if up_id.is_empty() || dn_id.is_empty() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+
+        info!("Connecting read-only Polymarket CLOB WS for {}", win_id);
+        match connect_async(url).await {
+            Ok((mut ws, _)) => {
+                let sub = serde_json::json!({
+                    "assets_ids": [up_id, dn_id],
+                    "type": "market"
+                });
+                if let Err(e) = ws.send(Message::Text(sub.to_string())).await {
+                    warn!("Polymarket WS subscribe error: {}", e);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+
+                let mut up_book = TickBookSide::default();
+                let mut dn_book = TickBookSide::default();
+                let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
+                let mut rollover_iv = tokio::time::interval(Duration::from_secs(2));
+                ping_iv.tick().await;
+                rollover_iv.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = ping_iv.tick() => {
+                            if let Err(e) = ws.send(Message::Text("PING".to_string())).await {
+                                warn!("Polymarket WS PING failed: {}", e);
+                                break;
+                            }
+                        }
+                        _ = rollover_iv.tick() => {
+                            let cur_win = {
+                                let inner = state.inner.lock().unwrap();
+                                inner.active_window.as_ref().map(|w| w.window_id.clone())
+                            };
+                            if cur_win.as_deref() != Some(win_id.as_str()) {
+                                info!("Polymarket WS switching window from {} -> {:?}", win_id, cur_win);
+                                break;
+                            }
+                        }
+                        maybe_msg = ws.next() => {
+                            let Some(msg) = maybe_msg else { break };
+                            match msg {
+                                Ok(Message::Text(txt)) => {
+                                    if txt == "PONG" || txt.is_empty() {
+                                        continue;
+                                    }
+                                    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                                        continue;
+                                    };
+                                    let mut any_upd = false;
+                                    let mut any_gap = false;
+                                    if let Some(arr) = val.as_array() {
+                                        for ev in arr {
+                                            let (u, g) = process_clob_event(ev, &up_id, &dn_id, &mut up_book, &mut dn_book);
+                                            any_upd |= u;
+                                            any_gap |= g;
+                                        }
+                                    } else {
+                                        let (u, g) = process_clob_event(&val, &up_id, &dn_id, &mut up_book, &mut dn_book);
+                                        any_upd = u;
+                                        any_gap = g;
+                                    }
+
+                                    if any_gap {
+                                        warn!("Polymarket WS seq gap detected on {}; reconnecting for snapshot", win_id);
+                                        // Force REST fallback until fresh snapshot lands
+                                        let mut inner = state.inner.lock().unwrap();
+                                        if let Some(w) = inner.active_window.as_mut() {
+                                            if w.window_id == win_id {
+                                                w.ws_last_ts = 0.0;
+                                            }
+                                        }
+                                        break;
+                                    }
+
+                                    if any_upd {
+                                        let recv = now_sec();
+                                        let up_asks = up_book.top_asks(25);
+                                        let up_bids = up_book.top_bids(25);
+                                        let down_asks = dn_book.top_asks(25);
+                                        let down_bids = dn_book.top_bids(25);
+                                        let mut inner = state.inner.lock().unwrap();
+                                        if let Some(w) = inner.active_window.as_mut() {
+                                            if w.window_id == win_id {
+                                                w.up_asks = up_asks;
+                                                w.up_bids = up_bids;
+                                                w.down_asks = down_asks;
+                                                w.down_bids = down_bids;
+                                                w.last_book_ts = recv;
+                                                w.ws_last_ts = recv;
+                                                w.book_source = "WS".to_string();
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Message::Ping(p)) => {
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Err(e) => {
+                                    warn!("Polymarket WS read error: {}", e);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Polymarket WS connect failed: {}", e);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 /// Polls Polymarket Gamma /events API for closed windows to fetch official Chainlink TWAP60 resolution.
 pub async fn run_settlement_poller(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("pm-btc5m-shadow/0.2")
+        .user_agent("pm-btc5m-shadow/0.4")
         .build()
         .expect("reqwest client");
 
@@ -476,6 +793,7 @@ pub async fn run_raw_recorder(state: AppState) {
 
     loop {
         let health = state.feed_health();
+        let now = now_sec();
         {
             let mut inner = state.inner.lock().unwrap();
             if inner.last_feed_healthy != health.all_healthy {
@@ -502,25 +820,92 @@ pub async fn run_raw_recorder(state: AppState) {
                 inner.last_feed_healthy = health.all_healthy;
             }
 
+            let twap_so_far = inner
+                .active_window
+                .as_ref()
+                .and_then(|w| inner.twap_so_far(w.close_ts.round() as i64, now.floor() as i64));
+            let time_remaining_s = inner
+                .active_window
+                .as_ref()
+                .map(|w| (w.close_ts - now).max(0.0));
+            let top5 = |lvls: &[BookLevel]| -> Vec<[f64; 2]> {
+                lvls.iter().take(5).map(|l| [l.price, l.size]).collect()
+            };
+
             let date = chrono::Utc::now().format("%Y%m%d").to_string();
             let path = format!("{}/ticks_{}.jsonl", raw_dir, date);
             let record = serde_json::json!({
-                "ts": now_sec(),
+                "ts": now,
                 "spot_mid": inner.last_spot_mid,
                 "spot_spread": inner.last_spot_spread,
+                "binance_mid": inner.binance.as_ref().map(|q| q.mid),
+                "coinbase_mid": inner.coinbase.as_ref().map(|q| q.mid),
                 "basis_bn_cb": inner.ema_basis_bn_cb,
+                "inst_basis": inner.last_inst_basis,
                 "sigma_ewma": inner.vol_tracker.current_sigma(),
+                "sigma_fast": inner.vol_tracker.fast_sigma(),
+                "sigma_10m": inner.vol_tracker.baseline_10m_sigma(),
+                "vol_shock_ratio": inner.vol_tracker.vol_shock_ratio(),
                 "vol_quantile": inner.vol_tracker.current_quantile(),
                 "feed_health": health,
                 "window_id": inner.active_window.as_ref().map(|w| &w.window_id),
+                "time_remaining_s": time_remaining_s,
                 "strike_k": inner.active_window.as_ref().and_then(|w| w.strike_k),
+                "strike_k_is_exact": inner.active_window.as_ref().map(|w| w.strike_k_is_exact),
+                "twap_so_far": twap_so_far,
+                "book_source": inner.active_window.as_ref().map(|w| &w.book_source),
                 "up_best_ask": inner.active_window.as_ref().and_then(|w| w.up_asks.first()).map(|l| l.price),
+                "up_best_bid": inner.active_window.as_ref().and_then(|w| w.up_bids.first()).map(|l| l.price),
                 "down_best_ask": inner.active_window.as_ref().and_then(|w| w.down_asks.first()).map(|l| l.price),
+                "down_best_bid": inner.active_window.as_ref().and_then(|w| w.down_bids.first()).map(|l| l.price),
+                "up_bids_top5": inner.active_window.as_ref().map(|w| top5(&w.up_bids)),
+                "up_asks_top5": inner.active_window.as_ref().map(|w| top5(&w.up_asks)),
+                "down_bids_top5": inner.active_window.as_ref().map(|w| top5(&w.down_bids)),
+                "down_asks_top5": inner.active_window.as_ref().map(|w| top5(&w.down_asks)),
             });
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = writeln!(f, "{}", record);
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clob_ws_book_and_price_change_filter_by_asset_id() {
+        let mut up = TickBookSide::default();
+        let mut dn = TickBookSide::default();
+
+        let snap = serde_json::json!({
+            "event_type": "book",
+            "asset_id": "UP_TOK",
+            "bids": [{"price": "0.55", "size": "10"}],
+            "asks": [{"price": "0.57", "size": "20"}]
+        });
+        let (u, gap) = process_clob_event(&snap, "UP_TOK", "DN_TOK", &mut up, &mut dn);
+        assert!(u && !gap);
+        assert_eq!(up.top_bids(1)[0].price, 0.55);
+        assert_eq!(up.top_asks(1)[0].price, 0.57);
+        assert!(dn.top_bids(1).is_empty());
+
+        // Mirrored price_change carrying both UP and DN entries + removal (size "0")
+        let delta = serde_json::json!({
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "UP_TOK", "side": "SELL", "price": "0.57", "size": "0", "seq": 1},
+                {"asset_id": "UP_TOK", "side": "SELL", "price": "0.58", "size": "15", "seq": 2},
+                {"asset_id": "DN_TOK", "side": "BUY", "price": "0.42", "size": "30", "seq": 1}
+            ]
+        });
+        let (u2, gap2) = process_clob_event(&delta, "UP_TOK", "DN_TOK", &mut up, &mut dn);
+        assert!(u2 && !gap2);
+        assert_eq!(up.top_asks(1)[0].price, 0.58);
+        assert_eq!(up.top_asks(1)[0].size, 15.0);
+        assert_eq!(dn.top_bids(1)[0].price, 0.42);
+        assert!(dn.top_asks(1).is_empty());
     }
 }

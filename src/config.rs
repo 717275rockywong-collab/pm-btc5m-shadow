@@ -15,12 +15,18 @@ pub struct AppConfig {
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v3 + Student-t)
+    // Math pricing (TWAP60 v4 + variance-matched Student-t)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
     pub oracle_noise_usd: f64,
+    pub oracle_noise_bps: f64,
     pub base_edge: f64,
+    pub value_min_edge: f64, // Higher required edge in low-price band (< $0.50)
+    pub market_prior_alpha: f64, // Weight on model vs Polymarket midpoint [0.30, 1.0]
+    pub vol_shock_ratio_max: f64, // Pause new entries when fast/10m sigma spikes above this ratio
+    pub require_exact_strike: bool, // Fail-closed when strike_k came from OHLC/spot fallback
+    pub retry_cooldown_secs: f64, // Cooldown before re-evaluating same window:dir after skip
     pub est_slippage_base: f64,
     pub kelly_multiplier: f64,
     pub max_exposure_pct: f64,
@@ -61,17 +67,22 @@ impl AppConfig {
             // Hard no-entry zone T <= 15s preserved; scan Late-Window [16, 90]s
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
-            // v3 research finding: favorites [$0.80, $0.94] are frequently overpriced (-2% to -7% EV),
-            // while TWAP60 lock-in mispricings appear strongly across [$0.15, $0.94] (+3% to +10% EV).
+            // v4 keeps value band [$0.15, $0.94] but requires higher edge (<$0.50) + market-prior shrinkage
             price_min: env_parse("PRICE_MIN", 0.15),
             price_max: env_parse("PRICE_MAX", 0.94),
 
-            // 1s EWMA (lambda=0.96) blended 30/70 with 10m realized vol; df=5.0 beat df=4.0 on 600-window ECE
+            // 1s EWMA (lambda=0.96) + fast defensive EWMA + 10m realized vol; variance-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
             base_edge: env_parse("BASE_EDGE", 0.03),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.70),
+            vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
+            require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
+            retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.18),
             max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.04),
@@ -125,8 +136,23 @@ impl AppConfig {
         if self.oracle_noise_usd < 0.0 || self.oracle_noise_usd > 50.0 {
             bail!("ORACLE_NOISE_USD must be in [0.0, 50.0]");
         }
+        if self.oracle_noise_bps < 0.0 || self.oracle_noise_bps > 20.0 {
+            bail!("ORACLE_NOISE_BPS must be in [0.0, 20.0]");
+        }
         if !(0.02..=0.06).contains(&self.base_edge) {
             bail!("BASE_EDGE must be in [0.02, 0.06]");
+        }
+        if !(self.base_edge..=0.12).contains(&self.value_min_edge) {
+            bail!("VALUE_MIN_EDGE must be in [BASE_EDGE, 0.12]");
+        }
+        if !(0.30..=1.0).contains(&self.market_prior_alpha) {
+            bail!("MARKET_PRIOR_ALPHA must be in [0.30, 1.0]");
+        }
+        if !(1.2..=6.0).contains(&self.vol_shock_ratio_max) {
+            bail!("VOL_SHOCK_RATIO_MAX must be in [1.2, 6.0]");
+        }
+        if !(1.0..=60.0).contains(&self.retry_cooldown_secs) {
+            bail!("RETRY_COOLDOWN_SECS must be in [1.0, 60.0]");
         }
         if !(0.125..=0.25).contains(&self.kelly_multiplier) {
             bail!("KELLY_MULTIPLIER must be in [0.125, 0.25] (1/8 to 1/4 Kelly)");
