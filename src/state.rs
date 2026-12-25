@@ -8,8 +8,19 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 pub const STRATEGY_VERSION: &str = "plan-c-v5-guard-reset";
+
+#[derive(Clone)]
+pub struct CachedApiMetrics {
+    pub cached_at_ts: f64,
+    pub plan_c: db::LedgerMetrics,
+    pub plan_b: db::LedgerMetrics,
+    pub probe: db::LedgerMetrics,
+    pub trades: Vec<db::RecentTradeRow>,
+    pub events: Vec<db::SystemEventRow>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CexQuote {
@@ -96,6 +107,9 @@ pub struct InnerState {
     /// Seeded 1-minute Coinbase TWAP proxy keyed by minute start unix_sec
     pub candle_twap_fallback: BTreeMap<i64, f64>,
     pub last_eval: Option<EvalTelemetry>,
+    pub last_eval_us: u64,
+    pub pending_markouts: bool,
+    pub metrics_cache: Option<CachedApiMetrics>,
     pub started_at_ts: f64,
 }
 
@@ -180,6 +194,8 @@ impl InnerState {
 pub struct AppState {
     pub cfg: Arc<AppConfig>,
     pub inner: Arc<Mutex<InnerState>>,
+    pub eval_notify: Arc<Notify>,
+    pub window_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -215,6 +231,15 @@ impl AppState {
         let plan_b_bankroll = db::compute_ledger_metrics(&conn, "plan_b", cfg.initial_bankroll)
             .map(|m| m.bankroll)
             .unwrap_or(cfg.initial_bankroll);
+
+        let pending_markouts: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM markouts m JOIN paper_trades t ON t.trade_uid = m.trade_uid WHERE t.fill_status = 'FILLED' AND (m.ts_3s IS NULL OR m.ts_10s IS NULL))",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
 
         let mut filled_window_dir = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
@@ -277,6 +302,8 @@ impl AppState {
 
         Ok(Self {
             cfg: Arc::new(cfg),
+            eval_notify: Arc::new(Notify::new()),
+            window_notify: Arc::new(Notify::new()),
             inner: Arc::new(Mutex::new(InnerState {
                 binance: None,
                 coinbase: None,
@@ -297,6 +324,9 @@ impl AppState {
                 price_history_1s: VecDeque::with_capacity(1200),
                 candle_twap_fallback: BTreeMap::new(),
                 last_eval: None,
+                last_eval_us: 0,
+                pending_markouts,
+                metrics_cache: None,
                 started_at_ts: now_ts,
             })),
         })

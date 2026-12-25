@@ -54,7 +54,7 @@ struct PendingSignal {
 }
 
 fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &str, reason: &str) {
-    let inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap();
     let _ = inner.db.execute(
         r#"
         INSERT OR IGNORE INTO paper_trades (
@@ -100,6 +100,7 @@ fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &st
             now_sec(),
         ],
     );
+    inner.metrics_cache = None;
 }
 
 fn spawn_delayed_fill(state: AppState, sig: PendingSignal) {
@@ -253,6 +254,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
                 "#,
                 params![sig.trade_uid, fill_price, spot_at_fill, spread_at_fill, fill_ts],
             );
+            inner.pending_markouts = true;
             info!(
                 "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} (sig={:.3}) ev={:.4} latency={}ms",
                 sig.ledger_type,
@@ -273,10 +275,14 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             sig.ledger_type, sig.window_id, sig.direction, outcome.skip_reason
         );
     }
+    inner.metrics_cache = None;
 }
 
 fn update_markouts(state: &AppState, ts: f64) {
-    let inner = state.inner.lock().unwrap();
+    let mut inner = state.inner.lock().unwrap();
+    if !inner.pending_markouts {
+        return;
+    }
     let spot_now = inner.last_spot_mid;
     if spot_now <= 0.0 {
         return;
@@ -309,6 +315,11 @@ fn update_markouts(state: &AppState, ts: f64) {
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
         .unwrap_or_default()
     };
+
+    if pending.is_empty() {
+        inner.pending_markouts = false;
+        return;
+    }
 
     for (uid, win_id, dir, fill_ts, fill_price, spot_at_fill, ts_3s, ts_10s) in pending {
         let age = ts - fill_ts;
@@ -561,6 +572,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                 "[SETTLED] ({}) {} {} {} won={} net_pnl=${:.2} attr={}",
                 settle_source, ledger_type, win_id, dir, won, net_pnl, attribution
             );
+            inner.metrics_cache = None;
         }
     }
 }
@@ -932,24 +944,51 @@ fn evaluate_once(
 }
 
 pub async fn run_shadow_orchestrator(state: AppState) {
-    info!("Shadow orchestrator v5 (epoch={}, guard-reset) started (eval=500ms, Late-Window 16–90s)", state.cfg.ledger_epoch);
+    info!(
+        "Shadow orchestrator v5 (epoch={}, event-driven 25ms coalesce, Late-Window 16–90s) started",
+        state.cfg.ledger_epoch
+    );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
     let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();
-    let mut tick_count: u64 = 0;
+    let mut last_eval_inst = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut last_maint_ts = 0.0_f64;
+    let mut maint_count: u64 = 0;
 
     loop {
-        let ts = now_sec();
-        evaluate_once(&state, &mut last_attempt_ts, &mut blocked_window_keys);
-        update_markouts(&state, ts);
-        settle_closed_windows(&state, ts);
-
-        tick_count += 1;
-        // Prune only expired windows (never blindly wipe active window keys)
-        if tick_count % 120 == 0 {
-            last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
-            blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
+        // Wake instantly on Binance/Coinbase/Polymarket WS updates; fall back to 150ms timer
+        tokio::select! {
+            _ = state.eval_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
         }
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Coalesce rapid WS bursts to at most ~40 evaluations/sec (25ms floor)
+        let elapsed = last_eval_inst.elapsed();
+        if elapsed < Duration::from_millis(25) {
+            tokio::time::sleep(Duration::from_millis(25) - elapsed).await;
+        }
+
+        let eval_start = std::time::Instant::now();
+        evaluate_once(&state, &mut last_attempt_ts, &mut blocked_window_keys);
+        let eval_us = eval_start.elapsed().as_micros() as u64;
+        last_eval_inst = std::time::Instant::now();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.last_eval_us = eval_us;
+        }
+
+        // Run SQLite markout & settlement maintenance every 1000ms (never on every WS wake)
+        let ts = now_sec();
+        if ts - last_maint_ts >= 1.0 {
+            last_maint_ts = ts;
+            update_markouts(&state, ts);
+            settle_closed_windows(&state, ts);
+            maint_count += 1;
+            if maint_count % 60 == 0 {
+                last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
+                blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 use crate::db::{
     self, build_launch_gates, compute_ledger_metrics, recent_events, recent_trades,
 };
-use crate::state::{AppState, EvalTelemetry, STRATEGY_VERSION};
+use crate::state::{AppState, CachedApiMetrics, EvalTelemetry, STRATEGY_VERSION};
 use axum::{
     extract::State,
     response::{Html, IntoResponse, Json},
@@ -17,6 +17,7 @@ struct PaperSnapshotResponse {
     strategy_version: &'static str,
     ledger_epoch: String,
     uptime_secs: u64,
+    eval_latency_us: u64,
     initial_bankroll: f64,
     calibration_version: String,
     feed_health: crate::state::FeedHealth,
@@ -49,11 +50,13 @@ struct WindowSummary {
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let fh = state.feed_health();
+    let eval_latency_us = state.inner.lock().unwrap().last_eval_us;
     Json(serde_json::json!({
         "ok": true,
         "mode": "SHADOW_READ_ONLY",
         "strategy_version": STRATEGY_VERSION,
         "ledger_epoch": state.cfg.ledger_epoch,
+        "eval_latency_us": eval_latency_us,
         "feed_status": fh.status,
     }))
 }
@@ -63,48 +66,64 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
     let feed_health = state.feed_health();
     let initial = state.cfg.initial_bankroll;
 
-    let inner = state.inner.lock().unwrap();
-    let plan_c = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
-    let plan_b = compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default();
-    let probe = compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default();
-    let gates = build_launch_gates(&plan_c, initial);
-    let all_gates_passed = gates.iter().all(|g| g.passed);
-    let buckets = inner.bandit.snapshot_sorted();
-    let trades = recent_trades(&inner.db, 20).unwrap_or_default();
-    let events = recent_events(&inner.db, 20).unwrap_or_default();
-    let active_window = inner.active_window.as_ref().map(|w| WindowSummary {
-        window_id: w.window_id.clone(),
-        strike_k: w.strike_k,
-        time_remaining_s: (w.close_ts - now_ts).max(0.0),
-        up_best_ask: w.up_asks.first().map(|l| l.price),
-        down_best_ask: w.down_asks.first().map(|l| l.price),
-    });
+    let payload = {
+        let mut inner = state.inner.lock().unwrap();
+        let cached = match &inner.metrics_cache {
+            Some(c) if (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
+            _ => {
+                let fresh = CachedApiMetrics {
+                    cached_at_ts: now_ts,
+                    plan_c: compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default(),
+                    plan_b: compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default(),
+                    probe: compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default(),
+                    trades: recent_trades(&inner.db, 20).unwrap_or_default(),
+                    events: recent_events(&inner.db, 20).unwrap_or_default(),
+                };
+                inner.metrics_cache = Some(fresh.clone());
+                fresh
+            }
+        };
 
-    Json(PaperSnapshotResponse {
-        mode: "SHADOW_READ_ONLY",
-        strategy_version: STRATEGY_VERSION,
-        ledger_epoch: state.cfg.ledger_epoch.clone(),
-        uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
-        initial_bankroll: initial,
-        calibration_version: inner.calibration.version_id.clone(),
-        feed_health,
-        spot_mid: inner.last_spot_mid,
-        spot_spread: inner.last_spot_spread,
-        basis_bn_cb: inner.ema_basis_bn_cb,
-        sigma_ewma: inner.vol_tracker.current_sigma(),
-        vol_quantile: inner.vol_tracker.current_quantile(),
-        active_window,
-        last_eval: inner.last_eval.clone(),
-        watchdog: inner.watchdog.clone(),
-        gates,
-        all_gates_passed,
-        plan_c,
-        plan_b,
-        probe,
-        buckets,
-        recent_trades: trades,
-        recent_events: events,
-    })
+        let gates = build_launch_gates(&cached.plan_c, initial);
+        let all_gates_passed = gates.iter().all(|g| g.passed);
+        let buckets = inner.bandit.snapshot_sorted();
+        let active_window = inner.active_window.as_ref().map(|w| WindowSummary {
+            window_id: w.window_id.clone(),
+            strike_k: w.strike_k,
+            time_remaining_s: (w.close_ts - now_ts).max(0.0),
+            up_best_ask: w.up_asks.first().map(|l| l.price),
+            down_best_ask: w.down_asks.first().map(|l| l.price),
+        });
+
+        PaperSnapshotResponse {
+            mode: "SHADOW_READ_ONLY",
+            strategy_version: STRATEGY_VERSION,
+            ledger_epoch: state.cfg.ledger_epoch.clone(),
+            uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
+            eval_latency_us: inner.last_eval_us,
+            initial_bankroll: initial,
+            calibration_version: inner.calibration.version_id.clone(),
+            feed_health,
+            spot_mid: inner.last_spot_mid,
+            spot_spread: inner.last_spot_spread,
+            basis_bn_cb: inner.ema_basis_bn_cb,
+            sigma_ewma: inner.vol_tracker.current_sigma(),
+            vol_quantile: inner.vol_tracker.current_quantile(),
+            active_window,
+            last_eval: inner.last_eval.clone(),
+            watchdog: inner.watchdog.clone(),
+            gates,
+            all_gates_passed,
+            plan_c: cached.plan_c,
+            plan_b: cached.plan_b,
+            probe: cached.probe,
+            buckets,
+            recent_trades: cached.trades,
+            recent_events: cached.events,
+        }
+    };
+
+    Json(payload)
 }
 
 async fn paper_html_handler() -> Html<&'static str> {

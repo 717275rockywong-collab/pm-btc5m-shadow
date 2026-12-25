@@ -1,25 +1,22 @@
 use crate::db;
 use crate::simulator::BookLevel;
-use crate::state::{ActiveWindow, AppState, CexQuote};
+use crate::state::{ActiveWindow, AppState, CexQuote, InnerState};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::time::Duration;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use tracing::{info, warn};
 
 fn now_sec() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
-/// Basis-neutral BTC/USD composite spot:
-/// Anchors to Coinbase BTC-USD (matches Chainlink BTC/USD without USDT basis distortion),
-/// and blends 35% basis-adjusted Binance BTC/USDT for lower-latency lead-lag reaction.
-fn update_spot_composite(state: &AppState) {
-    let ts = now_sec();
+/// Basis-neutral BTC/USD composite spot update while caller holds `InnerState` lock
+/// (avoids double mutex lock/unlock on every CEX tick).
+fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
     let sec = ts.floor() as i64;
-    let mut inner = state.inner.lock().unwrap();
 
     // Update rolling basis EMA only when both venues have fresh quotes (< 3s)
     if let (Some(b), Some(c)) = (&inner.binance, &inner.coinbase) {
@@ -60,7 +57,8 @@ fn update_spot_composite(state: &AppState) {
 pub async fn seed_candles_from_coinbase(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
-        .user_agent("pm-btc5m-shadow/0.2")
+        .tcp_nodelay(true)
+        .user_agent("pm-btc5m-shadow/0.5")
         .build()
         .expect("reqwest client");
 
@@ -109,12 +107,12 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
     }
 }
 
-/// Read-only Binance BTC/USDT bookTicker WebSocket feed.
+/// Read-only Binance BTC/USDT bookTicker WebSocket feed (TCP_NODELAY + single-lock update).
 pub async fn run_binance_feed(state: AppState) {
     let url = "wss://stream.binance.com:9443/ws/btcusdt@bookTicker";
     loop {
-        info!("Connecting read-only Binance WS: {}", url);
-        match connect_async(url).await {
+        info!("Connecting read-only Binance WS (TCP_NODELAY): {}", url);
+        match connect_async_with_config(url, None, true).await {
             Ok((mut ws, _)) => {
                 info!("Binance WS connected");
                 while let Some(msg) = ws.next().await {
@@ -137,8 +135,9 @@ pub async fn run_binance_feed(state: AppState) {
                                     {
                                         let mut inner = state.inner.lock().unwrap();
                                         inner.binance = Some(quote);
+                                        update_spot_composite_locked(&mut inner, recv);
                                     }
-                                    update_spot_composite(&state);
+                                    state.eval_notify.notify_one();
                                 }
                             }
                         }
@@ -157,16 +156,16 @@ pub async fn run_binance_feed(state: AppState) {
                 warn!("Binance WS connect failed: {}", e);
             }
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-/// Read-only Coinbase BTC-USD ticker + heartbeat WebSocket feed.
+/// Read-only Coinbase BTC-USD ticker + heartbeat WebSocket feed (TCP_NODELAY + single-lock update).
 pub async fn run_coinbase_feed(state: AppState) {
     let url = "wss://ws-feed.exchange.coinbase.com";
     loop {
-        info!("Connecting read-only Coinbase WS: {}", url);
-        match connect_async(url).await {
+        info!("Connecting read-only Coinbase WS (TCP_NODELAY): {}", url);
+        match connect_async_with_config(url, None, true).await {
             Ok((mut ws, _)) => {
                 let sub = serde_json::json!({
                     "type": "subscribe",
@@ -203,8 +202,9 @@ pub async fn run_coinbase_feed(state: AppState) {
                                                 {
                                                     let mut inner = state.inner.lock().unwrap();
                                                     inner.coinbase = Some(quote);
+                                                    update_spot_composite_locked(&mut inner, recv);
                                                 }
-                                                update_spot_composite(&state);
+                                                state.eval_notify.notify_one();
                                             }
                                         }
                                         Some("heartbeat") => {
@@ -235,7 +235,7 @@ pub async fn run_coinbase_feed(state: AppState) {
                 warn!("Coinbase WS connect failed: {}", e);
             }
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -265,7 +265,9 @@ fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
 pub async fn run_polymarket_poller(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
-        .user_agent("pm-btc5m-shadow/0.2")
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent("pm-btc5m-shadow/0.5")
         .build()
         .expect("reqwest client");
 
@@ -401,6 +403,10 @@ pub async fn run_polymarket_poller(state: AppState) {
                         ws_last_ts: existing_ws_ts,
                         book_source: "REST".to_string(),
                     };
+                    let mut notify_new_window = false;
+                    if is_new {
+                        notify_new_window = true;
+                    }
                     let _ = inner.db.execute(
                         r#"
                         INSERT INTO market_windows (
@@ -423,6 +429,11 @@ pub async fn run_polymarket_poller(state: AppState) {
                         ],
                     );
                     inner.active_window = Some(win);
+                    drop(inner);
+                    if notify_new_window {
+                        state.window_notify.notify_waiters();
+                    }
+                    state.eval_notify.notify_one();
                 }
             }
         }
@@ -603,8 +614,8 @@ pub async fn run_polymarket_ws(state: AppState) {
             continue;
         }
 
-        info!("Connecting read-only Polymarket CLOB WS for {}", win_id);
-        match connect_async(url).await {
+        info!("Connecting read-only Polymarket CLOB WS (TCP_NODELAY) for {}", win_id);
+        match connect_async_with_config(url, None, true).await {
             Ok((mut ws, _)) => {
                 let sub = serde_json::json!({
                     "assets_ids": [up_id, dn_id],
@@ -619,9 +630,7 @@ pub async fn run_polymarket_ws(state: AppState) {
                 let mut up_book = TickBookSide::default();
                 let mut dn_book = TickBookSide::default();
                 let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
-                let mut rollover_iv = tokio::time::interval(Duration::from_secs(2));
                 ping_iv.tick().await;
-                rollover_iv.tick().await;
 
                 loop {
                     tokio::select! {
@@ -631,13 +640,13 @@ pub async fn run_polymarket_ws(state: AppState) {
                                 break;
                             }
                         }
-                        _ = rollover_iv.tick() => {
+                        _ = state.window_notify.notified() => {
                             let cur_win = {
                                 let inner = state.inner.lock().unwrap();
                                 inner.active_window.as_ref().map(|w| w.window_id.clone())
                             };
                             if cur_win.as_deref() != Some(win_id.as_str()) {
-                                info!("Polymarket WS switching window from {} -> {:?}", win_id, cur_win);
+                                info!("Polymarket WS switching window immediately {} -> {:?}", win_id, cur_win);
                                 break;
                             }
                         }
@@ -683,18 +692,21 @@ pub async fn run_polymarket_ws(state: AppState) {
                                         let up_bids = up_book.top_bids(25);
                                         let down_asks = dn_book.top_asks(25);
                                         let down_bids = dn_book.top_bids(25);
-                                        let mut inner = state.inner.lock().unwrap();
-                                        if let Some(w) = inner.active_window.as_mut() {
-                                            if w.window_id == win_id {
-                                                w.up_asks = up_asks;
-                                                w.up_bids = up_bids;
-                                                w.down_asks = down_asks;
-                                                w.down_bids = down_bids;
-                                                w.last_book_ts = recv;
-                                                w.ws_last_ts = recv;
-                                                w.book_source = "WS".to_string();
+                                        {
+                                            let mut inner = state.inner.lock().unwrap();
+                                            if let Some(w) = inner.active_window.as_mut() {
+                                                if w.window_id == win_id {
+                                                    w.up_asks = up_asks;
+                                                    w.up_bids = up_bids;
+                                                    w.down_asks = down_asks;
+                                                    w.down_bids = down_bids;
+                                                    w.last_book_ts = recv;
+                                                    w.ws_last_ts = recv;
+                                                    w.book_source = "WS".to_string();
+                                                }
                                             }
                                         }
+                                        state.eval_notify.notify_one();
                                     }
                                 }
                                 Ok(Message::Ping(p)) => {
@@ -714,7 +726,7 @@ pub async fn run_polymarket_ws(state: AppState) {
                 warn!("Polymarket WS connect failed: {}", e);
             }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -722,7 +734,9 @@ pub async fn run_polymarket_ws(state: AppState) {
 pub async fn run_settlement_poller(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .user_agent("pm-btc5m-shadow/0.4")
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent("pm-btc5m-shadow/0.5")
         .build()
         .expect("reqwest client");
 
@@ -787,14 +801,18 @@ pub async fn run_settlement_poller(state: AppState) {
 }
 
 /// Asynchronous raw JSONL recorder + Fail-Closed health state transition logger.
+/// Builds the JSON line under lock, releases the mutex immediately, then writes via
+/// a persistent rotated BufWriter<File> so disk I/O never stalls WS feeds or HTTP.
 pub async fn run_raw_recorder(state: AppState) {
     let raw_dir = state.cfg.raw_dir();
     let _ = fs::create_dir_all(&raw_dir);
+    let mut current_date = String::new();
+    let mut writer: Option<BufWriter<std::fs::File>> = None;
 
     loop {
         let health = state.feed_health();
         let now = now_sec();
-        {
+        let line = {
             let mut inner = state.inner.lock().unwrap();
             if inner.last_feed_healthy != health.all_healthy {
                 if health.all_healthy {
@@ -818,6 +836,7 @@ pub async fn run_raw_recorder(state: AppState) {
                     );
                 }
                 inner.last_feed_healthy = health.all_healthy;
+                inner.metrics_cache = None;
             }
 
             let twap_so_far = inner
@@ -832,9 +851,7 @@ pub async fn run_raw_recorder(state: AppState) {
                 lvls.iter().take(5).map(|l| [l.price, l.size]).collect()
             };
 
-            let date = chrono::Utc::now().format("%Y%m%d").to_string();
-            let path = format!("{}/ticks_{}.jsonl", raw_dir, date);
-            let record = serde_json::json!({
+            serde_json::json!({
                 "ts": now,
                 "spot_mid": inner.last_spot_mid,
                 "spot_spread": inner.last_spot_spread,
@@ -862,9 +879,22 @@ pub async fn run_raw_recorder(state: AppState) {
                 "up_asks_top5": inner.active_window.as_ref().map(|w| top5(&w.up_asks)),
                 "down_bids_top5": inner.active_window.as_ref().map(|w| top5(&w.down_bids)),
                 "down_asks_top5": inner.active_window.as_ref().map(|w| top5(&w.down_asks)),
-            });
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = writeln!(f, "{}", record);
+            })
+            .to_string()
+        };
+
+        // Mutex released before any filesystem I/O
+        let date = chrono::Utc::now().format("%Y%m%d").to_string();
+        if date != current_date || writer.is_none() {
+            let path = format!("{}/ticks_{}.jsonl", raw_dir, date);
+            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+                current_date = date;
+                writer = Some(BufWriter::new(f));
+            }
+        }
+        if let Some(w) = writer.as_mut() {
+            if writeln!(w, "{}", line).is_err() || w.flush().is_err() {
+                writer = None;
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
