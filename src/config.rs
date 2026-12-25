@@ -16,7 +16,7 @@ pub struct AppConfig {
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v5 + variance-matched Student-t + stronger market prior)
+    // Math pricing (TWAP60 v6 + variance-matched Student-t + market prior + anti-knife)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
@@ -25,6 +25,9 @@ pub struct AppConfig {
     pub base_edge: f64,
     pub value_min_edge: f64, // Higher required edge in mid-price band (< $0.65)
     pub market_prior_alpha: f64, // Weight on model vs Polymarket midpoint [0.30, 1.0]
+    pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
+    pub max_ask_drop_2s: f64, // Skip entry if target best_ask plunged > this in last 2s
+    pub max_adverse_fill_drop: f64, // Reject delayed fill if vwap crashed > this below best_ask_at_sig
     pub vol_shock_ratio_max: f64, // Pause new entries when fast/10m sigma spikes above this ratio
     pub require_exact_strike: bool, // Fail-closed when strike_k came from OHLC/spot fallback
     pub retry_cooldown_secs: f64, // Cooldown before re-evaluating same window:dir after skip
@@ -62,7 +65,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v5-20261225".to_string());
+            .unwrap_or_else(|| "v6-20261225".to_string());
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -75,7 +78,7 @@ impl AppConfig {
             // Hard no-entry zone T <= 15s preserved; scan Late-Window [16, 90]s
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
-            // v5 excludes [$0.15, $0.54] underdog phantom-EV zone; trades [$0.55, $0.94]
+            // Trade favorite/mid-high band [$0.55, $0.94] strictly enforced both at signal & fill
             price_min: env_parse("PRICE_MIN", 0.55),
             price_max: env_parse("PRICE_MAX", 0.94),
 
@@ -84,10 +87,15 @@ impl AppConfig {
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 1.2),
+            // v6 raises oracle noise floor to 2.0 bps (~$10 at $50k) covering open+close TWAP60 uncertainty
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
             base_edge: env_parse("BASE_EDGE", 0.03),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.60),
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.55),
+            // Anti-falling-knife microstructure guards
+            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
+            max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
+            max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
@@ -156,6 +164,15 @@ impl AppConfig {
         }
         if !(0.30..=1.0).contains(&self.market_prior_alpha) {
             bail!("MARKET_PRIOR_ALPHA must be in [0.30, 1.0]");
+        }
+        if !(0.05..=0.50).contains(&self.max_model_market_divergence) {
+            bail!("MAX_MODEL_MARKET_DIVERGENCE must be in [0.05, 0.50]");
+        }
+        if !(0.01..=0.25).contains(&self.max_ask_drop_2s) {
+            bail!("MAX_ASK_DROP_2S must be in [0.01, 0.25]");
+        }
+        if !(0.005..=0.15).contains(&self.max_adverse_fill_drop) {
+            bail!("MAX_ADVERSE_FILL_DROP must be in [0.005, 0.15]");
         }
         if !(1.2..=6.0).contains(&self.vol_shock_ratio_max) {
             bail!("VOL_SHOCK_RATIO_MAX must be in [1.2, 6.0]");

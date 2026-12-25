@@ -13,15 +13,18 @@ fn now_sec() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
-/// Basis-neutral BTC/USD composite spot update while caller holds `InnerState` lock
-/// (avoids double mutex lock/unlock on every CEX tick).
+/// Basis-neutral BTC/USD composite spot update while caller holds `InnerState` lock.
+/// Anchors long-run USD level to Coinbase via rolling BN-CB basis EMA, while letting
+/// low-latency basis-adjusted Binance lead (70/30 when both fresh, up to 100% when CB lags)
+/// so stale Coinbase ticker intervals never cause Polymarket toxic-flow sniping.
 fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
     let sec = ts.floor() as i64;
 
-    // Update rolling basis EMA only when both venues have fresh quotes (< 3s)
+    // Update rolling basis EMA only when both venues printed very recently (< 0.8s)
+    // so sudden Binance impulses don't distort the basis before Coinbase catches up.
     if let (Some(b), Some(c)) = (&inner.binance, &inner.coinbase) {
-        if (ts - b.recv_ts) < 3.0
-            && (ts - c.recv_ts) < 3.0
+        if (ts - b.recv_ts) < 0.8
+            && (ts - c.recv_ts) < 0.8
             && b.mid.is_finite()
             && c.mid.is_finite()
             && b.mid > 0.0
@@ -41,8 +44,18 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
         (Some(b), Some(c)) => {
             let basis = inner.ema_basis_bn_cb.unwrap_or(b.mid - c.mid);
             let bn_usd = b.mid - basis;
-            let comp_mid = 0.65 * c.mid + 0.35 * bn_usd;
-            let comp_spread = 0.65 * c.spread + 0.35 * b.spread;
+            let cb_age = (ts - c.recv_ts).max(0.0);
+            let bn_age = (ts - b.recv_ts).max(0.0);
+            let w_bn = if bn_age < 0.5 && cb_age > 2.0 {
+                1.0
+            } else if bn_age < 0.5 && cb_age > 0.8 {
+                0.90
+            } else {
+                0.70
+            };
+            let w_cb = 1.0 - w_bn;
+            let comp_mid = w_bn * bn_usd + w_cb * c.mid;
+            let comp_spread = w_bn * b.spread + w_cb * c.spread;
             (comp_mid, comp_spread)
         }
         (None, Some(c)) => (c.mid, c.spread),
@@ -443,7 +456,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                     };
                     let existing_ws_ts = prev_ref.map(|w| w.ws_last_ts).unwrap_or(0.0);
 
-                    let win = ActiveWindow {
+                    let mut win = ActiveWindow {
                         window_id: slug.clone(),
                         condition_id: cached_cond.clone(),
                         up_token_id: cached_up.clone(),
@@ -464,10 +477,19 @@ pub async fn run_polymarket_poller(state: AppState) {
                         down_bids: dn_bids_opt.unwrap_or_else(|| {
                             prev_ref.map(|w| w.down_bids.clone()).unwrap_or_default()
                         }),
+                        up_ask_hist: prev_ref
+                            .map(|w| w.up_ask_hist.clone())
+                            .unwrap_or_default(),
+                        down_ask_hist: prev_ref
+                            .map(|w| w.down_ask_hist.clone())
+                            .unwrap_or_default(),
                         last_book_ts,
                         ws_last_ts: existing_ws_ts,
                         book_source: "REST".to_string(),
                     };
+                    if got_up && got_dn {
+                        win.record_best_asks(book_ts);
+                    }
                     let notify_new_window = is_new;
                     let _ = inner.db.execute(
                         r#"
@@ -788,6 +810,7 @@ pub async fn run_polymarket_ws(state: AppState) {
                                                     w.last_book_ts = recv;
                                                     w.ws_last_ts = recv;
                                                     w.book_source = "WS".to_string();
+                                                    w.record_best_asks(recv);
                                                 }
                                             }
                                         }

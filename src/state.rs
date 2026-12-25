@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v5-guard-reset";
+pub const STRATEGY_VERSION: &str = "plan-c-v6-anti-knife";
 
 #[derive(Clone)]
 pub struct CachedApiMetrics {
@@ -47,9 +47,61 @@ pub struct ActiveWindow {
     pub up_bids: Vec<BookLevel>,
     pub down_asks: Vec<BookLevel>,
     pub down_bids: Vec<BookLevel>,
+    #[serde(skip)]
+    pub up_ask_hist: VecDeque<(f64, f64)>,
+    #[serde(skip)]
+    pub down_ask_hist: VecDeque<(f64, f64)>,
     pub last_book_ts: f64,
     pub ws_last_ts: f64,
     pub book_source: String,
+}
+
+impl ActiveWindow {
+    pub fn record_best_asks(&mut self, ts: f64) {
+        if let Some(a) = self.up_asks.first() {
+            if a.price.is_finite() && a.price > 0.0 && a.price < 1.0 {
+                self.up_ask_hist.push_back((ts, a.price));
+                while let Some(&(t, _)) = self.up_ask_hist.front() {
+                    if ts - t > 3.5 || self.up_ask_hist.len() > 200 {
+                        self.up_ask_hist.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(a) = self.down_asks.first() {
+            if a.price.is_finite() && a.price > 0.0 && a.price < 1.0 {
+                self.down_ask_hist.push_back((ts, a.price));
+                while let Some(&(t, _)) = self.down_ask_hist.front() {
+                    if ts - t > 3.5 || self.down_ask_hist.len() > 200 {
+                        self.down_ask_hist.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Maximum drop from peak best_ask over the trailing `lookback_s` seconds to `cur_ask`.
+    pub fn recent_ask_drop(&self, direction: &str, now_ts: f64, lookback_s: f64, cur_ask: f64) -> f64 {
+        let hist = if direction == "UP" {
+            &self.up_ask_hist
+        } else {
+            &self.down_ask_hist
+        };
+        let mut peak = cur_ask;
+        for &(t, px) in hist.iter().rev() {
+            if now_ts - t > lookback_s {
+                break;
+            }
+            if px > peak {
+                peak = px;
+            }
+        }
+        (peak - cur_ask).max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,7 +355,7 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v5 (epoch={}) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, kelly={:.2}, cap={:.1}%/{:.1}%",
+                "Shadow engine v6 (epoch={}, anti-knife) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, div_max={:.2}, crash2s={:.2}, fill_drop={:.2}, kelly={:.2}, cap={:.1}%/{:.1}%",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
                 cfg.price_min,
@@ -312,6 +364,9 @@ impl AppState {
                 cfg.base_edge,
                 cfg.value_min_edge,
                 cfg.market_prior_alpha,
+                cfg.max_model_market_divergence,
+                cfg.max_ask_drop_2s,
+                cfg.max_adverse_fill_drop,
                 cfg.kelly_multiplier,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0
@@ -408,5 +463,31 @@ impl AppState {
             coinbase_age_ms: c_age,
             polymarket_age_ms: p_age,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_window_detects_2s_ask_crash_and_ignores_old_peaks() {
+        let mut w = ActiveWindow {
+            down_asks: vec![BookLevel { price: 0.90, size: 10.0 }],
+            ..Default::default()
+        };
+        w.record_best_asks(100.0);
+        // Peak 0.5 seconds ago ($0.82) -> crashed to $0.75 at t=103.0 -> 7c drop
+        w.down_asks = vec![BookLevel { price: 0.82, size: 10.0 }];
+        w.record_best_asks(102.5);
+        w.down_asks = vec![BookLevel { price: 0.75, size: 10.0 }];
+        w.record_best_asks(103.0);
+
+        let drop_2s = w.recent_ask_drop("DOWN", 103.0, 2.0, 0.75);
+        assert!((drop_2s - 0.07).abs() < 1e-9, "expected 0.07 drop, got {drop_2s}");
+
+        // Rising ask should report 0.0 drop
+        let drop_up = w.recent_ask_drop("DOWN", 103.0, 2.0, 0.85);
+        assert!(drop_up.abs() < 1e-9);
     }
 }

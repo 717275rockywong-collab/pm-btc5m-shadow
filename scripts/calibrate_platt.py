@@ -191,14 +191,14 @@ def load_samples_from_ticks(conn: sqlite3.Connection, ticks_dir: Path, df: float
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v5)")
+    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v6)")
     parser.add_argument("--db", default="./data/shadow.db", help="Path to SQLite shadow.db")
     parser.add_argument("--ticks-dir", default="", help="Optional raw JSONL ticks dir (eliminates selection bias)")
     parser.add_argument("--out", default="./data/calibration.json", help="Output calibration JSON path")
     parser.add_argument("--method", choices=["temp", "platt"], default="temp", help="temp (1-param) or platt (2-param)")
     parser.add_argument("--min-samples", type=int, default=200, help="Minimum independent samples required")
     parser.add_argument("--df", type=float, default=5.0, help="Student-t degrees of freedom")
-    parser.add_argument("--oracle-noise-bps", type=float, default=1.2, help="Oracle noise bps floor (matches v5 config)")
+    parser.add_argument("--oracle-noise-bps", type=float, default=2.0, help="Oracle noise bps floor (matches v6 config)")
     parser.add_argument("--force", action="store_true", help="Write even if OOS Brier does not improve")
     args = parser.parse_args()
 

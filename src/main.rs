@@ -24,13 +24,16 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v5 (epoch={} READ-ONLY) | bankroll=${:.2} | price=[{:.2},{:.2}] | oracle_bps={:.1} | alpha={:.2} | kelly={:.2} | cap={:.1}%/{:.1}% | port={}",
+        "Starting pm-btc5m-shadow v6 (epoch={} READ-ONLY, anti-knife) | bankroll=${:.2} | price=[{:.2},{:.2}] | oracle_bps={:.1} | alpha={:.2} | div_max={:.2} | crash2s={:.2} | fill_drop={:.2} | kelly={:.2} | cap={:.1}%/{:.1}% | port={}",
         cfg.ledger_epoch,
         cfg.initial_bankroll,
         cfg.price_min,
         cfg.price_max,
         cfg.oracle_noise_bps,
         cfg.market_prior_alpha,
+        cfg.max_model_market_divergence,
+        cfg.max_ask_drop_2s,
+        cfg.max_adverse_fill_drop,
         cfg.kelly_multiplier,
         cfg.max_exposure_pct * 100.0,
         cfg.max_value_exposure_pct * 100.0,

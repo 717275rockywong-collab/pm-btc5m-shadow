@@ -4,7 +4,9 @@ use crate::pricing::{
     apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, net_ev,
     twap60_fair_prob_with_basis,
 };
-use crate::simulator::{sample_latency_ms, walk_asks_for_fill_with_min_edge, BookLevel};
+use crate::simulator::{
+    sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
+};
 use crate::state::{AppState, EvalTelemetry};
 use rusqlite::params;
 use std::collections::HashMap;
@@ -54,7 +56,19 @@ struct PendingSignal {
 }
 
 type PendingMarkoutRow = (String, String, String, f64, f64, f64, Option<f64>, Option<f64>);
-type ClosableTradeRow = (String, String, String, String, f64, f64, f64, f64, f64, f64);
+type ClosableTradeRow = (
+    String,
+    String,
+    String,
+    String,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+);
 
 fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &str, reason: &str) {
     let mut inner = state.inner.lock().unwrap();
@@ -116,6 +130,7 @@ fn spawn_delayed_fill(state: AppState, sig: PendingSignal) {
 fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let fill_ts = now_sec();
     let cfg = &state.cfg;
+    let price_min = cfg.price_min;
     let price_max = cfg.price_max;
 
     let mut inner = state.inner.lock().unwrap();
@@ -134,10 +149,11 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
 
     let spot_at_fill = inner.last_spot_mid;
     let spread_at_fill = inner.last_spot_spread;
+    let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
 
     // Recompute fair probability & market-shrunk p_true post-latency so mid-flight spot
     // reversals properly trigger MISSED_SLIPPAGE instead of filling at a stale edge.
-    let p_true_at_fill = if let Some(close_ts) = close_ts_opt {
+    let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let sigma_now = inner.vol_tracker.current_sigma();
         let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
@@ -159,22 +175,70 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             1.0 - p_up_now
         };
         let p_cal = inner.calibration.apply(p_raw);
-        let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
-        apply_market_prior_shrinkage(p_cal, mid_now, sp_now, cfg.market_prior_alpha)
+        let p_shrunk = apply_market_prior_shrinkage(p_cal, mid_now, sp_now, cfg.market_prior_alpha);
+        (p_cal, p_shrunk)
     } else {
-        sig.p_true
+        (sig.p_fair, sig.p_true)
+    };
+
+    // Guard against mid-flight adverse spot spike or extreme model-vs-market divergence
+    let adverse_flight_spot = if sig.direction == "UP" {
+        sig.spot_s_at_sig - spot_at_fill
+    } else {
+        spot_at_fill - sig.spot_s_at_sig
+    };
+    let flight_spot_limit = (sig.sigma_ewma * spot_at_fill.max(1.0) * 1.5)
+        .max(spot_at_fill.max(1.0) * 0.00015);
+    let divergence_too_wide = match (mid_now, sp_now) {
+        (Some(m), Some(sp)) if sp <= 0.12 => {
+            (p_cal_at_fill - m).abs() > cfg.max_model_market_divergence
+        }
+        _ => false,
     };
 
     // Require at least half of the target edge (floor 0.5%) to survive latency & slippage
     let min_fill_edge = (sig.min_edge_used * 0.5).max(0.005);
-    let outcome = walk_asks_for_fill_with_min_edge(
-        &latest_asks,
-        sig.target_notional_usd,
-        sig.best_ask_at_sig,
-        p_true_at_fill,
-        price_max,
-        min_fill_edge,
-    );
+    let outcome = if divergence_too_wide {
+        FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: latest_asks.first().map(|l| l.price),
+            realized_slippage: latest_asks.first().map(|l| l.price - sig.best_ask_at_sig),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: None,
+            skip_reason: Some(format!(
+                "MODEL_MARKET_DIVERGENCE (p_cal={:.3} vs mid={:.3})",
+                p_cal_at_fill,
+                mid_now.unwrap_or(0.0)
+            )),
+        }
+    } else if adverse_flight_spot > flight_spot_limit {
+        FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: latest_asks.first().map(|l| l.price),
+            realized_slippage: latest_asks.first().map(|l| l.price - sig.best_ask_at_sig),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: None,
+            skip_reason: Some(format!(
+                "ADVERSE_SPOT_REVERSAL (-${:.2} > ${:.2})",
+                adverse_flight_spot, flight_spot_limit
+            )),
+        }
+    } else {
+        walk_asks_for_fill_guarded(
+            &latest_asks,
+            sig.target_notional_usd,
+            sig.best_ask_at_sig,
+            p_true_at_fill,
+            price_min,
+            price_max,
+            min_fill_edge,
+            cfg.max_adverse_fill_drop,
+        )
+    };
 
     // Release opposing-hedge reservation if the delayed fill missed
     if outcome.status != "FILLED" && (sig.ledger_type == "plan_b" || sig.ledger_type == "plan_c") {
@@ -426,7 +490,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
         let trades: Vec<ClosableTradeRow> = {
             let Ok(mut stmt) = inner.db.prepare(
                 r#"
-                SELECT trade_uid, ledger_type, direction, bucket_id, shares, notional_usd, taker_fee, ev_at_sig, spot_s_at_sig, sigma_ewma
+                SELECT trade_uid, ledger_type, direction, bucket_id, shares, notional_usd, taker_fee, ev_at_sig, spot_s_at_sig, sigma_ewma, best_ask_at_sig
                 FROM paper_trades
                 WHERE window_id = ?1 AND fill_status = 'FILLED' AND won IS NULL
                 "#,
@@ -445,6 +509,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             })
             .ok()
@@ -463,6 +528,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             ev_at_sig,
             spot_s_at_sig,
             sigma_ewma,
+            best_ask_at_sig,
         ) in trades
         {
             let won = (dir == "UP" && outcome == 1) || (dir == "DOWN" && outcome == 0);
@@ -470,9 +536,10 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             let net_pnl = payout - notional;
             let gross_pnl = payout - (notional - taker_fee);
 
-            let (m3, m10, sm3, sm10, spread_fill, spot_at_fill): (
+            let (m3, m10, sm3, sm10, spread_fill, spot_at_fill, fill_price): (
                 Option<f64>,
                 Option<f64>,
+                f64,
                 f64,
                 f64,
                 f64,
@@ -480,19 +547,41 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             ) = inner
                 .db
                 .query_row(
-                    "SELECT markout_3s, markout_10s, COALESCE(spot_move_3s, 0.0), COALESCE(spot_move_10s, 0.0), COALESCE(spread_at_fill, 0.5), COALESCE(spot_at_fill, ?2) FROM markouts WHERE trade_uid = ?1",
-                    params![uid, spot_s_at_sig],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    "SELECT markout_3s, markout_10s, COALESCE(spot_move_3s, 0.0), COALESCE(spot_move_10s, 0.0), COALESCE(spread_at_fill, 0.5), COALESCE(spot_at_fill, ?2), COALESCE(fill_price, ?3) FROM markouts WHERE trade_uid = ?1",
+                    params![uid, spot_s_at_sig, best_ask_at_sig],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
                 )
-                .unwrap_or((None, None, 0.0, 0.0, 0.5, spot_s_at_sig));
+                .unwrap_or((None, None, 0.0, 0.0, 0.5, spot_s_at_sig, best_ask_at_sig));
+
+            // Capture adverse drops that happened during the 150-250ms flight before fill_ts
+            let pre_fill_px_delta = fill_price - best_ask_at_sig;
+            let eff_m3 = m3.map(|m| m.min(m + pre_fill_px_delta));
+            let eff_m10 = m10.map(|m| m.min(m + pre_fill_px_delta));
+            let flight_adverse_spot = if dir == "UP" {
+                spot_s_at_sig - spot_at_fill
+            } else {
+                spot_at_fill - spot_s_at_sig
+            };
+            let eff_sm3 = sm3.max(sm3 + flight_adverse_spot);
+            let eff_sm10 = sm10.max(sm10 + flight_adverse_spot);
 
             let (attribution, adverse_flag) = classify_attribution_vol(
                 won,
                 ev_at_sig,
-                m3,
-                m10,
-                sm3,
-                sm10,
+                eff_m3,
+                eff_m10,
+                eff_sm3,
+                eff_sm10,
                 spread_fill,
                 spot_at_fill,
                 sigma_ewma,
@@ -674,14 +763,16 @@ fn evaluate_once(
         let (up_mid, up_sp) = book_mid_and_spread(&win.up_bids, &win.up_asks);
         let (dn_mid, dn_sp) = book_mid_and_spread(&win.down_bids, &win.down_asks);
 
+        let p_cal_up = inner.calibration.apply(p_fair_up);
+        let p_cal_dn = inner.calibration.apply(p_fair_down);
         let p_true_up = apply_market_prior_shrinkage(
-            inner.calibration.apply(p_fair_up),
+            p_cal_up,
             up_mid,
             up_sp,
             cfg.market_prior_alpha,
         );
         let p_true_dn = apply_market_prior_shrinkage(
-            inner.calibration.apply(p_fair_down),
+            p_cal_dn,
             dn_mid,
             dn_sp,
             cfg.market_prior_alpha,
@@ -725,15 +816,15 @@ fn evaluate_once(
         if in_window && gates_ok {
             let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
             if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
-                let candidates: [(&'static str, f64, f64, Option<f64>); 2] = [
-                    ("UP", p_fair_up, p_true_up, up_best_ask),
-                    ("DOWN", p_fair_down, p_true_dn, dn_best_ask),
+                let candidates = [
+                    ("UP", p_fair_up, p_cal_up, p_true_up, up_best_ask, up_mid, up_sp),
+                    ("DOWN", p_fair_down, p_cal_dn, p_true_dn, dn_best_ask, dn_mid, dn_sp),
                 ];
 
                 let mut any_in_band = false;
                 let mut any_triggered = false;
 
-                for (dir, p_fair, p_true, maybe_ask) in candidates {
+                for (dir, p_fair, p_cal, p_true, maybe_ask, maybe_mid, maybe_sp) in candidates {
                     let Some(best_ask) = maybe_ask else {
                         continue;
                     };
@@ -741,6 +832,28 @@ fn evaluate_once(
                         continue;
                     }
                     any_in_band = true;
+
+                    // Anti-falling-knife #1: do not buy a contract whose best ask just plunged in the last 2s
+                    let drop_2s = win.recent_ask_drop(dir, ts, 2.0, best_ask);
+                    if drop_2s > cfg.max_ask_drop_2s {
+                        status_reason = format!(
+                            "{}_ASK_CRASHING_2S (-{:.2} > -{:.2})",
+                            dir, drop_2s, cfg.max_ask_drop_2s
+                        );
+                        continue;
+                    }
+
+                    // Anti-falling-knife #2: extreme model-vs-market divergence signals stale spot or hidden news
+                    if let (Some(mid), Some(sp)) = (maybe_mid, maybe_sp) {
+                        if sp <= 0.12 && (p_cal - mid).abs() > cfg.max_model_market_divergence {
+                            status_reason = format!(
+                                "{}_DIVERGENCE_{:.0}PCT_SKIP",
+                                dir,
+                                (p_cal - mid).abs() * 100.0
+                            );
+                            continue;
+                        }
+                    }
 
                     // Tiered minimum edge: mid-price band (< $0.65) demands higher edge margin
                     let band_base_edge = if best_ask < 0.65 {
@@ -967,7 +1080,7 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v5 (epoch={}, event-driven 25ms coalesce, Late-Window 16–90s) started",
+        "Shadow orchestrator v6 (epoch={}, anti-knife, event-driven 25ms coalesce, Late-Window 16–90s) started",
         state.cfg.ledger_epoch
     );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
