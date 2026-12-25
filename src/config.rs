@@ -178,6 +178,21 @@ impl AppConfig {
         {
             bail!("LATENCY bounds must stay inside [100, 300] ms");
         }
+        if !(0.005..=0.20).contains(&self.watchdog_max_daily_drawdown_pct) {
+            bail!("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT must be in [0.005, 0.20]");
+        }
+        if !(1..=20).contains(&self.watchdog_max_consec_losses) {
+            bail!("WATCHDOG_MAX_CONSEC_LOSSES must be in [1, 20]");
+        }
+        if !(1000..=30000).contains(&self.feed_heartbeat_timeout_ms) {
+            bail!("FEED_HEARTBEAT_TIMEOUT_MS must be in [1000, 30000]");
+        }
+        if !(200..=10000).contains(&self.feed_max_clock_lag_ms) {
+            bail!("FEED_MAX_CLOCK_LAG_MS must be in [200, 10000]");
+        }
+        if !(0.0..=0.05).contains(&self.est_slippage_base) {
+            bail!("EST_SLIPPAGE_BASE must be in [0.0, 0.05]");
+        }
         Ok(())
     }
 

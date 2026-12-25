@@ -117,9 +117,9 @@ def load_samples_from_trades(conn: sqlite3.Connection):
         existing = best_by_key.get(key)
         # Prefer plan_b (uncensored control ledger) over plan_c
         if existing is None or (existing[0] != "plan_b" and ledger == "plan_b"):
-            best_by_key[key] = (ledger, float(sig_ts), float(p_fair), float(won))
+            best_by_key[key] = (ledger, win_id, float(sig_ts), float(p_fair), float(won))
 
-    samples = [(sig_ts, p_fair, won) for (_, sig_ts, p_fair, won) in best_by_key.values()]
+    samples = [(sig_ts, win_id, p_fair, won) for (_, win_id, sig_ts, p_fair, won) in best_by_key.values()]
     samples.sort(key=lambda x: x[0])
     return samples
 
@@ -176,25 +176,29 @@ def load_samples_from_ticks(conn: sqlite3.Connection, ticks_dir: Path, df: float
                     te = (t - w) + (w / 3.0)
 
                 noise_usd = max(4.5, float(spot) * (oracle_noise_bps / 10000.0))
-                var_tot = max(1e-16, float(sigma) ** 2 * te + (noise_usd / float(spot)) ** 2)
+                inst_basis = rec.get("inst_basis")
+                ema_basis = rec.get("basis_bn_cb")
+                basis_drift = abs(float(inst_basis) - float(ema_basis)) if (inst_basis is not None and ema_basis is not None) else 0.0
+                eff_oracle_usd = math.hypot(noise_usd, basis_drift * 0.5)
+                var_tot = max(1e-16, float(sigma) ** 2 * te + (eff_oracle_usd / float(spot)) ** 2)
                 d2 = (math.log(mu / float(strike_k)) - 0.5 * float(sigma) ** 2 * te) / math.sqrt(var_tot)
                 t_scale = math.sqrt(df / (df - 2.0)) if df > 2.0 else 1.0
                 p_up = student_t_cdf_approx(d2 * t_scale, df)
-                buckets[key] = (float(ts), p_up, float(outcomes[win_id]))
+                buckets[key] = (float(ts), win_id, p_up, float(outcomes[win_id]))
 
     samples = sorted(buckets.values(), key=lambda x: x[0])
     return samples
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v4)")
+    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v5)")
     parser.add_argument("--db", default="./data/shadow.db", help="Path to SQLite shadow.db")
     parser.add_argument("--ticks-dir", default="", help="Optional raw JSONL ticks dir (eliminates selection bias)")
     parser.add_argument("--out", default="./data/calibration.json", help="Output calibration JSON path")
     parser.add_argument("--method", choices=["temp", "platt"], default="temp", help="temp (1-param) or platt (2-param)")
     parser.add_argument("--min-samples", type=int, default=200, help="Minimum independent samples required")
     parser.add_argument("--df", type=float, default=5.0, help="Student-t degrees of freedom")
-    parser.add_argument("--oracle-noise-bps", type=float, default=2.0, help="Oracle noise bps floor")
+    parser.add_argument("--oracle-noise-bps", type=float, default=1.2, help="Oracle noise bps floor (matches v5 config)")
     parser.add_argument("--force", action="store_true", help="Write even if OOS Brier does not improve")
     args = parser.parse_args()
 
@@ -216,19 +220,27 @@ def main():
         conn.close()
         return 0
 
-    split = max(1, int(len(samples) * 0.8))
-    train = samples[:split]
-    val = samples[split:]
+    # Strict chronological split by window_id so slices of the same 5m window never leak across train/val
+    win_order = []
+    seen_wins = set()
+    for _, win_id, _, _ in samples:
+        if win_id not in seen_wins:
+            seen_wins.add(win_id)
+            win_order.append(win_id)
+    win_split = max(1, int(len(win_order) * 0.8))
+    train_wins = set(win_order[:win_split])
+    train = [s for s in samples if s[1] in train_wins]
+    val = [s for s in samples if s[1] not in train_wins]
     if len(val) < 10:
         print(f"[SKIP] Validation split too small ({len(val)} samples).")
         conn.close()
         return 0
 
-    tr_x = [logit(p) for _, p, _ in train]
-    tr_y = [y for _, _, y in train]
-    va_p = [p for _, p, _ in val]
-    va_x = [logit(p) for _, p, _ in val]
-    va_y = [y for _, _, y in val]
+    tr_x = [logit(p) for _, _, p, _ in train]
+    tr_y = [y for _, _, _, y in train]
+    va_p = [p for _, _, p, _ in val]
+    va_x = [logit(p) for _, _, p, _ in val]
+    va_y = [y for _, _, _, y in val]
 
     brier_before = brier_score(va_p, va_y)
     ece_before = ece_score(va_p, va_y)
@@ -248,7 +260,7 @@ def main():
         conn.close()
         return 0
 
-    version_id = f"{args.method}-v4-{int(time.time())}"
+    version_id = f"{args.method}-v5-{int(time.time())}"
     payload = {
         "version_id": version_id,
         "method": "PLATT",  # Pricing loader uses generic sigmoid(a * logit(p) + b)

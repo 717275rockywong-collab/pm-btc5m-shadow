@@ -17,8 +17,10 @@ from pathlib import Path
 def band_label(price: float) -> str:
     if price < 0.40:
         return "[0.15, 0.40)"
+    if price < 0.55:
+        return "[0.40, 0.55)"
     if price < 0.70:
-        return "[0.40, 0.70)"
+        return "[0.55, 0.70)"
     return "[0.70, 0.94]"
 
 
@@ -79,7 +81,7 @@ def main():
         by_band = defaultdict(list)
         for r in rows:
             by_band[band_label(r[0] or 0.0)].append(r)
-        for band in ("[0.15, 0.40)", "[0.40, 0.70)", "[0.70, 0.94]"):
+        for band in ("[0.15, 0.40)", "[0.40, 0.55)", "[0.55, 0.70)", "[0.70, 0.94]"):
             br = by_band.get(band, [])
             if not br:
                 continue

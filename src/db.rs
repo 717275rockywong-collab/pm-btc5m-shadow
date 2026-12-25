@@ -1,4 +1,4 @@
-use crate::defense::{BucketSnapshot, BucketState};
+use crate::defense::{BucketSnapshot, BucketState, HardWatchdog};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ pub struct LedgerMetrics {
     pub actual_win_rate_pct: f64,
     pub avg_pred_prob_pct: f64,
     pub calibration_error_pct: f64,
+    pub binned_ece_pct: f64,
     pub adverse_selection_count: u64,
     pub adverse_selection_rate_pct: f64,
 }
@@ -208,6 +209,7 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
             d2                  REAL NOT NULL,
             p_fair              REAL NOT NULL,
             p_true              REAL NOT NULL,
+            p_true_at_fill      REAL,
             best_ask_at_sig     REAL NOT NULL,
             est_slippage        REAL NOT NULL,
             min_edge_used       REAL NOT NULL,
@@ -295,6 +297,8 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
         );
         "#,
     )?;
+    // Safe idempotent migration for existing v5 SQLite databases
+    let _ = conn.execute("ALTER TABLE paper_trades ADD COLUMN p_true_at_fill REAL", []);
     Ok(conn)
 }
 
@@ -366,6 +370,22 @@ pub fn log_event(conn: &Connection, category: &str, severity: &str, summary: &st
     );
 }
 
+pub fn save_watchdog(conn: &Connection, wd: &HardWatchdog) -> Result<()> {
+    let json = serde_json::to_string(wd)?;
+    write_meta(conn, "watchdog_state", &json)
+}
+
+pub fn load_watchdog(conn: &Connection) -> Option<HardWatchdog> {
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM engine_meta WHERE key = 'watchdog_state'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    serde_json::from_str::<HardWatchdog>(&raw).ok()
+}
+
 pub fn compute_ledger_metrics(
     conn: &Connection,
     ledger_type: &str,
@@ -395,6 +415,9 @@ pub fn compute_ledger_metrics(
     let mut running = initial_bankroll;
     let mut wins = 0u64;
     let mut sum_pred = 0.0;
+    let mut bin_counts = [0u64; 10];
+    let mut bin_pred_sum = [0.0f64; 10];
+    let mut bin_win_sum = [0.0f64; 10];
 
     for row in rows {
         let (status, won, p_true, net_pnl, attribution, skip_reason) = row?;
@@ -408,6 +431,10 @@ pub fn compute_ledger_metrics(
                     wins += 1;
                 }
                 sum_pred += p_true;
+                let idx = ((p_true.clamp(0.0, 0.999999) * 10.0).floor() as usize).min(9);
+                bin_counts[idx] += 1;
+                bin_pred_sum[idx] += p_true;
+                bin_win_sum[idx] += if w == 1 { 1.0 } else { 0.0 };
                 let pnl = net_pnl.unwrap_or(0.0);
                 running += pnl;
                 if running > peak {
@@ -439,11 +466,19 @@ pub fn compute_ledger_metrics(
         m.skip_rate_pct = (m.skipped_trades as f64 / m.total_signals as f64) * 100.0;
     }
     if m.settled_trades > 0 {
-        m.actual_win_rate_pct = (wins as f64 / m.settled_trades as f64) * 100.0;
-        m.avg_pred_prob_pct = (sum_pred / m.settled_trades as f64) * 100.0;
+        let n = m.settled_trades as f64;
+        m.actual_win_rate_pct = (wins as f64 / n) * 100.0;
+        m.avg_pred_prob_pct = (sum_pred / n) * 100.0;
         m.calibration_error_pct = (m.actual_win_rate_pct - m.avg_pred_prob_pct).abs();
-        m.adverse_selection_rate_pct =
-            (m.adverse_selection_count as f64 / m.settled_trades as f64) * 100.0;
+        let mut ece = 0.0f64;
+        for i in 0..10 {
+            if bin_counts[i] > 0 {
+                let c = bin_counts[i] as f64;
+                ece += (c / n) * ((bin_pred_sum[i] / c) - (bin_win_sum[i] / c)).abs();
+            }
+        }
+        m.binned_ece_pct = ece * 100.0;
+        m.adverse_selection_rate_pct = (m.adverse_selection_count as f64 / n) * 100.0;
     }
 
     Ok(m)
@@ -461,7 +496,7 @@ pub fn build_launch_gates(plan_c: &LedgerMetrics, initial_bankroll: f64) -> Vec<
         },
         GateStatus {
             id: "calibration_error".to_string(),
-            label: "機率校準誤差 < 2.0%".to_string(),
+            label: "平均校準偏差 < 2.0%".to_string(),
             current_display: format!("{:.2}%", plan_c.calibration_error_pct),
             target_display: "< 2.00%".to_string(),
             passed: plan_c.settled_trades >= 10 && plan_c.calibration_error_pct < 2.0,
@@ -611,6 +646,55 @@ mod tests {
             .unwrap();
         assert_eq!(kept_count, 1);
         drop(conn_again);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_persists_across_reopen_and_binned_ece_works() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pm_shadow_wd_test_{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shadow.db");
+        let db_str = db_path.to_string_lossy().to_string();
+
+        let conn = init_db(&db_str).unwrap();
+        let mut wd = HardWatchdog::new(200.0, 0.035, 4);
+        wd.on_plan_c_settlement(false, 196.0);
+        wd.on_plan_c_settlement(false, 192.0);
+        save_watchdog(&conn, &wd).unwrap();
+        drop(conn);
+
+        let conn2 = init_db(&db_str).unwrap();
+        let loaded = load_watchdog(&conn2).expect("expected saved watchdog");
+        assert_eq!(loaded.consecutive_losses, 2);
+        assert!(loaded.kill_switch_active);
+        assert!((loaded.daily_peak_bankroll - 200.0).abs() < 1e-9);
+
+        // Two cancelling biases across bins: 0.60 loses (err 0.60), 0.90 wins (err 0.10)?
+        // Better: 0.30 wins (bin 3: pred=0.3, win=1 -> 0.7), 0.70 loses (bin 7: pred=0.7, win=0 -> 0.7)
+        // Mean bias = |0.5 - 0.5| = 0%, while binned ECE = 70%!
+        conn2
+            .execute(
+                r#"INSERT INTO paper_trades (
+                    trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
+                    signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
+                    sigma_ewma, vol_quantile, d2, p_fair, p_true, best_ask_at_sig, est_slippage,
+                    min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
+                    fill_status, won, net_pnl, created_at
+                ) VALUES
+                ('t1','plan_c','w1','UP','LOW_LATE','ALLOW',1,30,50000,0.1,50000,0.0001,0.5,0,0.3,0.3,0.25,0.004,0.03,0.04,0.01,1,150,'FILLED',1,2.0,1),
+                ('t2','plan_c','w2','UP','LOW_LATE','ALLOW',2,30,50000,0.1,50000,0.0001,0.5,0,0.7,0.7,0.65,0.004,0.03,0.04,0.01,1,150,'FILLED',0,-2.0,2)"#,
+                [],
+            )
+            .unwrap();
+        let m = compute_ledger_metrics(&conn2, "plan_c", 200.0).unwrap();
+        assert!(m.calibration_error_pct < 1e-6);
+        assert!((m.binned_ece_pct - 70.0).abs() < 1e-6);
+        drop(conn2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -177,6 +177,7 @@ async fn paper_html_handler() -> Html<&'static str> {
   </div>
 </div>
 <script>
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
@@ -188,21 +189,22 @@ async function refresh(){
       `[${e.window_id}] T=${e.time_remaining_s.toFixed(1)}s | K=$${e.strike_k.toFixed(2)} | E[TWAP60]=$${e.mu_twap.toFixed(2)} | T_eff=${e.t_eff_s.toFixed(1)}s | UP p=${(e.up_p_fair*100).toFixed(1)}% ask=${e.up_best_ask??'--'} ev=${e.up_ev!=null?(e.up_ev*100).toFixed(2)+'%':'--'} | DN p=${(e.dn_p_fair*100).toFixed(1)}% ask=${e.dn_best_ask??'--'} ev=${e.dn_ev!=null?(e.dn_ev*100).toFixed(2)+'%':'--'} | 狀態: ${e.status_reason}`;
   }
   document.getElementById('gates').innerHTML = d.gates.map(g =>
-    `<div class="card"><div class="muted">${g.label}</div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><strong style="font-size:20px;">${g.current_display}</strong><span class="badge ${g.passed?'pass':'fail'}">${g.passed?'PASS':'FAIL'}</span></div></div>`
+    `<div class="card"><div class="muted">${esc(g.label)}</div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><strong style="font-size:20px;">${esc(g.current_display)}</strong><span class="badge ${g.passed?'pass':'fail'}">${g.passed?'PASS':'FAIL'}</span></div></div>`
   ).join('');
   const rows = [
     ['總成交筆數', d.plan_b.filled_trades, d.plan_c.filled_trades],
     ['跳過率 (Skip Rate)', d.plan_b.skip_rate_pct.toFixed(1)+'%', d.plan_c.skip_rate_pct.toFixed(1)+'%'],
     ['實際勝率 / 預測勝率', `${d.plan_b.actual_win_rate_pct.toFixed(1)}% / ${d.plan_b.avg_pred_prob_pct.toFixed(1)}%`, `${d.plan_c.actual_win_rate_pct.toFixed(1)}% / ${d.plan_c.avg_pred_prob_pct.toFixed(1)}%`],
-    ['校準誤差', d.plan_b.calibration_error_pct.toFixed(2)+'%', d.plan_c.calibration_error_pct.toFixed(2)+'%'],
+    ['平均校準偏差', d.plan_b.calibration_error_pct.toFixed(2)+'%', d.plan_c.calibration_error_pct.toFixed(2)+'%'],
+    ['分箱 ECE (10-bin)', (d.plan_b.binned_ece_pct??0).toFixed(2)+'%', (d.plan_c.binned_ece_pct??0).toFixed(2)+'%'],
     ['逆向選擇中招率', d.plan_b.adverse_selection_rate_pct.toFixed(1)+'%', d.plan_c.adverse_selection_rate_pct.toFixed(1)+'%'],
     ['攔截劣勢訊號', d.plan_b.blocked_by_bandit, d.plan_c.blocked_by_bandit],
     ['累計淨利 (USD)', '$'+d.plan_b.net_pnl.toFixed(2), '$'+d.plan_c.net_pnl.toFixed(2)],
     ['最大回撤 (USD)', '$'+d.plan_b.max_drawdown_usd.toFixed(2), '$'+d.plan_c.max_drawdown_usd.toFixed(2)],
   ];
-  document.getElementById('compare').innerHTML = rows.map(x => `<tr><td>${x[0]}</td><td>${x[1]}</td><td>${x[2]}</td></tr>`).join('');
+  document.getElementById('compare').innerHTML = rows.map(x => `<tr><td>${esc(x[0])}</td><td>${esc(x[1])}</td><td>${esc(x[2])}</td></tr>`).join('');
   document.getElementById('buckets').innerHTML = d.buckets.map(b =>
-    `<tr><td>${b.bucket_id}</td><td>${b.vol_regime}</td><td>${b.time_regime}</td><td>${b.w_k.toFixed(2)}</td><td><span class="badge ${b.state==='ALLOW'?'pass':b.state==='THROTTLE'?'warn':'fail'}">${b.state}</span></td><td>${(b.min_edge_k*100).toFixed(2)}%</td><td>${b.sample_count} / ${b.probe_count}</td></tr>`
+    `<tr><td>${esc(b.bucket_id)}</td><td>${esc(b.vol_regime)}</td><td>${esc(b.time_regime)}</td><td>${Number(b.w_k).toFixed(2)}</td><td><span class="badge ${b.state==='ALLOW'?'pass':b.state==='THROTTLE'?'warn':'fail'}">${esc(b.state)}</span></td><td>${(Number(b.min_edge_k)*100).toFixed(2)}%</td><td>${esc(b.sample_count)} / ${esc(b.probe_count)}</td></tr>`
   ).join('');
 }
 refresh();
@@ -214,10 +216,31 @@ setInterval(refresh, 3000);
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let raw_origins = state.cfg.cors_allowed_origins.trim();
+    let cors = if raw_origins.is_empty() || raw_origins == "*" {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    } else {
+        let parsed: Vec<axum::http::HeaderValue> = raw_origins
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if parsed.is_empty() {
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any)
+        } else {
+            CorsLayer::new()
+                .allow_origin(parsed)
+                .allow_methods(Any)
+                .allow_headers(Any)
+        }
+    };
 
     Router::new()
         .route("/health", get(health_handler))

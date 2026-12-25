@@ -28,8 +28,9 @@ pub struct CexQuote {
     pub ask: f64,
     pub mid: f64,
     pub spread: f64,
-    pub exchange_ts: f64,
+    pub exchange_ts: Option<f64>,
     pub recv_ts: f64,
+    pub alive_ts: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -234,8 +235,8 @@ impl AppState {
 
         let pending_markouts: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM markouts m JOIN paper_trades t ON t.trade_uid = m.trade_uid WHERE t.fill_status = 'FILLED' AND (m.ts_3s IS NULL OR m.ts_10s IS NULL))",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM markouts m JOIN paper_trades t ON t.trade_uid = m.trade_uid WHERE t.fill_status = 'FILLED' AND t.won IS NULL AND (m.ts_3s IS NULL OR m.ts_10s IS NULL) AND t.fill_ts >= ?1)",
+                rusqlite::params![now_ts - 180.0],
                 |r| r.get::<_, i64>(0),
             )
             .map(|v| v != 0)
@@ -259,11 +260,29 @@ impl AppState {
         }
 
         let calibration = CalibrationModel::load_or_default(&cfg.calibration_file);
-        let watchdog = HardWatchdog::new(
-            plan_c_bankroll,
-            cfg.watchdog_max_daily_drawdown_pct,
-            cfg.watchdog_max_consec_losses,
-        );
+        let mut watchdog = match db::load_watchdog(&conn) {
+            Some(mut saved_wd) => {
+                saved_wd.max_daily_drawdown_pct = cfg.watchdog_max_daily_drawdown_pct;
+                saved_wd.max_consec_losses = cfg.watchdog_max_consec_losses;
+                saved_wd.daily_peak_bankroll = saved_wd
+                    .daily_peak_bankroll
+                    .max(saved_wd.daily_start_bankroll)
+                    .max(plan_c_bankroll);
+                saved_wd.maybe_rollover_day(plan_c_bankroll);
+                saved_wd
+            }
+            None => HardWatchdog::new(
+                plan_c_bankroll,
+                cfg.watchdog_max_daily_drawdown_pct,
+                cfg.watchdog_max_consec_losses,
+            ),
+        };
+        let _ = db::save_watchdog(&conn, &watchdog);
+        // Ensure peak never sits below current bankroll on clean boot
+        if watchdog.daily_peak_bankroll <= 0.0 {
+            watchdog.daily_peak_bankroll = plan_c_bankroll;
+            let _ = db::save_watchdog(&conn, &watchdog);
+        }
         let vol_tracker = EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min);
 
         if let Some(ref arch) = archived_from {
@@ -341,15 +360,24 @@ impl AppState {
         let (b_ok, b_age) = match &inner.binance {
             Some(q) => {
                 let age = ((now_ts - q.recv_ts) * 1000.0) as i64;
-                let lag = ((now_ts - q.exchange_ts).abs() * 1000.0) as i64;
-                (age <= timeout_ms && lag <= max_lag_ms * 4, age)
+                let lag_ok = q
+                    .exchange_ts
+                    .map(|ex| ((now_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
+                    .unwrap_or(true);
+                (age <= timeout_ms && lag_ok, age)
             }
             None => (false, -1),
         };
         let (c_ok, c_age) = match &inner.coinbase {
             Some(q) => {
-                let age = ((now_ts - q.recv_ts) * 1000.0) as i64;
-                (age <= timeout_ms, age)
+                let quote_age = ((now_ts - q.recv_ts) * 1000.0) as i64;
+                let alive_age = ((now_ts - q.alive_ts) * 1000.0) as i64;
+                let lag_ok = q
+                    .exchange_ts
+                    .map(|ex| ((now_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
+                    .unwrap_or(true);
+                // Allow quiet-market heartbeat to bridge up to 30s without a ticker print, never forever
+                (alive_age <= timeout_ms && quote_age <= 30_000 && lag_ok, quote_age)
             }
             None => (false, -1),
         };

@@ -20,7 +20,13 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
 
     // Update rolling basis EMA only when both venues have fresh quotes (< 3s)
     if let (Some(b), Some(c)) = (&inner.binance, &inner.coinbase) {
-        if (ts - b.recv_ts) < 3.0 && (ts - c.recv_ts) < 3.0 {
+        if (ts - b.recv_ts) < 3.0
+            && (ts - c.recv_ts) < 3.0
+            && b.mid.is_finite()
+            && c.mid.is_finite()
+            && b.mid > 0.0
+            && c.mid > 0.0
+        {
             let inst_basis = b.mid - c.mid;
             inner.last_inst_basis = Some(inst_basis);
             let next = match inner.ema_basis_bn_cb {
@@ -47,8 +53,12 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
         (None, None) => return,
     };
 
+    if !mid.is_finite() || mid <= 0.0 || !spread.is_finite() {
+        return;
+    }
+
     inner.last_spot_mid = mid;
-    inner.last_spot_spread = spread;
+    inner.last_spot_spread = spread.max(0.0);
     inner.record_price_1s(sec, mid);
     inner.vol_tracker.update_1s(mid, sec);
 }
@@ -69,7 +79,7 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
                 // Coinbase returns [time, low, high, open, close, volume] newest first
                 let mut parsed: Vec<(i64, f64, f64)> = rows
                     .into_iter()
-                    .filter(|r| r.len() >= 5)
+                    .filter(|r| r.len() >= 5 && r[1] > 0.0 && r[4] > 0.0)
                     .map(|r| {
                         let t = r[0] as i64;
                         let avg = (r[1] + r[2] + r[3] + r[4]) * 0.25;
@@ -107,7 +117,7 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
     }
 }
 
-/// Read-only Binance BTC/USDT bookTicker WebSocket feed (TCP_NODELAY + single-lock update).
+/// Read-only Binance BTC/USDT bookTicker WebSocket feed (TCP_NODELAY + read timeout + single-lock update).
 pub async fn run_binance_feed(state: AppState) {
     let url = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker";
     loop {
@@ -115,29 +125,45 @@ pub async fn run_binance_feed(state: AppState) {
         match connect_async_with_config(url, None, true).await {
             Ok((mut ws, _)) => {
                 info!("Binance WS connected");
-                while let Some(msg) = ws.next().await {
+                loop {
+                    let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
+                    let msg = match next_msg {
+                        Ok(Some(m)) => m,
+                        Ok(None) => break,
+                        Err(_) => {
+                            warn!("Binance WS read timeout (15s); reconnecting");
+                            break;
+                        }
+                    };
                     match msg {
                         Ok(Message::Text(txt)) => {
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                 let bid = v["b"].as_str().and_then(|s| s.parse::<f64>().ok());
                                 let ask = v["a"].as_str().and_then(|s| s.parse::<f64>().ok());
                                 if let (Some(b), Some(a)) = (bid, ask) {
-                                    let recv = now_sec();
-                                    let mid = (b + a) * 0.5;
-                                    let quote = CexQuote {
-                                        bid: b,
-                                        ask: a,
-                                        mid,
-                                        spread: (a - b).max(0.0),
-                                        exchange_ts: recv,
-                                        recv_ts: recv,
-                                    };
-                                    {
-                                        let mut inner = state.inner.lock().unwrap();
-                                        inner.binance = Some(quote);
-                                        update_spot_composite_locked(&mut inner, recv);
+                                    if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
+                                        let recv = now_sec();
+                                        let exchange_ts = v["E"]
+                                            .as_f64()
+                                            .filter(|&e| e.is_finite() && e > 0.0)
+                                            .map(|e| e / 1000.0);
+                                        let mid = (b + a) * 0.5;
+                                        let quote = CexQuote {
+                                            bid: b,
+                                            ask: a,
+                                            mid,
+                                            spread: (a - b).max(0.0),
+                                            exchange_ts,
+                                            recv_ts: recv,
+                                            alive_ts: recv,
+                                        };
+                                        {
+                                            let mut inner = state.inner.lock().unwrap();
+                                            inner.binance = Some(quote);
+                                            update_spot_composite_locked(&mut inner, recv);
+                                        }
+                                        state.eval_notify.notify_one();
                                     }
-                                    state.eval_notify.notify_one();
                                 }
                             }
                         }
@@ -160,7 +186,7 @@ pub async fn run_binance_feed(state: AppState) {
     }
 }
 
-/// Read-only Coinbase BTC-USD ticker + heartbeat WebSocket feed (TCP_NODELAY + single-lock update).
+/// Read-only Coinbase BTC-USD ticker + heartbeat WebSocket feed (TCP_NODELAY + read timeout + bounded heartbeat).
 pub async fn run_coinbase_feed(state: AppState) {
     let url = "wss://ws-feed.exchange.coinbase.com";
     loop {
@@ -176,7 +202,16 @@ pub async fn run_coinbase_feed(state: AppState) {
                     warn!("Coinbase subscribe error: {}", e);
                 } else {
                     info!("Coinbase WS connected & subscribed BTC-USD (ticker+heartbeat)");
-                    while let Some(msg) = ws.next().await {
+                    loop {
+                        let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
+                        let msg = match next_msg {
+                            Ok(Some(m)) => m,
+                            Ok(None) => break,
+                            Err(_) => {
+                                warn!("Coinbase WS read timeout (15s); reconnecting");
+                                break;
+                            }
+                        };
                         match msg {
                             Ok(Message::Text(txt)) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -189,30 +224,38 @@ pub async fn run_coinbase_feed(state: AppState) {
                                                 .as_str()
                                                 .and_then(|s| s.parse::<f64>().ok());
                                             if let (Some(b), Some(a)) = (bid, ask) {
-                                                let recv = now_sec();
-                                                let mid = (b + a) * 0.5;
-                                                let quote = CexQuote {
-                                                    bid: b,
-                                                    ask: a,
-                                                    mid,
-                                                    spread: (a - b).max(0.0),
-                                                    exchange_ts: recv,
-                                                    recv_ts: recv,
-                                                };
-                                                {
-                                                    let mut inner = state.inner.lock().unwrap();
-                                                    inner.coinbase = Some(quote);
-                                                    update_spot_composite_locked(&mut inner, recv);
+                                                if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
+                                                    let recv = now_sec();
+                                                    let exchange_ts = v["time"]
+                                                        .as_str()
+                                                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                                                        .map(|dt| dt.timestamp_millis() as f64 / 1000.0);
+                                                    let mid = (b + a) * 0.5;
+                                                    let quote = CexQuote {
+                                                        bid: b,
+                                                        ask: a,
+                                                        mid,
+                                                        spread: (a - b).max(0.0),
+                                                        exchange_ts,
+                                                        recv_ts: recv,
+                                                        alive_ts: recv,
+                                                    };
+                                                    {
+                                                        let mut inner = state.inner.lock().unwrap();
+                                                        inner.coinbase = Some(quote);
+                                                        update_spot_composite_locked(&mut inner, recv);
+                                                    }
+                                                    state.eval_notify.notify_one();
                                                 }
-                                                state.eval_notify.notify_one();
                                             }
                                         }
                                         Some("heartbeat") => {
-                                            // Keep recv_ts alive during calm markets so Fail-Closed doesn't flicker
+                                            // Refresh alive_ts (not recv_ts) so heartbeats bridge brief calm
+                                            // intervals (capped at 30s in feed_health) without masking frozen tickers
                                             let recv = now_sec();
                                             let mut inner = state.inner.lock().unwrap();
                                             if let Some(q) = inner.coinbase.as_mut() {
-                                                q.recv_ts = recv;
+                                                q.alive_ts = recv;
                                             }
                                         }
                                         _ => {}
@@ -246,7 +289,7 @@ fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
             let p = item["price"].as_str().and_then(|s| s.parse::<f64>().ok());
             let s = item["size"].as_str().and_then(|s| s.parse::<f64>().ok());
             if let (Some(price), Some(size)) = (p, s) {
-                if price > 0.0 && price < 1.0 && size > 0.0 {
+                if price.is_finite() && size.is_finite() && price > 0.0 && price < 1.0 && size > 0.0 {
                     out.push(BookLevel { price, size });
                 }
             }
@@ -319,53 +362,57 @@ pub async fn run_polymarket_poller(state: AppState) {
                 let (up_res, dn_res) =
                     tokio::join!(client.get(&up_url).send(), client.get(&dn_url).send());
 
-                let mut up_asks = Vec::new();
-                let mut up_bids = Vec::new();
-                let mut down_asks = Vec::new();
-                let mut down_bids = Vec::new();
-                let mut got_book = false;
+                let mut up_asks_opt = None;
+                let mut up_bids_opt = None;
+                let mut dn_asks_opt = None;
+                let mut dn_bids_opt = None;
 
                 if let Ok(r) = up_res {
-                    if let Ok(b) = r.json::<Value>().await {
-                        up_asks = parse_levels(b["asks"].as_array(), true);
-                        up_bids = parse_levels(b["bids"].as_array(), false);
-                        got_book = true;
+                    if r.status().is_success() {
+                        if let Ok(b) = r.json::<Value>().await {
+                            up_asks_opt = Some(parse_levels(b["asks"].as_array(), true));
+                            up_bids_opt = Some(parse_levels(b["bids"].as_array(), false));
+                        }
                     }
                 }
                 if let Ok(r) = dn_res {
-                    if let Ok(b) = r.json::<Value>().await {
-                        down_asks = parse_levels(b["asks"].as_array(), true);
-                        down_bids = parse_levels(b["bids"].as_array(), false);
-                        got_book = true;
+                    if r.status().is_success() {
+                        if let Ok(b) = r.json::<Value>().await {
+                            dn_asks_opt = Some(parse_levels(b["asks"].as_array(), true));
+                            dn_bids_opt = Some(parse_levels(b["bids"].as_array(), false));
+                        }
                     }
                 }
 
-                if got_book {
-                    let mut inner = state.inner.lock().unwrap();
-                    let is_new = inner
-                        .active_window
-                        .as_ref()
-                        .map(|w| w.window_id != slug)
-                        .unwrap_or(true);
-
-                    // Strike K = trailing TWAP60 at open_ts; track whether backed by >= 25 real 1s ticks
-                    let (strike_k, strike_k_is_exact) = if is_new {
-                        let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
-                        if tw.is_some() {
-                            (tw, exact)
-                        } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
-                            (Some(inner.last_spot_mid), false)
-                        } else {
-                            (None, false)
-                        }
-                    } else {
-                        let existing = inner
+                let got_up = up_asks_opt.is_some();
+                let got_dn = dn_asks_opt.is_some();
+                if got_up || got_dn {
+                    let is_new_incomplete = {
+                        let inner = state.inner.lock().unwrap();
+                        let is_new = inner
                             .active_window
                             .as_ref()
-                            .map(|w| (w.strike_k, w.strike_k_is_exact))
-                            .unwrap_or((None, false));
-                        if existing.0.is_some() {
-                            existing
+                            .map(|w| w.window_id != slug)
+                            .unwrap_or(true);
+                        is_new && !(got_up && got_dn)
+                    };
+                    if is_new_incomplete {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        continue;
+                    }
+
+                    let mut inner = state.inner.lock().unwrap();
+                    let same_win_prev = inner
+                        .active_window
+                        .as_ref()
+                        .filter(|w| w.window_id == slug)
+                        .cloned();
+                    let is_new = same_win_prev.is_none();
+
+                    // Strike K = trailing TWAP60 at open_ts; track whether backed by >= 25 real 1s ticks
+                    let (strike_k, strike_k_is_exact) = if let Some(prev) = &same_win_prev {
+                        if prev.strike_k.is_some() {
+                            (prev.strike_k, prev.strike_k_is_exact)
                         } else {
                             let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
                             if tw.is_some() {
@@ -376,15 +423,25 @@ pub async fn run_polymarket_poller(state: AppState) {
                                 (None, false)
                             }
                         }
+                    } else {
+                        let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
+                        if tw.is_some() {
+                            (tw, exact)
+                        } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
+                            (Some(inner.last_spot_mid), false)
+                        } else {
+                            (None, false)
+                        }
                     };
 
                     let book_ts = now_sec();
-                    let existing_ws_ts = inner
-                        .active_window
-                        .as_ref()
-                        .filter(|w| w.window_id == slug)
-                        .map(|w| w.ws_last_ts)
-                        .unwrap_or(0.0);
+                    let prev_ref = same_win_prev.as_ref();
+                    let last_book_ts = if got_up && got_dn {
+                        book_ts
+                    } else {
+                        prev_ref.map(|w| w.last_book_ts).unwrap_or(0.0)
+                    };
+                    let existing_ws_ts = prev_ref.map(|w| w.ws_last_ts).unwrap_or(0.0);
 
                     let win = ActiveWindow {
                         window_id: slug.clone(),
@@ -395,18 +452,23 @@ pub async fn run_polymarket_poller(state: AppState) {
                         close_ts: (bucket_start + 300) as f64,
                         strike_k,
                         strike_k_is_exact,
-                        up_asks,
-                        up_bids,
-                        down_asks,
-                        down_bids,
-                        last_book_ts: book_ts,
+                        up_asks: up_asks_opt.unwrap_or_else(|| {
+                            prev_ref.map(|w| w.up_asks.clone()).unwrap_or_default()
+                        }),
+                        up_bids: up_bids_opt.unwrap_or_else(|| {
+                            prev_ref.map(|w| w.up_bids.clone()).unwrap_or_default()
+                        }),
+                        down_asks: dn_asks_opt.unwrap_or_else(|| {
+                            prev_ref.map(|w| w.down_asks.clone()).unwrap_or_default()
+                        }),
+                        down_bids: dn_bids_opt.unwrap_or_else(|| {
+                            prev_ref.map(|w| w.down_bids.clone()).unwrap_or_default()
+                        }),
+                        last_book_ts,
                         ws_last_ts: existing_ws_ts,
                         book_source: "REST".to_string(),
                     };
-                    let mut notify_new_window = false;
-                    if is_new {
-                        notify_new_window = true;
-                    }
+                    let notify_new_window = is_new;
                     let _ = inner.db.execute(
                         r#"
                         INSERT INTO market_windows (
@@ -467,7 +529,7 @@ impl TickBookSide {
                     item["price"].as_str().and_then(|x| x.parse::<f64>().ok()),
                     item["size"].as_str().and_then(|x| x.parse::<f64>().ok()),
                 ) {
-                    if p > 0.0 && p < 1.0 && s > 0.0 {
+                    if p.is_finite() && s.is_finite() && p > 0.0 && p < 1.0 && s > 0.0 {
                         self.bids.insert(price_to_tick(p), s);
                     }
                 }
@@ -479,7 +541,7 @@ impl TickBookSide {
                     item["price"].as_str().and_then(|x| x.parse::<f64>().ok()),
                     item["size"].as_str().and_then(|x| x.parse::<f64>().ok()),
                 ) {
-                    if p > 0.0 && p < 1.0 && s > 0.0 {
+                    if p.is_finite() && s.is_finite() && p > 0.0 && p < 1.0 && s > 0.0 {
                         self.asks.insert(price_to_tick(p), s);
                     }
                 }
@@ -488,7 +550,7 @@ impl TickBookSide {
     }
 
     fn apply_delta(&mut self, side: &str, price: f64, size: f64) {
-        if price <= 0.0 || price >= 1.0 {
+        if !price.is_finite() || !size.is_finite() || price <= 0.0 || price >= 1.0 {
             return;
         }
         let tick = price_to_tick(price);
@@ -566,6 +628,9 @@ fn process_clob_event(
 
                     if let Some(seq) = ch["seq"].as_i64() {
                         if let Some(prev) = book.last_seq {
+                            if seq <= prev {
+                                continue;
+                            }
                             if seq > prev + 1 {
                                 seq_gap = true;
                             }
@@ -627,14 +692,33 @@ pub async fn run_polymarket_ws(state: AppState) {
                     continue;
                 }
 
+                // Re-verify active window in case a rollover fired during the TCP/TLS handshake
+                let still_active = {
+                    let inner = state.inner.lock().unwrap();
+                    inner
+                        .active_window
+                        .as_ref()
+                        .map(|w| w.window_id == win_id)
+                        .unwrap_or(false)
+                };
+                if !still_active {
+                    info!("Window rolled over during Polymarket WS handshake ({}); reconnecting", win_id);
+                    continue;
+                }
+
                 let mut up_book = TickBookSide::default();
                 let mut dn_book = TickBookSide::default();
                 let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
                 ping_iv.tick().await;
+                let mut last_frame_inst = std::time::Instant::now();
 
                 loop {
                     tokio::select! {
                         _ = ping_iv.tick() => {
+                            if last_frame_inst.elapsed() >= Duration::from_secs(25) {
+                                warn!("Polymarket WS silent for >=25s on {}; reconnecting", win_id);
+                                break;
+                            }
                             if let Err(e) = ws.send(Message::Text("PING".to_string())).await {
                                 warn!("Polymarket WS PING failed: {}", e);
                                 break;
@@ -652,6 +736,7 @@ pub async fn run_polymarket_ws(state: AppState) {
                         }
                         maybe_msg = ws.next() => {
                             let Some(msg) = maybe_msg else { break };
+                            last_frame_inst = std::time::Instant::now();
                             match msg {
                                 Ok(Message::Text(txt)) => {
                                     if txt == "PONG" || txt.is_empty() {
@@ -745,7 +830,7 @@ pub async fn run_settlement_poller(state: AppState) {
         let pending: Vec<String> = {
             let inner = state.inner.lock().unwrap();
             let res = match inner.db.prepare(
-                "SELECT window_id FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND outcome IS NULL LIMIT 10",
+                "SELECT window_id FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND outcome IS NULL ORDER BY close_ts DESC LIMIT 10",
             ) {
                 Ok(mut stmt) => stmt
                     .query_map(rusqlite::params![now], |r| r.get(0))
@@ -937,5 +1022,16 @@ mod tests {
         assert_eq!(up.top_asks(1)[0].size, 15.0);
         assert_eq!(dn.top_bids(1)[0].price, 0.42);
         assert!(dn.top_asks(1).is_empty());
+
+        // Out-of-order stale seq (seq=1 <= last_seq=2) must be ignored
+        let stale = serde_json::json!({
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "UP_TOK", "side": "SELL", "price": "0.58", "size": "999", "seq": 1}
+            ]
+        });
+        let (u3, gap3) = process_clob_event(&stale, "UP_TOK", "DN_TOK", &mut up, &mut dn);
+        assert!(!u3 && !gap3);
+        assert_eq!(up.top_asks(1)[0].size, 15.0);
     }
 }

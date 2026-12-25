@@ -53,6 +53,9 @@ struct PendingSignal {
     latency_ms: u64,
 }
 
+type PendingMarkoutRow = (String, String, String, f64, f64, f64, Option<f64>, Option<f64>);
+type ClosableTradeRow = (String, String, String, String, f64, f64, f64, f64, f64, f64);
+
 fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &str, reason: &str) {
     let mut inner = state.inner.lock().unwrap();
     let _ = inner.db.execute(
@@ -62,13 +65,13 @@ fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &st
             signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
             sigma_ewma, vol_quantile, d2, p_fair, p_true, best_ask_at_sig, est_slippage,
             min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
-            fill_status, skip_reason, created_at
+            fill_status, attribution, skip_reason, created_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26
+            ?24, 'N/A', ?25, ?26
         )
         "#,
         params![
@@ -187,23 +190,28 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     }
 
     let depth_json = serde_json::to_string(&latest_asks).unwrap_or_else(|_| "[]".to_string());
+    let initial_attr = if outcome.status == "FILLED" {
+        "PENDING"
+    } else {
+        "N/A"
+    };
 
     let _ = inner.db.execute(
         r#"
         INSERT OR IGNORE INTO paper_trades (
             trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
             signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
-            sigma_ewma, vol_quantile, d2, p_fair, p_true, best_ask_at_sig, est_slippage,
+            sigma_ewma, vol_quantile, d2, p_fair, p_true, p_true_at_fill, best_ask_at_sig, est_slippage,
             min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
             fill_ts, fill_status, fill_price_vwap, realized_slippage, taker_fee,
-            shares, notional_usd, ev_after_fill, book_depth_json, skip_reason, created_at
+            shares, notional_usd, ev_after_fill, book_depth_json, attribution, skip_reason, created_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11,
-            ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-            ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26, ?27, ?28,
-            ?29, ?30, ?31, ?32, ?33, ?34
+            ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
+            ?20, ?21, ?22, ?23, ?24,
+            ?25, ?26, ?27, ?28, ?29,
+            ?30, ?31, ?32, ?33, ?34, ?35, ?36
         )
         "#,
         params![
@@ -222,6 +230,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             sig.vol_quantile,
             sig.d2,
             sig.p_fair,
+            sig.p_true,
             p_true_at_fill,
             sig.best_ask_at_sig,
             sig.est_slippage,
@@ -239,6 +248,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             outcome.notional_usd,
             outcome.ev_after_fill,
             depth_json,
+            initial_attr,
             outcome.skip_reason,
             fill_ts,
         ],
@@ -288,18 +298,21 @@ fn update_markouts(state: &AppState, ts: f64) {
         return;
     }
 
-    let pending: Vec<(String, String, String, f64, f64, f64, Option<f64>, Option<f64>)> = {
+    let pending: Vec<PendingMarkoutRow> = {
         let Ok(mut stmt) = inner.db.prepare(
             r#"
             SELECT m.trade_uid, t.window_id, t.direction, t.fill_ts, m.fill_price, m.spot_at_fill, m.ts_3s, m.ts_10s
             FROM markouts m
             JOIN paper_trades t ON t.trade_uid = m.trade_uid
-            WHERE t.fill_status = 'FILLED' AND (m.ts_3s IS NULL OR m.ts_10s IS NULL)
+            WHERE t.fill_status = 'FILLED'
+              AND t.won IS NULL
+              AND (m.ts_3s IS NULL OR m.ts_10s IS NULL)
+              AND t.fill_ts >= ?1
             "#,
         ) else {
             return;
         };
-        stmt.query_map([], |r| {
+        stmt.query_map(params![ts - 180.0], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -355,7 +368,8 @@ fn update_markouts(state: &AppState, ts: f64) {
         };
         let markout = exit_px - fill_price;
 
-        if ts_3s.is_none() && age >= 3.0 {
+        // Only capture 3s markout inside [3.0s, 9.5s); never copy a late 10s quote into markout_3s
+        if ts_3s.is_none() && (3.0..9.5).contains(&age) {
             let _ = inner.db.execute(
                 "UPDATE markouts SET ts_3s=?1, mid_3s=?2, spot_3s=?3, markout_3s=?4, spot_move_3s=?5, updated_at=?1 WHERE trade_uid=?6",
                 params![ts, exit_px, spot_now, markout, adverse_spot_move, uid],
@@ -409,7 +423,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             params![settle_px, outcome, ts, win_id],
         );
 
-        let trades: Vec<(String, String, String, String, f64, f64, f64, f64, f64, f64)> = {
+        let trades: Vec<ClosableTradeRow> = {
             let Ok(mut stmt) = inner.db.prepare(
                 r#"
                 SELECT trade_uid, ledger_type, direction, bucket_id, shares, notional_usd, taker_fee, ev_at_sig, spot_s_at_sig, sigma_ewma
@@ -566,6 +580,8 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                         None,
                     );
                 }
+                let wd_snap = inner.watchdog.clone();
+                let _ = db::save_watchdog(&inner.db, &wd_snap);
             }
 
             info!(
@@ -604,6 +620,8 @@ fn evaluate_once(
         let bankroll_b = inner.plan_b_bankroll;
 
         if inner.watchdog.maybe_rollover_day(bankroll_c) {
+            let wd_snap = inner.watchdog.clone();
+            let _ = db::save_watchdog(&inner.db, &wd_snap);
             db::log_event(
                 &inner.db,
                 "WATCHDOG_RESET",
@@ -847,8 +865,10 @@ fn evaluate_once(
                         };
 
                         if inner.watchdog.kill_switch_active {
-                            if !blocked_window_keys.contains_key(&dir_key_c) {
-                                blocked_window_keys.insert(dir_key_c, win.close_ts);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                blocked_window_keys.entry(win_key_c)
+                            {
+                                e.insert(win.close_ts);
                                 let reason = inner
                                     .watchdog
                                     .trigger_reason
@@ -867,8 +887,10 @@ fn evaluate_once(
                                 signals_to_spawn.push(probe_sig);
                             }
                         } else if bucket.state == BucketState::SOFT_BAN {
-                            if !blocked_window_keys.contains_key(&dir_key_c) {
-                                blocked_window_keys.insert(dir_key_c, win.close_ts);
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                blocked_window_keys.entry(win_key_c)
+                            {
+                                e.insert(win.close_ts);
                                 blocked_to_record.push((
                                     base_sig.clone(),
                                     "BLOCKED_SOFT_BAN",
@@ -985,7 +1007,7 @@ pub async fn run_shadow_orchestrator(state: AppState) {
             update_markouts(&state, ts);
             settle_closed_windows(&state, ts);
             maint_count += 1;
-            if maint_count % 60 == 0 {
+            if maint_count.is_multiple_of(60) {
                 last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
                 blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
             }
