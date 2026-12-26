@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v6-anti-knife";
+pub const STRATEGY_VERSION: &str = "plan-c-v7-first-principles";
 
 #[derive(Clone)]
 pub struct CachedApiMetrics {
@@ -18,7 +18,9 @@ pub struct CachedApiMetrics {
     pub plan_c: db::LedgerMetrics,
     pub plan_b: db::LedgerMetrics,
     pub probe: db::LedgerMetrics,
+    pub maker: db::LedgerMetrics,
     pub trades: Vec<db::RecentTradeRow>,
+    pub maker_trades: Vec<db::RecentTradeRow>,
     pub events: Vec<db::SystemEventRow>,
 }
 
@@ -33,6 +35,34 @@ pub struct CexQuote {
     pub alive_ts: f64,
 }
 
+/// Resting virtual Post-Only Maker limit bid tracked in memory until realistically
+/// filled through on Polymarket L2 CLOB or canceled (with realistic post & cancel latency).
+#[derive(Debug, Clone)]
+pub struct PendingMakerOrder {
+    pub trade_uid: String,
+    pub window_id: String,
+    pub direction: &'static str,
+    pub bucket_id: String,
+    pub bucket_state_at_sig: String,
+    pub signal_ts: f64,
+    pub active_from_ts: f64,
+    pub cancel_effective_ts: Option<f64>,
+    pub time_remaining_s: f64,
+    pub spot_s_at_sig: f64,
+    pub cex_spread_at_sig: f64,
+    pub strike_k: f64,
+    pub sigma_ewma: f64,
+    pub vol_quantile: f64,
+    pub d2: f64,
+    pub p_fair: f64,
+    pub p_true: f64,
+    pub limit_price: f64,
+    pub target_notional_usd: f64,
+    pub kelly_fraction: f64,
+    pub w_k_at_sig: f64,
+    pub latency_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ActiveWindow {
     pub window_id: String,
@@ -43,6 +73,10 @@ pub struct ActiveWindow {
     pub close_ts: f64,
     pub strike_k: Option<f64>,
     pub strike_k_is_exact: bool,
+    /// Official 12-decimal Chainlink priceToBeat from Gamma eventMetadata once published
+    pub official_strike_k: Option<f64>,
+    /// Local CEX TWAP60(open_ts) - official_strike_k to anchor live spot/TWAP into Chainlink USD space
+    pub chainlink_basis_offset: Option<f64>,
     pub up_asks: Vec<BookLevel>,
     pub up_bids: Vec<BookLevel>,
     pub down_asks: Vec<BookLevel>,
@@ -124,6 +158,8 @@ pub struct EvalTelemetry {
     pub spot_usd: f64,
     pub basis_bn_cb: f64,
     pub strike_k: f64,
+    pub official_strike_locked: bool,
+    pub chainlink_basis_offset: Option<f64>,
     pub mu_twap: f64,
     pub t_eff_s: f64,
     pub sigma_eff: f64,
@@ -151,8 +187,12 @@ pub struct InnerState {
     pub last_spot_spread: f64,
     pub ema_basis_bn_cb: Option<f64>,
     pub last_inst_basis: Option<f64>,
+    /// Rolling EMA of (local_CEX_TWAP60(open_ts) - official_Chainlink_priceToBeat)
+    pub ema_basis_cex_chainlink: Option<f64>,
     pub plan_c_bankroll: f64,
     pub plan_b_bankroll: f64,
+    pub maker_bankroll: f64,
+    pub active_maker_order: Option<PendingMakerOrder>,
     /// Tracks settled/filled or in-flight direction per "ledger:window_id" to forbid opposing hedges
     pub filled_window_dir: HashMap<String, String>,
     /// 1-second sampled basis-neutral BTC/USD history (unix_sec, price)
@@ -284,6 +324,9 @@ impl AppState {
         let plan_b_bankroll = db::compute_ledger_metrics(&conn, "plan_b", cfg.initial_bankroll)
             .map(|m| m.bankroll)
             .unwrap_or(cfg.initial_bankroll);
+        let maker_bankroll = db::compute_ledger_metrics(&conn, "maker", cfg.initial_bankroll)
+            .map(|m| m.bankroll)
+            .unwrap_or(cfg.initial_bankroll);
 
         let pending_markouts: bool = conn
             .query_row(
@@ -296,7 +339,7 @@ impl AppState {
 
         let mut filled_window_dir = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c')",
+            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c', 'maker')",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
@@ -355,21 +398,20 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v6 (epoch={}, anti-knife) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}, base_edge={:.3}, value_edge={:.3}, alpha={:.2}, div_max={:.2}, crash2s={:.2}, fill_drop={:.2}, kelly={:.2}, cap={:.1}%/{:.1}%",
+                "Shadow engine v7 (epoch={}, first-principles: HAR-RV + IQR-t + official priceToBeat + RiskParity + MakerShadow) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.3}, alpha={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker_margin={:.3}",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
                 cfg.price_min,
                 cfg.price_max,
                 cfg.oracle_noise_bps,
+                cfg.oracle_noise_bps_unanchored,
                 cfg.base_edge,
-                cfg.value_min_edge,
+                cfg.min_roi_pct,
                 cfg.market_prior_alpha,
-                cfg.max_model_market_divergence,
-                cfg.max_ask_drop_2s,
-                cfg.max_adverse_fill_drop,
-                cfg.kelly_multiplier,
                 cfg.max_exposure_pct * 100.0,
-                cfg.max_value_exposure_pct * 100.0
+                cfg.max_value_exposure_pct * 100.0,
+                cfg.max_high_price_exposure_pct * 100.0,
+                cfg.maker_min_margin
             ),
             None,
         );
@@ -392,8 +434,11 @@ impl AppState {
                 last_spot_spread: 0.0,
                 ema_basis_bn_cb: None,
                 last_inst_basis: None,
+                ema_basis_cex_chainlink: None,
                 plan_c_bankroll,
                 plan_b_bankroll,
+                maker_bankroll,
+                active_maker_order: None,
                 filled_window_dir,
                 price_history_1s: VecDeque::with_capacity(1200),
                 candle_twap_fallback: BTreeMap::new(),

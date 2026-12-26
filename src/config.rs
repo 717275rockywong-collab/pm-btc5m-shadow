@@ -16,25 +16,34 @@ pub struct AppConfig {
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v6 + variance-matched Student-t + market prior + anti-knife)
+    // Math pricing (TWAP60 v7 + IQR-matched Student-t + HAR-RV vol + official priceToBeat + anti-knife)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
     pub oracle_noise_usd: f64,
-    pub oracle_noise_bps: f64,
+    pub oracle_noise_bps: f64,            // Single-endpoint drift bps when official priceToBeat is locked
+    pub oracle_noise_bps_unanchored: f64, // Two-endpoint bps fallback if official priceToBeat not yet locked
     pub base_edge: f64,
-    pub value_min_edge: f64, // Higher required edge in mid-price band (< $0.65)
-    pub market_prior_alpha: f64, // Weight on model vs Polymarket midpoint [0.30, 1.0]
+    pub value_min_edge: f64,              // Higher required edge in mid-price band (< $0.65)
+    pub min_roi_pct: f64,                 // Minimum edge-to-cost ROI = EV / best_ask
+    pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.30, 1.0]
     pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
-    pub max_ask_drop_2s: f64, // Skip entry if target best_ask plunged > this in last 2s
-    pub max_adverse_fill_drop: f64, // Reject delayed fill if vwap crashed > this below best_ask_at_sig
-    pub vol_shock_ratio_max: f64, // Pause new entries when fast/10m sigma spikes above this ratio
-    pub require_exact_strike: bool, // Fail-closed when strike_k came from OHLC/spot fallback
-    pub retry_cooldown_secs: f64, // Cooldown before re-evaluating same window:dir after skip
+    pub max_ask_drop_2s: f64,             // Skip entry if target best_ask plunged > this in last 2s
+    pub max_adverse_fill_drop: f64,       // Reject delayed fill if vwap crashed > this below best_ask_at_sig
+    pub vol_shock_ratio_max: f64,         // Pause new entries when fast/10m sigma spikes above this ratio
+    pub require_exact_strike: bool,       // Fail-closed when strike_k came from OHLC/spot fallback
+    pub require_official_strike: bool,    // Fail-closed until Gamma eventMetadata.priceToBeat is confirmed
+    pub high_price_max_secs: f64,         // Max remaining seconds allowed for high-price skew contracts (>= $0.82)
+    pub retry_cooldown_secs: f64,         // Cooldown before re-evaluating same window:dir after skip
     pub est_slippage_base: f64,
     pub kelly_multiplier: f64,
-    pub max_exposure_pct: f64,
-    pub max_value_exposure_pct: f64, // Conservative cap when P_mkt < 0.70
+    pub max_exposure_pct: f64,            // Risk-parity cap for core band [$0.70, $0.80)
+    pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [$0.55, $0.70)
+    pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [$0.80, $0.94]
+
+    // Post-Only Maker Shadow Ledger parameters
+    pub maker_min_margin: f64,            // Minimum passive discount below p_true to quote a Maker bid
+    pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20 on BTC 5m)
 
     // Virtual Fill Simulator latency
     pub latency_min_ms: u64,
@@ -65,7 +74,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v6-20261225".to_string());
+            .unwrap_or_else(|| "v7-20261226".to_string());
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -82,28 +91,36 @@ impl AppConfig {
             price_min: env_parse("PRICE_MIN", 0.55),
             price_max: env_parse("PRICE_MAX", 0.94),
 
-            // 1s EWMA (lambda=0.96) + fast defensive EWMA + 10m realized vol; variance-matched Student-t df=5.0
+            // HAR-RV (10m/60m/4h) + fast shock EWMA; IQR-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
-            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
-            // v6 raises oracle noise floor to 2.0 bps (~$10 at $50k) covering open+close TWAP60 uncertainty
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
+            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 3.0),
+            // Single-endpoint residual drift (~1.0 bps = ~$5 at $50k) once official priceToBeat is locked
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 1.0),
+            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.0),
             base_edge: env_parse("BASE_EDGE", 0.03),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.55),
+            min_roi_pct: env_parse("MIN_ROI_PCT", 0.045),
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.62),
             // Anti-falling-knife microstructure guards
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
+            require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", true),
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 65.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // Single-trade cap 2% ($4 on $200) sits cleanly below 3.5% Watchdog ($7) & $8 launch gate
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.02),
-            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
+            // Risk-parity exposure caps: never bet larger on 6:1 negative-skew >=$0.80 contracts than core band
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.015),
+            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.0125),
+            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.01),
+
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.025),
+            maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             latency_min_ms: env_parse("LATENCY_MIN_MS", 150),
             latency_max_ms: env_parse("LATENCY_MAX_MS", 250),
@@ -156,11 +173,19 @@ impl AppConfig {
         if self.oracle_noise_bps < 0.0 || self.oracle_noise_bps > 20.0 {
             bail!("ORACLE_NOISE_BPS must be in [0.0, 20.0]");
         }
+        if self.oracle_noise_bps_unanchored < self.oracle_noise_bps
+            || self.oracle_noise_bps_unanchored > 20.0
+        {
+            bail!("ORACLE_NOISE_BPS_UNANCHORED must be in [ORACLE_NOISE_BPS, 20.0]");
+        }
         if !(0.02..=0.06).contains(&self.base_edge) {
             bail!("BASE_EDGE must be in [0.02, 0.06]");
         }
         if !(self.base_edge..=0.12).contains(&self.value_min_edge) {
             bail!("VALUE_MIN_EDGE must be in [BASE_EDGE, 0.12]");
+        }
+        if !(0.0..=0.25).contains(&self.min_roi_pct) {
+            bail!("MIN_ROI_PCT must be in [0.0, 0.25]");
         }
         if !(0.30..=1.0).contains(&self.market_prior_alpha) {
             bail!("MARKET_PRIOR_ALPHA must be in [0.30, 1.0]");
@@ -177,6 +202,11 @@ impl AppConfig {
         if !(1.2..=6.0).contains(&self.vol_shock_ratio_max) {
             bail!("VOL_SHOCK_RATIO_MAX must be in [1.2, 6.0]");
         }
+        if self.high_price_max_secs < self.window_min_secs
+            || self.high_price_max_secs > self.window_max_secs
+        {
+            bail!("HIGH_PRICE_MAX_SECS must be within [WINDOW_MIN_SECS, WINDOW_MAX_SECS]");
+        }
         if !(1.0..=60.0).contains(&self.retry_cooldown_secs) {
             bail!("RETRY_COOLDOWN_SECS must be in [1.0, 60.0]");
         }
@@ -188,6 +218,15 @@ impl AppConfig {
         }
         if !(0.005..=self.max_exposure_pct).contains(&self.max_value_exposure_pct) {
             bail!("MAX_VALUE_EXPOSURE_PCT must be in [0.005, MAX_EXPOSURE_PCT]");
+        }
+        if !(0.005..=self.max_exposure_pct).contains(&self.max_high_price_exposure_pct) {
+            bail!("MAX_HIGH_PRICE_EXPOSURE_PCT must be in [0.005, MAX_EXPOSURE_PCT]");
+        }
+        if !(0.005..=0.15).contains(&self.maker_min_margin) {
+            bail!("MAKER_MIN_MARGIN must be in [0.005, 0.15]");
+        }
+        if !(0.0..=0.50).contains(&self.maker_rebate_rate) {
+            bail!("MAKER_REBATE_RATE must be in [0.0, 0.50]");
         }
         if self.latency_min_ms < 100
             || self.latency_max_ms > 300

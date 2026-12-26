@@ -317,13 +317,63 @@ fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
     out
 }
 
-/// Discovers active Polymarket BTC 5m market via Gamma REST API and polls UP/DOWN CLOB L2 books every 1s concurrently.
+fn extract_official_price_to_beat(ev: &Value) -> Option<f64> {
+    let v = &ev["eventMetadata"]["priceToBeat"];
+    let parsed = v
+        .as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+    parsed.filter(|&p| p.is_finite() && p > 0.0)
+}
+
+fn lock_official_strike_locked(
+    inner: &mut InnerState,
+    slug: &str,
+    bucket_start: i64,
+    ptb: f64,
+    now_ts: f64,
+) -> Option<f64> {
+    let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
+    let offset = if local_exact {
+        if let Some(tw) = local_tw {
+            let raw_off = (tw - ptb).clamp(-250.0, 250.0);
+            let ema = match inner.ema_basis_cex_chainlink {
+                Some(prev) => 0.70 * prev + 0.30 * raw_off,
+                None => raw_off,
+            };
+            inner.ema_basis_cex_chainlink = Some(ema);
+            Some(raw_off)
+        } else {
+            inner.ema_basis_cex_chainlink
+        }
+    } else {
+        inner.ema_basis_cex_chainlink
+    };
+
+    if let Some(w) = inner.active_window.as_mut() {
+        if w.window_id == slug {
+            w.strike_k = Some(ptb);
+            w.official_strike_k = Some(ptb);
+            w.strike_k_is_exact = true;
+            w.chainlink_basis_offset = offset;
+        }
+    }
+
+    let _ = inner.db.execute(
+        "UPDATE market_windows SET strike_k = ?1, updated_at = ?2 WHERE window_id = ?3",
+        rusqlite::params![ptb, now_ts, slug],
+    );
+    offset
+}
+
+/// Discovers active Polymarket BTC 5m market via Gamma /events API (capturing official Chainlink
+/// `eventMetadata.priceToBeat` as soon as published ~85s after open) and polls UP/DOWN CLOB L2
+/// books as fallback when the real-time CLOB WebSocket is not fresh.
 pub async fn run_polymarket_poller(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
-        .user_agent("pm-btc5m-shadow/0.5")
+        .user_agent("pm-btc5m-shadow/0.7")
         .build()
         .expect("reqwest client");
 
@@ -331,6 +381,8 @@ pub async fn run_polymarket_poller(state: AppState) {
     let mut cached_cond = String::new();
     let mut cached_up = String::new();
     let mut cached_dn = String::new();
+    let mut cached_official_ptb: Option<f64> = None;
+    let mut last_ptb_poll_ts = 0.0_f64;
 
     loop {
         let now = now_sec();
@@ -338,20 +390,30 @@ pub async fn run_polymarket_poller(state: AppState) {
         let slug = format!("btc-updown-5m-{}", bucket_start);
 
         if cached_slug != slug || cached_up.is_empty() || cached_dn.is_empty() {
-            let gamma_url = format!("https://gamma-api.polymarket.com/markets?slug={}", slug);
+            cached_official_ptb = None;
+            last_ptb_poll_ts = 0.0;
+            let gamma_url = format!("https://gamma-api.polymarket.com/events?slug={}", slug);
             if let Ok(resp) = client.get(&gamma_url).send().await {
-                if let Ok(markets) = resp.json::<Vec<Value>>().await {
-                    if let Some(mkt) = markets.first() {
-                        let cond_id = mkt["conditionId"].as_str().unwrap_or(&slug).to_string();
-                        let tokens_raw = mkt["clobTokenIds"].as_str().unwrap_or("[]");
-                        let token_ids: Vec<String> =
-                            serde_json::from_str(tokens_raw).unwrap_or_default();
-                        if token_ids.len() >= 2 {
-                            cached_slug = slug.clone();
-                            cached_cond = cond_id;
-                            cached_up = token_ids[0].clone();
-                            cached_dn = token_ids[1].clone();
-                            info!("Discovered active window: {}", cached_slug);
+                if let Ok(events) = resp.json::<Vec<Value>>().await {
+                    if let Some(ev) = events.first() {
+                        if let Some(ptb) = extract_official_price_to_beat(ev) {
+                            cached_official_ptb = Some(ptb);
+                        }
+                        if let Some(mkt) = ev["markets"].as_array().and_then(|ms| ms.first()) {
+                            let cond_id = mkt["conditionId"].as_str().unwrap_or(&slug).to_string();
+                            let tokens_raw = mkt["clobTokenIds"].as_str().unwrap_or("[]");
+                            let token_ids: Vec<String> =
+                                serde_json::from_str(tokens_raw).unwrap_or_default();
+                            if token_ids.len() >= 2 {
+                                cached_slug = slug.clone();
+                                cached_cond = cond_id;
+                                cached_up = token_ids[0].clone();
+                                cached_dn = token_ids[1].clone();
+                                info!(
+                                    "Discovered active window: {} (official_ptb={:?})",
+                                    cached_slug, cached_official_ptb
+                                );
+                            }
                         }
                     }
                 }
@@ -359,6 +421,50 @@ pub async fn run_polymarket_poller(state: AppState) {
         }
 
         if cached_slug == slug && !cached_up.is_empty() && !cached_dn.is_empty() {
+            // Poll Gamma /events every 5s until official Chainlink priceToBeat is published (~age 85s)
+            let need_ptb = cached_official_ptb.is_none();
+            if need_ptb && (now - last_ptb_poll_ts) >= 5.0 {
+                last_ptb_poll_ts = now;
+                let gamma_url = format!("https://gamma-api.polymarket.com/events?slug={}", slug);
+                if let Ok(resp) = client.get(&gamma_url).send().await {
+                    if let Ok(events) = resp.json::<Vec<Value>>().await {
+                        if let Some(ptb) = events.first().and_then(extract_official_price_to_beat) {
+                            cached_official_ptb = Some(ptb);
+                            let offset = {
+                                let mut inner = state.inner.lock().unwrap();
+                                lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
+                            };
+                            info!(
+                                "[OFFICIAL STRIKE] {} locked Chainlink priceToBeat=${:.2} (cex_cl_offset={:?})",
+                                slug, ptb, offset
+                            );
+                            state.eval_notify.notify_one();
+                        }
+                    }
+                }
+            } else if let Some(ptb) = cached_official_ptb {
+                // Ensure active_window reflects official priceToBeat if book arrived after discovery
+                let needs_sync = {
+                    let inner = state.inner.lock().unwrap();
+                    inner
+                        .active_window
+                        .as_ref()
+                        .map(|w| w.window_id == slug && w.official_strike_k.is_none())
+                        .unwrap_or(false)
+                };
+                if needs_sync {
+                    let offset = {
+                        let mut inner = state.inner.lock().unwrap();
+                        lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
+                    };
+                    info!(
+                        "[OFFICIAL STRIKE] {} synced Chainlink priceToBeat=${:.2} (cex_cl_offset={:?})",
+                        slug, ptb, offset
+                    );
+                    state.eval_notify.notify_one();
+                }
+            }
+
             // Skip REST /book polling when the real-time CLOB WebSocket is actively updating this window
             let ws_is_fresh = {
                 let inner = state.inner.lock().unwrap();
@@ -422,8 +528,32 @@ pub async fn run_polymarket_poller(state: AppState) {
                         .cloned();
                     let is_new = same_win_prev.is_none();
 
-                    // Strike K = trailing TWAP60 at open_ts; track whether backed by >= 25 real 1s ticks
-                    let (strike_k, strike_k_is_exact) = if let Some(prev) = &same_win_prev {
+                    let prev_official = same_win_prev.as_ref().and_then(|w| w.official_strike_k);
+                    let official_strike_k = prev_official.or(cached_official_ptb);
+                    let mut chainlink_basis_offset = same_win_prev
+                        .as_ref()
+                        .and_then(|w| w.chainlink_basis_offset);
+
+                    // Strike K: prefer exact official Chainlink priceToBeat; otherwise local TWAP60 proxy
+                    let (strike_k, strike_k_is_exact) = if let Some(ptb) = official_strike_k {
+                        if chainlink_basis_offset.is_none() {
+                            let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
+                            if local_exact {
+                                if let Some(tw) = local_tw {
+                                    let raw_off = (tw - ptb).clamp(-250.0, 250.0);
+                                    let ema = match inner.ema_basis_cex_chainlink {
+                                        Some(prev) => 0.70 * prev + 0.30 * raw_off,
+                                        None => raw_off,
+                                    };
+                                    inner.ema_basis_cex_chainlink = Some(ema);
+                                    chainlink_basis_offset = Some(raw_off);
+                                }
+                            } else {
+                                chainlink_basis_offset = inner.ema_basis_cex_chainlink;
+                            }
+                        }
+                        (Some(ptb), true)
+                    } else if let Some(prev) = &same_win_prev {
                         if prev.strike_k.is_some() {
                             (prev.strike_k, prev.strike_k_is_exact)
                         } else {
@@ -465,6 +595,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                         close_ts: (bucket_start + 300) as f64,
                         strike_k,
                         strike_k_is_exact,
+                        official_strike_k,
+                        chainlink_basis_offset,
                         up_asks: up_asks_opt.unwrap_or_else(|| {
                             prev_ref.map(|w| w.up_asks.clone()).unwrap_or_default()
                         }),
@@ -498,7 +630,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                             open_ts, close_ts, strike_k, status, updated_at
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ACTIVE', ?8)
                         ON CONFLICT(window_id) DO UPDATE SET
-                            strike_k = COALESCE(market_windows.strike_k, excluded.strike_k),
+                            strike_k = COALESCE(excluded.strike_k, market_windows.strike_k),
                             updated_at = excluded.updated_at
                         "#,
                         rusqlite::params![
@@ -977,6 +1109,8 @@ pub async fn run_raw_recorder(state: AppState) {
                 "time_remaining_s": time_remaining_s,
                 "strike_k": inner.active_window.as_ref().and_then(|w| w.strike_k),
                 "strike_k_is_exact": inner.active_window.as_ref().map(|w| w.strike_k_is_exact),
+                "official_strike_k": inner.active_window.as_ref().and_then(|w| w.official_strike_k),
+                "chainlink_basis_offset": inner.active_window.as_ref().and_then(|w| w.chainlink_basis_offset),
                 "twap_so_far": twap_so_far,
                 "book_source": inner.active_window.as_ref().map(|w| &w.book_source),
                 "up_best_ask": inner.active_window.as_ref().and_then(|w| w.up_asks.first()).map(|l| l.price),
@@ -1012,6 +1146,22 @@ pub async fn run_raw_recorder(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_official_price_to_beat_from_gamma_event_metadata() {
+        let ev_num = serde_json::json!({
+            "eventMetadata": { "priceToBeat": 49214.929458556595 }
+        });
+        assert!((extract_official_price_to_beat(&ev_num).unwrap() - 49214.929458556595).abs() < 1e-9);
+
+        let ev_str = serde_json::json!({
+            "eventMetadata": { "priceToBeat": "50123.45" }
+        });
+        assert!((extract_official_price_to_beat(&ev_str).unwrap() - 50123.45).abs() < 1e-9);
+
+        let ev_none = serde_json::json!({ "eventMetadata": null });
+        assert!(extract_official_price_to_beat(&ev_none).is_none());
+    }
 
     #[test]
     fn clob_ws_book_and_price_change_filter_by_asset_id() {

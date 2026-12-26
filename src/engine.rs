@@ -1,13 +1,14 @@
+use crate::config::AppConfig;
 use crate::db;
 use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
 use crate::pricing::{
-    apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, net_ev,
-    twap60_fair_prob_with_basis,
+    apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, maker_rebate_per_share,
+    net_ev, twap60_fair_prob_with_basis,
 };
 use crate::simulator::{
     sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
 };
-use crate::state::{AppState, EvalTelemetry};
+use crate::state::{ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -16,6 +17,31 @@ use uuid::Uuid;
 
 fn now_sec() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+}
+
+/// Risk-parity exposure cap: protects against 6:1 negative-skew bombs on high-price (>= $0.80)
+/// contracts while preserving healthy sizing in the high-ROI [$0.55, $0.79] core/value bands.
+pub fn risk_parity_cap(price: f64, cfg: &AppConfig) -> f64 {
+    if price >= 0.80 {
+        cfg.max_high_price_exposure_pct
+    } else if price < 0.70 {
+        cfg.max_value_exposure_pct
+    } else {
+        cfg.max_exposure_pct
+    }
+}
+
+/// Strict fill-through check for realistic Post-Only Maker limit bids:
+/// merely touching `best_bid == limit_price` never assumes front-of-queue fill;
+/// the market must actually trade through (`best_ask <= limit` or `best_bid < limit`).
+pub fn maker_bid_filled_through(
+    limit_price: f64,
+    best_bid: Option<f64>,
+    best_ask: Option<f64>,
+) -> bool {
+    let ask_crossed = best_ask.map(|a| a <= limit_price + 1e-6).unwrap_or(false);
+    let bid_wiped = best_bid.map(|b| b < limit_price - 1e-6).unwrap_or(false);
+    ask_crossed || bid_wiped
 }
 
 fn book_mid_and_spread(bids: &[BookLevel], asks: &[BookLevel]) -> (Option<f64>, Option<f64>) {
@@ -134,38 +160,54 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let price_max = cfg.price_max;
 
     let mut inner = state.inner.lock().unwrap();
-    let (latest_asks, latest_bids, close_ts_opt) = inner
+    let (latest_asks, latest_bids, close_ts_opt, official_locked, cl_offset) = inner
         .active_window
         .as_ref()
         .filter(|w| w.window_id == sig.window_id)
         .map(|w| {
-            if sig.direction == "UP" {
-                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
+            let locked = w.official_strike_k.is_some();
+            let off = if locked {
+                w.chainlink_basis_offset
+                    .or(inner.ema_basis_cex_chainlink)
+                    .unwrap_or(0.0)
             } else {
-                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
+                0.0
+            };
+            if sig.direction == "UP" {
+                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts), locked, off)
+            } else {
+                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts), locked, off)
             }
         })
-        .unwrap_or_default();
+        .unwrap_or((Vec::new(), Vec::new(), None, false, 0.0));
 
     let spot_at_fill = inner.last_spot_mid;
     let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
 
-    // Recompute fair probability & market-shrunk p_true post-latency so mid-flight spot
-    // reversals properly trigger MISSED_SLIPPAGE instead of filling at a stale edge.
+    // Recompute fair probability & market-shrunk p_true post-latency (anchored to official Chainlink
+    // basis when locked) so mid-flight spot reversals properly trigger MISSED_SLIPPAGE.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let sigma_now = inner.vol_tracker.current_sigma();
-        let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
+        let tw_now = inner
+            .twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64)
+            .map(|t| t - cl_offset);
+        let spot_pricing = spot_at_fill - cl_offset;
+        let eff_oracle_bps = if official_locked {
+            cfg.oracle_noise_bps
+        } else {
+            cfg.oracle_noise_bps_unanchored
+        };
         let drift = inner.basis_drift_usd();
         let (_, _, _, p_up_now) = twap60_fair_prob_with_basis(
-            spot_at_fill,
+            spot_pricing,
             sig.strike_k,
             tw_now,
             sigma_now,
             rem_s,
             cfg.oracle_noise_usd,
-            cfg.oracle_noise_bps,
+            eff_oracle_bps,
             drift,
             cfg.student_t_df,
         );
@@ -590,6 +632,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             let cur_bankroll = match ledger_type.as_str() {
                 "plan_c" => inner.plan_c_bankroll,
                 "plan_b" => inner.plan_b_bankroll,
+                "maker" => inner.maker_bankroll,
                 _ => initial,
             };
             let bankroll_after = cur_bankroll + net_pnl;
@@ -597,6 +640,8 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                 inner.plan_c_bankroll = bankroll_after;
             } else if ledger_type == "plan_b" {
                 inner.plan_b_bankroll = bankroll_after;
+            } else if ledger_type == "maker" {
+                inner.maker_bankroll = bankroll_after;
             }
 
             let _ = inner.db.execute(
@@ -682,6 +727,319 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
     }
 }
 
+struct MakerSideQuote {
+    dir: &'static str,
+    p_fair: f64,
+    p_cal: f64,
+    p_true: f64,
+    best_bid: Option<f64>,
+    best_ask: Option<f64>,
+    mid: Option<f64>,
+    spread: Option<f64>,
+}
+
+struct MakerStepCtx<'a> {
+    win: &'a ActiveWindow,
+    ts: f64,
+    time_remaining_s: f64,
+    spot_mid: f64,
+    spot_spread: f64,
+    strike_k: f64,
+    sigma: f64,
+    vol_q: f64,
+    d2: f64,
+    in_window: bool,
+    gates_ok: bool,
+    up: MakerSideQuote,
+    dn: MakerSideQuote,
+}
+
+fn record_maker_unfilled(inner: &mut InnerState, ord: &PendingMakerOrder, reason: &str, now_ts: f64) {
+    let ev_sig = ord.p_true - ord.limit_price;
+    let _ = inner.db.execute(
+        r#"
+        INSERT OR IGNORE INTO paper_trades (
+            trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
+            signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
+            sigma_ewma, vol_quantile, d2, p_fair, p_true, best_ask_at_sig, est_slippage,
+            min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
+            fill_ts, fill_status, attribution, skip_reason, created_at
+        ) VALUES (
+            ?1, 'maker', ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15, ?16, 0.0,
+            ?17, ?18, ?19, ?20, ?21,
+            ?22, 'MISSED_SLIPPAGE', 'N/A', ?23, ?22
+        )
+        "#,
+        params![
+            ord.trade_uid,
+            ord.window_id,
+            ord.direction,
+            ord.bucket_id,
+            ord.bucket_state_at_sig,
+            ord.signal_ts,
+            ord.time_remaining_s,
+            ord.spot_s_at_sig,
+            ord.cex_spread_at_sig,
+            ord.strike_k,
+            ord.sigma_ewma,
+            ord.vol_quantile,
+            ord.d2,
+            ord.p_fair,
+            ord.p_true,
+            ord.limit_price,
+            ev_sig,
+            ev_sig,
+            ord.kelly_fraction,
+            ord.w_k_at_sig,
+            ord.latency_ms as f64,
+            now_ts,
+            reason,
+        ],
+    );
+    inner.metrics_cache = None;
+}
+
+/// Manages the parallel read-only Post-Only Maker shadow ledger (`maker`):
+/// - Realistic 150-250ms placement latency and 150-250ms cancel latency (models cancel-race toxic fills)
+/// - Strict fill-through queue model (`best_ask <= limit` or `best_bid < limit`, never touch-fills)
+/// - Exact Polymarket 0% maker fee + 20% fee rebate (`maker_rebate_per_share`)
+fn step_maker_shadow_locked(
+    inner: &mut InnerState,
+    cfg: &AppConfig,
+    ctx: &MakerStepCtx<'_>,
+    last_attempt_ts: &mut HashMap<String, (f64, f64)>,
+) {
+    // 1. Advance existing resting Maker order (if any)
+    if let Some(mut ord) = inner.active_maker_order.take() {
+        if ord.window_id != ctx.win.window_id {
+            record_maker_unfilled(inner, &ord, "MAKER_EXPIRED_UNFILLED", ctx.ts);
+        } else if ctx.ts < ord.active_from_ts {
+            // Order placement still in flight
+            inner.active_maker_order = Some(ord);
+        } else {
+            let side_q = if ord.direction == "UP" { &ctx.up } else { &ctx.dn };
+            // Check realistic fill-through FIRST (even while a cancel is in-flight -> realistic cancel-race)
+            if maker_bid_filled_through(ord.limit_price, side_q.best_bid, side_q.best_ask) {
+                let shares = ord.target_notional_usd / ord.limit_price;
+                let rebate_ps = maker_rebate_per_share(ord.limit_price, cfg.maker_rebate_rate);
+                let total_rebate = rebate_ps * shares;
+                let net_notional = (ord.target_notional_usd - total_rebate).max(0.01);
+                let ev_after = side_q.p_true - ord.limit_price + rebate_ps;
+                let depth_json = serde_json::to_string(if ord.direction == "UP" {
+                    &ctx.win.up_bids
+                } else {
+                    &ctx.win.down_bids
+                })
+                .unwrap_or_else(|_| "[]".to_string());
+
+                let _ = inner.db.execute(
+                    r#"
+                    INSERT OR IGNORE INTO paper_trades (
+                        trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
+                        signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
+                        sigma_ewma, vol_quantile, d2, p_fair, p_true, p_true_at_fill, best_ask_at_sig, est_slippage,
+                        min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
+                        fill_ts, fill_status, fill_price_vwap, realized_slippage, taker_fee,
+                        shares, notional_usd, ev_after_fill, book_depth_json, attribution, skip_reason, created_at
+                    ) VALUES (
+                        ?1, 'maker', ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0.0,
+                        ?18, ?19, ?20, ?21, ?22,
+                        ?23, 'FILLED', ?17, 0.0, ?24,
+                        ?25, ?26, ?27, ?28, 'PENDING', NULL, ?23
+                    )
+                    "#,
+                    params![
+                        ord.trade_uid,
+                        ord.window_id,
+                        ord.direction,
+                        ord.bucket_id,
+                        ord.bucket_state_at_sig,
+                        ord.signal_ts,
+                        ord.time_remaining_s,
+                        ord.spot_s_at_sig,
+                        ord.cex_spread_at_sig,
+                        ord.strike_k,
+                        ord.sigma_ewma,
+                        ord.vol_quantile,
+                        ord.d2,
+                        ord.p_fair,
+                        ord.p_true,
+                        side_q.p_true,
+                        ord.limit_price,
+                        cfg.maker_min_margin,
+                        ord.p_true - ord.limit_price + rebate_ps,
+                        ord.kelly_fraction,
+                        ord.w_k_at_sig,
+                        ord.latency_ms as f64,
+                        ctx.ts,
+                        -total_rebate,
+                        shares,
+                        net_notional,
+                        ev_after,
+                        depth_json,
+                    ],
+                );
+                let _ = inner.db.execute(
+                    r#"
+                    INSERT OR IGNORE INTO markouts (
+                        trade_uid, fill_price, spot_at_fill, spread_at_fill, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5)
+                    "#,
+                    params![
+                        ord.trade_uid,
+                        ord.limit_price,
+                        ctx.spot_mid,
+                        ctx.spot_spread,
+                        ctx.ts
+                    ],
+                );
+                inner.pending_markouts = true;
+                inner
+                    .filled_window_dir
+                    .insert(format!("maker:{}", ord.window_id), ord.direction.to_string());
+                inner.metrics_cache = None;
+                info!(
+                    "[MAKER FILL] {} {} {} limit={:.2} shares={:.2} rebate=${:.4} p_true={:.3} (sig={:.3})",
+                    ord.window_id,
+                    ord.direction,
+                    ord.bucket_id,
+                    ord.limit_price,
+                    shares,
+                    total_rebate,
+                    side_q.p_true,
+                    ord.p_true
+                );
+            } else if ord.cancel_effective_ts.map(|ct| ctx.ts >= ct).unwrap_or(false) {
+                if ctx.time_remaining_s <= 15.0 || !ctx.gates_ok {
+                    record_maker_unfilled(inner, &ord, "MAKER_CANCELED_UNFILLED", ctx.ts);
+                }
+                last_attempt_ts.insert(
+                    format!("maker:{}:{}", ord.window_id, ord.direction),
+                    (ctx.ts, ctx.win.close_ts),
+                );
+            } else {
+                if ord.cancel_effective_ts.is_none() {
+                    let ask_drop = side_q
+                        .best_ask
+                        .map(|a| ctx.win.recent_ask_drop(ord.direction, ctx.ts, 2.0, a))
+                        .unwrap_or(0.0);
+                    let must_cancel = ctx.time_remaining_s <= 15.0
+                        || !ctx.gates_ok
+                        || side_q.p_true < ord.limit_price + 0.005
+                        || ask_drop > cfg.max_ask_drop_2s;
+                    if must_cancel {
+                        let cancel_ms = sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+                        ord.cancel_effective_ts = Some(ctx.ts + cancel_ms as f64 / 1000.0);
+                    }
+                }
+                inner.active_maker_order = Some(ord);
+            }
+        }
+    }
+
+    // 2. Place a new resting Post-Only Maker bid if none active and window is eligible
+    if inner.active_maker_order.is_some() || !ctx.in_window || !ctx.gates_ok {
+        return;
+    }
+    let win_key_m = format!("maker:{}", ctx.win.window_id);
+    if inner.filled_window_dir.contains_key(&win_key_m) {
+        return;
+    }
+
+    let (_, _, bucket_id) = classify_bucket(ctx.vol_q, ctx.time_remaining_s);
+    let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() else {
+        return;
+    };
+
+    for side in [&ctx.up, &ctx.dn] {
+        let (Some(best_bid), Some(best_ask)) = (side.best_bid, side.best_ask) else {
+            continue;
+        };
+        let dir_key_m = format!("maker:{}:{}", ctx.win.window_id, side.dir);
+        let cooled = last_attempt_ts
+            .get(&dir_key_m)
+            .map(|&(prev_ts, _)| (ctx.ts - prev_ts) >= cfg.retry_cooldown_secs)
+            .unwrap_or(true);
+        if !cooled {
+            continue;
+        }
+        let drop_2s = ctx.win.recent_ask_drop(side.dir, ctx.ts, 2.0, best_ask);
+        if drop_2s > cfg.max_ask_drop_2s {
+            continue;
+        }
+        if let (Some(mid), Some(sp)) = (side.mid, side.spread) {
+            if sp <= 0.12 && (side.p_cal - mid).abs() > cfg.max_model_market_divergence {
+                continue;
+            }
+        }
+        // Strict Post-Only bid: tick-aligned floor at min(best_bid, p_true - maker_min_margin)
+        let raw_bid = (side.p_true - cfg.maker_min_margin).min(best_bid);
+        let limit_price = (raw_bid * 100.0).floor() / 100.0;
+        if limit_price < cfg.price_min
+            || limit_price > cfg.price_max
+            || limit_price >= best_ask - 1e-6
+        {
+            continue;
+        }
+        if limit_price >= 0.82 && ctx.time_remaining_s > cfg.high_price_max_secs {
+            continue;
+        }
+        let rebate_ps = maker_rebate_per_share(limit_price, cfg.maker_rebate_rate);
+        let ev_maker = side.p_true - limit_price + rebate_ps;
+        if (side.p_true - limit_price) < cfg.maker_min_margin
+            || (ev_maker / limit_price) < cfg.min_roi_pct
+        {
+            continue;
+        }
+
+        let eff_cap = risk_parity_cap(limit_price, cfg);
+        let all_in_cost = (limit_price - rebate_ps).clamp(0.01, 0.99);
+        let (kf, notional) = kelly_stake_usd(
+            inner.maker_bankroll,
+            side.p_true,
+            all_in_cost,
+            cfg.kelly_multiplier,
+            eff_cap,
+            1.0,
+        );
+        if notional < 0.50 {
+            continue;
+        }
+
+        let lat_ms = sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+        last_attempt_ts.insert(dir_key_m, (ctx.ts, ctx.win.close_ts));
+        inner.active_maker_order = Some(PendingMakerOrder {
+            trade_uid: format!("m-{}", Uuid::new_v4()),
+            window_id: ctx.win.window_id.clone(),
+            direction: side.dir,
+            bucket_id: bucket_id.clone(),
+            bucket_state_at_sig: bucket.state.as_str().to_string(),
+            signal_ts: ctx.ts,
+            active_from_ts: ctx.ts + lat_ms as f64 / 1000.0,
+            cancel_effective_ts: None,
+            time_remaining_s: ctx.time_remaining_s,
+            spot_s_at_sig: ctx.spot_mid,
+            cex_spread_at_sig: ctx.spot_spread,
+            strike_k: ctx.strike_k,
+            sigma_ewma: ctx.sigma,
+            vol_quantile: ctx.vol_q,
+            d2: ctx.d2,
+            p_fair: side.p_fair,
+            p_true: side.p_true,
+            limit_price,
+            target_notional_usd: notional,
+            kelly_fraction: kf,
+            w_k_at_sig: bucket.w_k,
+            latency_ms: lat_ms,
+        });
+        break;
+    }
+}
+
 /// Evaluates Late-Window TWAP60 structural pricing signals and records live EvalTelemetry.
 fn evaluate_once(
     state: &AppState,
@@ -742,24 +1100,42 @@ fn evaluate_once(
         let sigma = inner.vol_tracker.current_sigma();
         let vol_shock = inner.vol_tracker.vol_shock_ratio();
         let vol_q = inner.vol_tracker.current_quantile();
-        let tw_so_far = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
+        let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
 
-        // Variance-matched Student-t TWAP60 fair probability with proportional bps + basis drift noise
+        // Anchor spot & realized TWAP60 into Chainlink USD space once official priceToBeat is locked
+        let official_locked = win.official_strike_k.is_some();
+        let cl_offset_opt = if official_locked {
+            win.chainlink_basis_offset.or(inner.ema_basis_cex_chainlink)
+        } else {
+            None
+        };
+        let cl_offset = cl_offset_opt.unwrap_or(0.0);
+        let spot_for_pricing = spot_mid - cl_offset;
+        let tw_for_pricing = tw_so_far_raw.map(|t| t - cl_offset);
+        let eff_oracle_bps = if official_locked {
+            cfg.oracle_noise_bps
+        } else {
+            cfg.oracle_noise_bps_unanchored
+        };
+
+        // IQR-matched Student-t TWAP60 fair probability with HAR-RV vol + Chainlink basis anchor
         let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_with_basis(
-            spot_mid,
+            spot_for_pricing,
             strike_k,
-            tw_so_far,
+            tw_for_pricing,
             sigma,
             time_remaining_s,
             cfg.oracle_noise_usd,
-            cfg.oracle_noise_bps,
+            eff_oracle_bps,
             basis_drift,
             cfg.student_t_df,
         );
         let p_fair_down = 1.0 - p_fair_up;
 
         let up_best_ask = win.up_asks.first().map(|l| l.price);
+        let up_best_bid = win.up_bids.first().map(|l| l.price);
         let dn_best_ask = win.down_asks.first().map(|l| l.price);
+        let dn_best_bid = win.down_bids.first().map(|l| l.price);
         let (up_mid, up_sp) = book_mid_and_spread(&win.up_bids, &win.up_asks);
         let (dn_mid, dn_sp) = book_mid_and_spread(&win.down_bids, &win.down_asks);
 
@@ -796,6 +1172,8 @@ fn evaluate_once(
             )
         } else if time_remaining_s < cfg.window_min_secs {
             "NO_ENTRY_BELOW_MIN_SECS".to_string()
+        } else if cfg.require_official_strike && !official_locked {
+            "WAITING_OFFICIAL_PRICE_TO_BEAT".to_string()
         } else if cfg.require_exact_strike && !win.strike_k_is_exact {
             "STRIKE_K_UNVERIFIED_FALLBACK".to_string()
         } else if vol_shock > cfg.vol_shock_ratio_max {
@@ -810,8 +1188,45 @@ fn evaluate_once(
         let in_window = time_remaining_s > 15.0
             && time_remaining_s <= cfg.window_max_secs
             && time_remaining_s >= cfg.window_min_secs;
-        let gates_ok = (!cfg.require_exact_strike || win.strike_k_is_exact)
+        let gates_ok = (!cfg.require_official_strike || official_locked)
+            && (!cfg.require_exact_strike || win.strike_k_is_exact)
             && vol_shock <= cfg.vol_shock_ratio_max;
+
+        // Parallel Post-Only Maker shadow ledger step (always runs so resting bids fill/cancel promptly)
+        let maker_ctx = MakerStepCtx {
+            win: &win,
+            ts,
+            time_remaining_s,
+            spot_mid,
+            spot_spread,
+            strike_k,
+            sigma,
+            vol_q,
+            d2,
+            in_window,
+            gates_ok,
+            up: MakerSideQuote {
+                dir: "UP",
+                p_fair: p_fair_up,
+                p_cal: p_cal_up,
+                p_true: p_true_up,
+                best_bid: up_best_bid,
+                best_ask: up_best_ask,
+                mid: up_mid,
+                spread: up_sp,
+            },
+            dn: MakerSideQuote {
+                dir: "DOWN",
+                p_fair: p_fair_down,
+                p_cal: p_cal_dn,
+                p_true: p_true_dn,
+                best_bid: dn_best_bid,
+                best_ask: dn_best_ask,
+                mid: dn_mid,
+                spread: dn_sp,
+            },
+        };
+        step_maker_shadow_locked(&mut inner, cfg, &maker_ctx, last_attempt_ts);
 
         if in_window && gates_ok {
             let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
@@ -855,12 +1270,23 @@ fn evaluate_once(
                         }
                     }
 
-                    // Tiered minimum edge: mid-price band (< $0.65) demands higher edge margin
-                    let band_base_edge = if best_ask < 0.65 {
+                    // First-principles negative-skew guard: no >=$0.82 entries before T <= high_price_max_secs
+                    if best_ask >= 0.82 && time_remaining_s > cfg.high_price_max_secs {
+                        status_reason = format!(
+                            "{}_HIGH_PX_{:.2}_WAIT_T<={:.0}S",
+                            dir, best_ask, cfg.high_price_max_secs
+                        );
+                        continue;
+                    }
+
+                    // Edge-to-risk ROI gate + tiered minimum edge (higher edge required both < $0.65 and >= $0.80)
+                    let roi_min_edge = best_ask * cfg.min_roi_pct;
+                    let band_base_edge = (if best_ask < 0.65 {
                         cfg.value_min_edge
                     } else {
                         cfg.base_edge
-                    };
+                    })
+                    .max(roi_min_edge);
 
                     let fee = dynamic_taker_fee(best_ask);
                     let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
@@ -874,12 +1300,8 @@ fn evaluate_once(
                     any_triggered = true;
                     status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
 
-                    // Conservative tiered cap: 1% max on mid-band (< $0.70), 2% on favorites (>= $0.70)
-                    let eff_cap = if best_ask < 0.70 {
-                        cfg.max_value_exposure_pct
-                    } else {
-                        cfg.max_exposure_pct
-                    };
+                    // Risk-parity tiered cap: 1.0% on high-skew >=$0.80, 1.25% on <$0.70, 1.50% on [$0.70,$0.80)
+                    let eff_cap = risk_parity_cap(best_ask, cfg);
 
                     // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + retry cooldown)
                     let win_key_b = format!("plan_b:{}", win.window_id);
@@ -1055,6 +1477,8 @@ fn evaluate_once(
             spot_usd: spot_mid,
             basis_bn_cb,
             strike_k,
+            official_strike_locked: official_locked,
+            chainlink_basis_offset: cl_offset_opt,
             mu_twap,
             t_eff_s,
             sigma_eff: sigma,
@@ -1080,7 +1504,7 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v6 (epoch={}, anti-knife, event-driven 25ms coalesce, Late-Window 16–90s) started",
+        "Shadow orchestrator v7 (epoch={}, first-principles, event-driven 25ms coalesce, Late-Window 16–90s) started",
         state.cfg.ledger_epoch
     );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
@@ -1125,5 +1549,32 @@ pub async fn run_shadow_orchestrator(state: AppState) {
                 blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_parity_cap_tightens_high_price_skew() {
+        let cfg = AppConfig::from_env().unwrap();
+        let cap_val = risk_parity_cap(0.60, &cfg);
+        let cap_core = risk_parity_cap(0.75, &cfg);
+        let cap_hi = risk_parity_cap(0.85, &cfg);
+        assert!(cap_hi < cap_core, "high-price cap ({cap_hi}) must sit strictly below core ({cap_core})");
+        assert!(cap_hi <= cap_val, "high-price cap ({cap_hi}) must not exceed value cap ({cap_val})");
+    }
+
+    #[test]
+    fn maker_fill_through_requires_strict_break_not_touch() {
+        // Resting bid at $0.70 when book is 0.70 / 0.71 -> NOT filled (no optimistic queue jump)
+        assert!(!maker_bid_filled_through(0.70, Some(0.70), Some(0.71)));
+        // Market ask drops to $0.70 -> filled!
+        assert!(maker_bid_filled_through(0.70, Some(0.69), Some(0.70)));
+        // Market bid wipes out below $0.70 (0.69 / 0.71) -> filled!
+        assert!(maker_bid_filled_through(0.70, Some(0.69), Some(0.71)));
+        // Market rallies away (0.72 / 0.73) -> NOT filled
+        assert!(!maker_bid_filled_through(0.70, Some(0.72), Some(0.73)));
     }
 }

@@ -194,7 +194,7 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS paper_trades (
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
             trade_uid           TEXT UNIQUE NOT NULL,
-            ledger_type         TEXT NOT NULL CHECK (ledger_type IN ('plan_c', 'plan_b', 'probe')),
+            ledger_type         TEXT NOT NULL CHECK (ledger_type IN ('plan_c', 'plan_b', 'probe', 'maker')),
             window_id           TEXT NOT NULL,
             direction           TEXT NOT NULL CHECK (direction IN ('UP', 'DOWN')),
             bucket_id           TEXT NOT NULL,
@@ -520,7 +520,34 @@ pub fn build_launch_gates(plan_c: &LedgerMetrics, initial_bankroll: f64) -> Vec<
 
 pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
     let mut stmt = conn.prepare(
-        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts FROM paper_trades ORDER BY id DESC LIMIT ?1",
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts FROM paper_trades WHERE ledger_type IN ('plan_c', 'plan_b', 'probe') ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(RecentTradeRow {
+            trade_uid: r.get(0)?,
+            ledger_type: r.get(1)?,
+            window_id: r.get(2)?,
+            direction: r.get(3)?,
+            bucket_id: r.get(4)?,
+            fill_status: r.get(5)?,
+            fill_price_vwap: r.get(6)?,
+            p_true: r.get(7)?,
+            ev_at_sig: r.get(8)?,
+            net_pnl: r.get(9)?,
+            attribution: r.get(10)?,
+            signal_ts: r.get(11)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn recent_maker_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts FROM paper_trades WHERE ledger_type = 'maker' ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![limit as i64], |r| {
         Ok(RecentTradeRow {

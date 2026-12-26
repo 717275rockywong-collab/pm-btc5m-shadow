@@ -100,6 +100,20 @@ def student_t_cdf_approx(x: float, df: float = 5.0) -> float:
     return max(1e-6, min(1.0 - 1e-6, 0.5 + sign * area))
 
 
+def student_t_iqr_scale(df: float = 5.0) -> float:
+    q75_norm = 0.6744897501960817
+    if df <= 1.0:
+        return 1.0
+    lo, hi = 0.5, 1.5
+    for _ in range(32):
+        mid = 0.5 * (lo + hi)
+        if student_t_cdf_approx(mid, df) < 0.75:
+            lo = mid
+        else:
+            hi = mid
+    return (0.5 * (lo + hi)) / q75_norm
+
+
 def load_samples_from_trades(conn: sqlite3.Connection):
     """Deduplicated settled samples preferring uncensored plan_b over plan_c."""
     rows = conn.execute(
@@ -182,7 +196,7 @@ def load_samples_from_ticks(conn: sqlite3.Connection, ticks_dir: Path, df: float
                 eff_oracle_usd = math.hypot(noise_usd, basis_drift * 0.5)
                 var_tot = max(1e-16, float(sigma) ** 2 * te + (eff_oracle_usd / float(spot)) ** 2)
                 d2 = (math.log(mu / float(strike_k)) - 0.5 * float(sigma) ** 2 * te) / math.sqrt(var_tot)
-                t_scale = math.sqrt(df / (df - 2.0)) if df > 2.0 else 1.0
+                t_scale = student_t_iqr_scale(df)
                 p_up = student_t_cdf_approx(d2 * t_scale, df)
                 buckets[key] = (float(ts), win_id, p_up, float(outcomes[win_id]))
 
@@ -191,14 +205,14 @@ def load_samples_from_ticks(conn: sqlite3.Connection, ticks_dir: Path, df: float
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v6)")
+    parser = argparse.ArgumentParser(description="Offline Walk-Forward calibrator (v7)")
     parser.add_argument("--db", default="./data/shadow.db", help="Path to SQLite shadow.db")
     parser.add_argument("--ticks-dir", default="", help="Optional raw JSONL ticks dir (eliminates selection bias)")
     parser.add_argument("--out", default="./data/calibration.json", help="Output calibration JSON path")
     parser.add_argument("--method", choices=["temp", "platt"], default="temp", help="temp (1-param) or platt (2-param)")
     parser.add_argument("--min-samples", type=int, default=200, help="Minimum independent samples required")
     parser.add_argument("--df", type=float, default=5.0, help="Student-t degrees of freedom")
-    parser.add_argument("--oracle-noise-bps", type=float, default=2.0, help="Oracle noise bps floor (matches v6 config)")
+    parser.add_argument("--oracle-noise-bps", type=float, default=1.0, help="Oracle noise bps floor (matches v7 config)")
     parser.add_argument("--force", action="store_true", help="Write even if OOS Brier does not improve")
     args = parser.parse_args()
 
