@@ -160,19 +160,14 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let price_max = cfg.price_max;
 
     let mut inner = state.inner.lock().unwrap();
+    let eff_cl_offset = inner.effective_chainlink_offset();
     let (latest_asks, latest_bids, close_ts_opt, official_locked, cl_offset) = inner
         .active_window
         .as_ref()
         .filter(|w| w.window_id == sig.window_id)
         .map(|w| {
             let locked = w.official_strike_k.is_some();
-            let off = if locked {
-                w.chainlink_basis_offset
-                    .or(inner.ema_basis_cex_chainlink)
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            let off = if locked { eff_cl_offset } else { 0.0 };
             if sig.direction == "UP" {
                 (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts), locked, off)
             } else {
@@ -185,8 +180,10 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
 
-    // Recompute fair probability & market-shrunk p_true post-latency (anchored to official Chainlink
-    // basis when locked) so mid-flight spot reversals properly trigger MISSED_SLIPPAGE.
+    // Recompute fair probability & market-shrunk p_true post-latency (anchored to deadbanded slow
+    // Chainlink EMA when locked) so mid-flight spot reversals properly trigger MISSED_SLIPPAGE,
+    // while capping shrinkage mid at best_ask_at_sig so an upward ask spike cannot inflate p_true
+    // to rubber-stamp a chased fill.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let sigma_now = inner.vol_tracker.current_sigma();
@@ -217,7 +214,9 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             1.0 - p_up_now
         };
         let p_cal = inner.calibration.apply(p_raw);
-        let p_shrunk = apply_market_prior_shrinkage(p_cal, mid_now, sp_now, cfg.market_prior_alpha);
+        let eff_mid_for_shrink = mid_now.map(|m| m.min(sig.best_ask_at_sig));
+        let p_shrunk =
+            apply_market_prior_shrinkage(p_cal, eff_mid_for_shrink, sp_now, cfg.market_prior_alpha);
         (p_cal, p_shrunk)
     } else {
         (sig.p_fair, sig.p_true)
@@ -279,6 +278,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
             price_max,
             min_fill_edge,
             cfg.max_adverse_fill_drop,
+            cfg.max_adverse_fill_slippage,
         )
     };
 
@@ -927,10 +927,21 @@ fn step_maker_shadow_locked(
                         .best_ask
                         .map(|a| ctx.win.recent_ask_drop(ord.direction, ctx.ts, 2.0, a))
                         .unwrap_or(0.0);
+                    let adverse_spot_move = if ord.direction == "UP" {
+                        ord.spot_s_at_sig - ctx.spot_mid
+                    } else {
+                        ctx.spot_mid - ord.spot_s_at_sig
+                    };
+                    let spot_cancel_thresh = (ord.sigma_ewma
+                        * ctx.spot_mid.max(1.0)
+                        * 3.0_f64.sqrt()
+                        * 1.2)
+                        .max(ctx.spot_mid.max(1.0) * 0.00010);
                     let must_cancel = ctx.time_remaining_s <= 15.0
                         || !ctx.gates_ok
-                        || side_q.p_true < ord.limit_price + 0.005
-                        || ask_drop > cfg.max_ask_drop_2s;
+                        || side_q.p_true < ord.limit_price + 0.025
+                        || ask_drop > (cfg.max_ask_drop_2s * 0.75).min(0.03)
+                        || adverse_spot_move > spot_cancel_thresh;
                     if must_cancel {
                         let cancel_ms = sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
                         ord.cancel_effective_ts = Some(ctx.ts + cancel_ms as f64 / 1000.0);
@@ -941,8 +952,14 @@ fn step_maker_shadow_locked(
         }
     }
 
-    // 2. Place a new resting Post-Only Maker bid if none active and window is eligible
-    if inner.active_maker_order.is_some() || !ctx.in_window || !ctx.gates_ok {
+    // 2. Place a new resting Post-Only Maker bid only in final maker_max_secs (<=50s),
+    // with deep discount (>=5.5c) and strong favorite confidence (>=68%) to prevent one-sided
+    // fill-through adverse selection.
+    if inner.active_maker_order.is_some()
+        || !ctx.in_window
+        || !ctx.gates_ok
+        || ctx.time_remaining_s > cfg.maker_max_secs
+    {
         return;
     }
     let win_key_m = format!("maker:{}", ctx.win.window_id);
@@ -954,11 +971,17 @@ fn step_maker_shadow_locked(
     let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() else {
         return;
     };
+    if bucket.state == BucketState::SOFT_BAN {
+        return;
+    }
 
     for side in [&ctx.up, &ctx.dn] {
         let (Some(best_bid), Some(best_ask)) = (side.best_bid, side.best_ask) else {
             continue;
         };
+        if side.p_true < cfg.maker_min_p_true {
+            continue;
+        }
         let dir_key_m = format!("maker:{}:{}", ctx.win.window_id, side.dir);
         let cooled = last_attempt_ts
             .get(&dir_key_m)
@@ -968,7 +991,7 @@ fn step_maker_shadow_locked(
             continue;
         }
         let drop_2s = ctx.win.recent_ask_drop(side.dir, ctx.ts, 2.0, best_ask);
-        if drop_2s > cfg.max_ask_drop_2s {
+        if drop_2s > (cfg.max_ask_drop_2s * 0.75).min(0.03) {
             continue;
         }
         if let (Some(mid), Some(sp)) = (side.mid, side.spread) {
@@ -1102,14 +1125,19 @@ fn evaluate_once(
         let vol_q = inner.vol_tracker.current_quantile();
         let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
 
-        // Anchor spot & realized TWAP60 into Chainlink USD space once official priceToBeat is locked
+        // Anchor spot & realized TWAP60 into Chainlink USD space via deadbanded slow EMA only
+        // (never subtract noisy single-window raw_off which had lag-5m corr=0.38 < 0.5).
         let official_locked = win.official_strike_k.is_some();
-        let cl_offset_opt = if official_locked {
-            win.chainlink_basis_offset.or(inner.ema_basis_cex_chainlink)
+        let cl_offset = if official_locked {
+            inner.effective_chainlink_offset()
+        } else {
+            0.0
+        };
+        let cl_offset_opt = if official_locked && inner.ema_basis_cex_chainlink.is_some() {
+            Some(cl_offset)
         } else {
             None
         };
-        let cl_offset = cl_offset_opt.unwrap_or(0.0);
         let spot_for_pricing = spot_mid - cl_offset;
         let tw_for_pricing = tw_so_far_raw.map(|t| t - cl_offset);
         let eff_oracle_bps = if official_locked {
@@ -1504,8 +1532,8 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v7 (epoch={}, first-principles, event-driven 25ms coalesce, Late-Window 16–90s) started",
-        state.cfg.ledger_epoch
+        "Shadow orchestrator v8 (epoch={}, verified-edge, event-driven 25ms coalesce, Late-Window {:.0}–{:.0}s) started",
+        state.cfg.ledger_epoch, state.cfg.window_min_secs, state.cfg.window_max_secs
     );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
     let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();

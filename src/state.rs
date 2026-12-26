@@ -10,7 +10,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v7-first-principles";
+pub const STRATEGY_VERSION: &str = "plan-c-v8-verified-edge";
+/// Empirically verified Chainlink `btc-usd-twap-60s-streams` lag (~5s: [t-64..t-5] cuts MAE from $2.17 to $1.34)
+pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
+/// Deadband below which slow CEX-Chainlink EMA basis is ignored to prevent single-window noise bias
+pub const CHAINLINK_BASIS_DEADBAND_USD: f64 = 2.5;
 
 #[derive(Clone)]
 pub struct CachedApiMetrics {
@@ -223,17 +227,19 @@ impl InnerState {
         }
     }
 
-    /// Trailing 60s TWAP ending at `end_sec`: average of [end_sec - 59, end_sec].
+    /// Trailing 60s TWAP aligned to Chainlink's empirically verified 5s lag:
+    /// average of [end_sec - 64, end_sec - 5] (reduces MAE vs official priceToBeat from $2.17 to $1.34).
     /// Returns `(twap_opt, is_exact)` where `is_exact` is true only when backed by >= 25 real 1s ticks.
     pub fn twap60_at_with_exactness(&self, end_sec: i64) -> (Option<f64>, bool) {
-        let start = end_sec - 59;
+        let aligned_end = end_sec - CHAINLINK_TWAP_LAG_SECS;
+        let start = aligned_end - 59;
         let mut sum = 0.0;
         let mut cnt = 0usize;
         for &(ts, p) in self.price_history_1s.iter().rev() {
             if ts < start {
                 break;
             }
-            if ts <= end_sec {
+            if ts <= aligned_end {
                 sum += p;
                 cnt += 1;
             }
@@ -250,11 +256,13 @@ impl InnerState {
         self.twap60_at_with_exactness(end_sec).0
     }
 
-    /// Average of realized ticks inside the closing 60s TWAP window [close_sec - 59, now_sec].
-    /// Aligned to the exact 60 integer-second definition used by `twap60_at_with_exactness`.
+    /// Average of realized ticks inside the closing Chainlink-aligned 60s TWAP window
+    /// `[close_sec - 64, min(close_sec - 5, now_sec)]`.
     pub fn twap_so_far(&self, close_sec: i64, now_sec: i64) -> Option<f64> {
-        let start = close_sec - 59;
-        if now_sec < start {
+        let aligned_end = close_sec - CHAINLINK_TWAP_LAG_SECS;
+        let start = aligned_end - 59;
+        let eff_now = now_sec.min(aligned_end);
+        if eff_now < start {
             return None;
         }
         let mut sum = 0.0;
@@ -263,7 +271,7 @@ impl InnerState {
             if ts < start {
                 break;
             }
-            if ts <= now_sec {
+            if ts <= eff_now {
                 sum += p;
                 cnt += 1;
             }
@@ -273,6 +281,14 @@ impl InnerState {
         } else {
             None
         }
+    }
+
+    /// Deadbanded slow-EMA CEX-to-Chainlink offset: ignores noise below $2.50 so random
+    /// single-window basis jitter never biases UP vs DOWN pricing.
+    pub fn effective_chainlink_offset(&self) -> f64 {
+        self.ema_basis_cex_chainlink
+            .filter(|v| v.is_finite() && v.abs() >= CHAINLINK_BASIS_DEADBAND_USD)
+            .unwrap_or(0.0)
     }
 
     pub fn basis_drift_usd(&self) -> f64 {
@@ -398,20 +414,24 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v7 (epoch={}, first-principles: HAR-RV + IQR-t + official priceToBeat + RiskParity + MakerShadow) started (READ-ONLY). Bankroll=${:.2}, price=[{:.2},{:.2}], oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.3}, alpha={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker_margin={:.3}",
+                "Shadow engine v8 (epoch={}, verified-edge: defensive HAR-RV + 5s Chainlink TWAP lag + slow-EMA deadband + anti-chase + hardened Maker) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], oracle_bps={:.1}/{:.1}, base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
+                cfg.window_min_secs,
+                cfg.window_max_secs,
                 cfg.price_min,
                 cfg.price_max,
                 cfg.oracle_noise_bps,
                 cfg.oracle_noise_bps_unanchored,
                 cfg.base_edge,
-                cfg.min_roi_pct,
                 cfg.market_prior_alpha,
+                cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
-                cfg.maker_min_margin
+                cfg.maker_min_margin,
+                cfg.maker_max_secs,
+                cfg.maker_min_p_true
             ),
             None,
         );
@@ -534,5 +554,64 @@ mod tests {
         // Rising ask should report 0.0 drop
         let drop_up = w.recent_ask_drop("DOWN", 103.0, 2.0, 0.85);
         assert!(drop_up.abs() < 1e-9);
+    }
+
+    #[test]
+    fn twap60_aligns_to_5s_chainlink_lag_and_ema_deadband() {
+        let cfg = AppConfig::from_env().unwrap();
+        let tmp = format!("/tmp/pm_state_test_{}.db", uuid::Uuid::new_v4());
+        let conn = db::init_db(&tmp).unwrap();
+        let mut inner = InnerState {
+            binance: None,
+            coinbase: None,
+            active_window: None,
+            vol_tracker: EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
+            calibration: CalibrationModel::default(),
+            bandit: BanditManager::new(cfg.base_edge),
+            watchdog: HardWatchdog::new(
+                cfg.initial_bankroll,
+                cfg.watchdog_max_daily_drawdown_pct,
+                cfg.watchdog_max_consec_losses,
+            ),
+            db: conn,
+            last_feed_healthy: false,
+            last_spot_mid: 0.0,
+            last_spot_spread: 0.0,
+            ema_basis_bn_cb: None,
+            last_inst_basis: None,
+            ema_basis_cex_chainlink: Some(1.8),
+            plan_c_bankroll: cfg.initial_bankroll,
+            plan_b_bankroll: cfg.initial_bankroll,
+            maker_bankroll: cfg.initial_bankroll,
+            active_maker_order: None,
+            filled_window_dir: HashMap::new(),
+            price_history_1s: VecDeque::new(),
+            candle_twap_fallback: BTreeMap::new(),
+            last_eval: None,
+            last_eval_us: 0,
+            pending_markouts: false,
+            metrics_cache: None,
+            started_at_ts: 0.0,
+        };
+
+        // Populate [1000 - 64 ..= 1000 - 5] with 50000.0, and final 5 seconds [996..=1000] with 50500.0
+        for s in 936..=995 {
+            inner.record_price_1s(s, 50000.0);
+        }
+        for s in 996..=1000 {
+            inner.record_price_1s(s, 50500.0);
+        }
+        let (tw, exact) = inner.twap60_at_with_exactness(1000);
+        assert!(exact);
+        assert!((tw.unwrap() - 50000.0).abs() < 1e-6);
+
+        // Deadband ignores sub-$2.50 jitter, applies persistent >=$2.50 offset
+        assert!((inner.effective_chainlink_offset() - 0.0).abs() < 1e-12);
+        inner.ema_basis_cex_chainlink = Some(-4.2);
+        assert!((inner.effective_chainlink_offset() - (-4.2)).abs() < 1e-12);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{tmp}-wal"));
+        let _ = std::fs::remove_file(format!("{tmp}-shm"));
     }
 }

@@ -232,10 +232,11 @@ impl EwmaVolTracker {
         blended.max(self.fast_ewma_var).max(floor_var).sqrt()
     }
 
-    /// HAR-RV mean-reverting forecast sigma with fast defensive shock floor:
+    /// HAR-RV mean-reverting forecast sigma with asymmetric defensive floors:
     /// Blends 35% short-term (10m/EWMA) + 45% 60m + 20% 4h variance so calm 10-minute
-    /// pockets never trick the model into underpricing BTC tail risk (`LOW_MIDLATE` trap),
-    /// while `.max(fast_ewma_var)` reacts immediately to active breakouts.
+    /// pockets (`LOW_MIDLATE`) are lifted toward 60m/4h realized vol, while `.max(short_var)`
+    /// and `.max(fast_ewma_var)` ensure sleepy 60m/4h baselines NEVER drag sigma downward
+    /// during active `MID`/`HIGH` breakouts.
     pub fn current_sigma(&self) -> f64 {
         let floor_var = self.sigma_min * self.sigma_min;
         let realized_10m = if self.ret_sq_1s.len() >= 20 {
@@ -249,7 +250,11 @@ impl EwmaVolTracker {
             (Some(v60), None) => 0.45 * short_var + 0.55 * v60,
             _ => short_var,
         };
-        har_var.max(self.fast_ewma_var).max(floor_var).sqrt()
+        har_var
+            .max(short_var)
+            .max(self.fast_ewma_var)
+            .max(floor_var)
+            .sqrt()
     }
 
     /// Ratio of fast defensive sigma (~5s) to 10m baseline sigma.
@@ -673,6 +678,30 @@ mod tests {
         assert!(
             har_sig > short_sig * 1.4,
             "expected HAR-RV ({har_sig:.6}) to anchor well above calm 10m pocket ({short_sig:.6})"
+        );
+    }
+
+    #[test]
+    fn har_rv_never_drags_sigma_below_active_10m_short_term_vol() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000035);
+        // Seed 240 minutes: first 230 mins dead flat (weekend calm), last 10 mins active breakout
+        let mut closes = Vec::with_capacity(241);
+        let mut px = 50000.0;
+        closes.push(px);
+        for m in 1..=240 {
+            if m <= 230 {
+                px += if m % 2 == 0 { 1.0 } else { -1.0 };
+            } else {
+                px += if m % 2 == 0 { 55.0 } else { -55.0 };
+            }
+            closes.push(px);
+        }
+        vt.seed_from_1m_closes(&closes);
+        let short_sig = vt.short_term_sigma();
+        let har_sig = vt.current_sigma();
+        assert!(
+            har_sig >= short_sig - 1e-12,
+            "HAR-RV ({har_sig:.6}) must never drag sigma below active 10m vol ({short_sig:.6})"
         );
     }
 

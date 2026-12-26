@@ -30,6 +30,7 @@ pub fn sample_latency_ms(min_ms: u64, max_ms: u64) -> u64 {
 /// - Must have sufficient ask liquidity
 /// - VWAP must remain within [price_min, price_max]
 /// - Anti-falling-knife: rejects fills where ask crashed > max_adverse_drop below best_ask_at_sig
+/// - Anti-chase: rejects fills where ask jumped > max_adverse_slippage above best_ask_at_sig
 /// - Post-fill EV must remain > 0 and >= min_fill_edge
 #[allow(clippy::too_many_arguments)]
 pub fn walk_asks_for_fill_guarded(
@@ -41,6 +42,7 @@ pub fn walk_asks_for_fill_guarded(
     price_max: f64,
     min_fill_edge: f64,
     max_adverse_drop: f64,
+    max_adverse_slippage: f64,
 ) -> FillOutcome {
     if asks.is_empty() || target_notional_usd <= 0.0 {
         return FillOutcome {
@@ -128,6 +130,23 @@ pub fn walk_asks_for_fill_guarded(
         };
     }
 
+    // Anti-chase guard #3: reject fills where market repriced sharply UP during 150-250ms flight
+    // (fixes v7 1798320900 bug where ask spiked $0.67 -> $0.74 and still filled via mid shrinkage).
+    if max_adverse_slippage > 0.0 && realized_slippage > max_adverse_slippage + 1e-9 {
+        return FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: Some(vwap),
+            realized_slippage: Some(realized_slippage),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: Some(ev_after),
+            skip_reason: Some(format!(
+                "ADVERSE_UPWARD_SLIPPAGE ({best_ask_at_sig:.3} -> {vwap:.3}, +{realized_slippage:.3})"
+            )),
+        };
+    }
+
     if vwap > price_max {
         return FillOutcome {
             status: "MISSED_SLIPPAGE".to_string(),
@@ -202,6 +221,7 @@ pub fn walk_asks_for_fill_with_min_edge(
         price_max,
         min_fill_edge,
         0.0,
+        0.0,
     )
 }
 
@@ -269,22 +289,86 @@ mod tests {
     fn rejects_falling_knife_below_price_min_or_adverse_crash() {
         // Reproduces 10:34:22 bug: signal at $0.77, crashed to $0.18 during 200ms flight
         let crashed_asks = vec![BookLevel { price: 0.18, size: 100.0 }];
-        let out_min =
-            walk_asks_for_fill_guarded(&crashed_asks, 4.0, 0.77, 0.60, 0.55, 0.94, 0.015, 0.03);
+        let out_min = walk_asks_for_fill_guarded(
+            &crashed_asks,
+            4.0,
+            0.77,
+            0.60,
+            0.55,
+            0.94,
+            0.015,
+            0.03,
+            0.02,
+        );
         assert_eq!(out_min.status, "MISSED_SLIPPAGE");
         assert!(out_min.skip_reason.unwrap().contains("VWAP_BELOW_MIN"));
 
         // Still inside [0.55, 0.94], but crashed 6 cents from $0.77 -> $0.71 during 200ms flight
         let drop_asks = vec![BookLevel { price: 0.71, size: 100.0 }];
-        let out_crash =
-            walk_asks_for_fill_guarded(&drop_asks, 4.0, 0.77, 0.82, 0.55, 0.94, 0.015, 0.03);
+        let out_crash = walk_asks_for_fill_guarded(
+            &drop_asks,
+            4.0,
+            0.77,
+            0.82,
+            0.55,
+            0.94,
+            0.015,
+            0.03,
+            0.02,
+        );
         assert_eq!(out_crash.status, "MISSED_SLIPPAGE");
         assert!(out_crash.skip_reason.unwrap().contains("ADVERSE_PRICE_CRASH"));
 
         // Normal 1-cent favorable dip ($0.77 -> $0.76) still fills cleanly
         let ok_asks = vec![BookLevel { price: 0.76, size: 100.0 }];
-        let out_ok =
-            walk_asks_for_fill_guarded(&ok_asks, 4.0, 0.77, 0.82, 0.55, 0.94, 0.015, 0.03);
+        let out_ok = walk_asks_for_fill_guarded(
+            &ok_asks,
+            4.0,
+            0.77,
+            0.82,
+            0.55,
+            0.94,
+            0.015,
+            0.03,
+            0.02,
+        );
+        assert_eq!(out_ok.status, "FILLED");
+    }
+
+    #[test]
+    fn rejects_adverse_upward_slippage_chase() {
+        // Reproduces v7 1798320900 bug: signal at $0.67, jumped +7c to $0.74 during 200ms flight
+        let chased_asks = vec![BookLevel { price: 0.74, size: 100.0 }];
+        let out_chase = walk_asks_for_fill_guarded(
+            &chased_asks,
+            3.0,
+            0.67,
+            0.78,
+            0.55,
+            0.94,
+            0.015,
+            0.03,
+            0.02,
+        );
+        assert_eq!(out_chase.status, "MISSED_SLIPPAGE");
+        assert!(out_chase
+            .skip_reason
+            .unwrap()
+            .contains("ADVERSE_UPWARD_SLIPPAGE"));
+
+        // Acceptable +1c slippage ($0.67 -> $0.68) still fills cleanly
+        let ok_asks = vec![BookLevel { price: 0.68, size: 100.0 }];
+        let out_ok = walk_asks_for_fill_guarded(
+            &ok_asks,
+            3.0,
+            0.67,
+            0.75,
+            0.55,
+            0.94,
+            0.015,
+            0.03,
+            0.02,
+        );
         assert_eq!(out_ok.status, "FILLED");
     }
 }

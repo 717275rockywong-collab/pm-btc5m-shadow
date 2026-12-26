@@ -331,30 +331,32 @@ fn lock_official_strike_locked(
     bucket_start: i64,
     ptb: f64,
     now_ts: f64,
-) -> Option<f64> {
+) -> (Option<f64>, Option<f64>) {
     let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
-    let offset = if local_exact {
-        if let Some(tw) = local_tw {
+    let raw_off_opt = if local_exact {
+        local_tw.map(|tw| {
             let raw_off = (tw - ptb).clamp(-250.0, 250.0);
             let ema = match inner.ema_basis_cex_chainlink {
-                Some(prev) => 0.70 * prev + 0.30 * raw_off,
-                None => raw_off,
+                Some(prev) => 0.85 * prev + 0.15 * raw_off,
+                None => raw_off * 0.50,
             };
             inner.ema_basis_cex_chainlink = Some(ema);
-            Some(raw_off)
-        } else {
-            inner.ema_basis_cex_chainlink
-        }
+            raw_off
+        })
     } else {
-        inner.ema_basis_cex_chainlink
+        None
     };
+
+    // Never subtract noisy single-window raw_off (lag-5m corr=0.38 < 0.5); apply deadbanded slow EMA only
+    let eff_offset = inner.effective_chainlink_offset();
+    let stored_offset = inner.ema_basis_cex_chainlink.map(|_| eff_offset);
 
     if let Some(w) = inner.active_window.as_mut() {
         if w.window_id == slug {
             w.strike_k = Some(ptb);
             w.official_strike_k = Some(ptb);
             w.strike_k_is_exact = true;
-            w.chainlink_basis_offset = offset;
+            w.chainlink_basis_offset = stored_offset;
         }
     }
 
@@ -362,7 +364,7 @@ fn lock_official_strike_locked(
         "UPDATE market_windows SET strike_k = ?1, updated_at = ?2 WHERE window_id = ?3",
         rusqlite::params![ptb, now_ts, slug],
     );
-    offset
+    (raw_off_opt, stored_offset)
 }
 
 /// Discovers active Polymarket BTC 5m market via Gamma /events API (capturing official Chainlink
@@ -421,7 +423,7 @@ pub async fn run_polymarket_poller(state: AppState) {
         }
 
         if cached_slug == slug && !cached_up.is_empty() && !cached_dn.is_empty() {
-            // Poll Gamma /events every 5s until official Chainlink priceToBeat is published (~age 85s)
+            // Poll Gamma /events every 5s until official Chainlink priceToBeat is published
             let need_ptb = cached_official_ptb.is_none();
             if need_ptb && (now - last_ptb_poll_ts) >= 5.0 {
                 last_ptb_poll_ts = now;
@@ -430,13 +432,13 @@ pub async fn run_polymarket_poller(state: AppState) {
                     if let Ok(events) = resp.json::<Vec<Value>>().await {
                         if let Some(ptb) = events.first().and_then(extract_official_price_to_beat) {
                             cached_official_ptb = Some(ptb);
-                            let offset = {
+                            let (raw_off, eff_off) = {
                                 let mut inner = state.inner.lock().unwrap();
                                 lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
                             };
                             info!(
-                                "[OFFICIAL STRIKE] {} locked Chainlink priceToBeat=${:.2} (cex_cl_offset={:?})",
-                                slug, ptb, offset
+                                "[OFFICIAL STRIKE] {} locked Chainlink priceToBeat=${:.2} (raw_off={:?}, eff_ema_off={:?})",
+                                slug, ptb, raw_off, eff_off
                             );
                             state.eval_notify.notify_one();
                         }
@@ -453,13 +455,13 @@ pub async fn run_polymarket_poller(state: AppState) {
                         .unwrap_or(false)
                 };
                 if needs_sync {
-                    let offset = {
+                    let (raw_off, eff_off) = {
                         let mut inner = state.inner.lock().unwrap();
                         lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
                     };
                     info!(
-                        "[OFFICIAL STRIKE] {} synced Chainlink priceToBeat=${:.2} (cex_cl_offset={:?})",
-                        slug, ptb, offset
+                        "[OFFICIAL STRIKE] {} synced Chainlink priceToBeat=${:.2} (raw_off={:?}, eff_ema_off={:?})",
+                        slug, ptb, raw_off, eff_off
                     );
                     state.eval_notify.notify_one();
                 }
@@ -534,7 +536,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                         .as_ref()
                         .and_then(|w| w.chainlink_basis_offset);
 
-                    // Strike K: prefer exact official Chainlink priceToBeat; otherwise local TWAP60 proxy
+                    // Strike K: prefer exact official Chainlink priceToBeat; otherwise local lag-aligned TWAP60 proxy
                     let (strike_k, strike_k_is_exact) = if let Some(ptb) = official_strike_k {
                         if chainlink_basis_offset.is_none() {
                             let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
@@ -542,15 +544,14 @@ pub async fn run_polymarket_poller(state: AppState) {
                                 if let Some(tw) = local_tw {
                                     let raw_off = (tw - ptb).clamp(-250.0, 250.0);
                                     let ema = match inner.ema_basis_cex_chainlink {
-                                        Some(prev) => 0.70 * prev + 0.30 * raw_off,
-                                        None => raw_off,
+                                        Some(prev) => 0.85 * prev + 0.15 * raw_off,
+                                        None => raw_off * 0.50,
                                     };
                                     inner.ema_basis_cex_chainlink = Some(ema);
-                                    chainlink_basis_offset = Some(raw_off);
                                 }
-                            } else {
-                                chainlink_basis_offset = inner.ema_basis_cex_chainlink;
                             }
+                            let eff_off = inner.effective_chainlink_offset();
+                            chainlink_basis_offset = inner.ema_basis_cex_chainlink.map(|_| eff_off);
                         }
                         (Some(ptb), true)
                     } else if let Some(prev) = &same_win_prev {

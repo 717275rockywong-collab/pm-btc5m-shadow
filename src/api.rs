@@ -163,7 +163,7 @@ async fn paper_html_handler() -> Html<&'static str> {
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
-      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v7 — 第一性原理版）</h1>
+      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v8 — 驗證優勢修復版）</h1>
       <div class="muted" id="sub">載入中...</div>
     </div>
     <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>
