@@ -3,7 +3,7 @@ use crate::db;
 use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
 use crate::pricing::{
     apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, maker_rebate_per_share,
-    net_ev, twap60_fair_prob_with_basis,
+    net_ev, twap60_fair_prob_scaled,
 };
 use crate::simulator::{
     sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
@@ -211,7 +211,7 @@ fn execute_virtual_fill_locked(
     // to rubber-stamp a chased fill.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
-        let sigma_now = inner.vol_tracker.current_sigma();
+        let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
         let tw_now = inner
             .twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64)
             .map(|t| t - cl_offset);
@@ -222,7 +222,7 @@ fn execute_virtual_fill_locked(
             cfg.oracle_noise_bps_unanchored
         };
         let drift = inner.basis_drift_usd();
-        let (_, _, _, p_up_now) = twap60_fair_prob_with_basis(
+        let (_, _, _, p_up_now) = twap60_fair_prob_scaled(
             spot_pricing,
             sig.strike_k,
             tw_now,
@@ -232,6 +232,7 @@ fn execute_virtual_fill_locked(
             eff_oracle_bps,
             drift,
             cfg.student_t_df,
+            cfg.student_t_scale(),
         );
         let p_raw = if sig.direction == "UP" {
             p_up_now
@@ -1042,8 +1043,9 @@ fn step_maker_shadow_locked(
         // Strict Post-Only bid: tick-aligned floor at min(best_bid, p_true - maker_min_margin)
         let raw_bid = (side.p_true - cfg.maker_min_margin).min(best_bid);
         let limit_price = (raw_bid * 100.0).floor() / 100.0;
+        let maker_cap_px = cfg.maker_price_max.min(cfg.price_max);
         if limit_price < cfg.price_min
-            || limit_price > cfg.price_max
+            || limit_price > maker_cap_px
             || limit_price >= best_ask - 1e-6
         {
             continue;
@@ -1160,7 +1162,7 @@ fn evaluate_once(
         let spot_spread = inner.last_spot_spread;
         let basis_bn_cb = inner.ema_basis_bn_cb.unwrap_or(0.0);
         let basis_drift = inner.basis_drift_usd();
-        let sigma = inner.vol_tracker.current_sigma();
+        let sigma = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
         let vol_shock = inner.vol_tracker.vol_shock_ratio();
         let vol_q = inner.vol_tracker.current_quantile();
         let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
@@ -1186,8 +1188,8 @@ fn evaluate_once(
             cfg.oracle_noise_bps_unanchored
         };
 
-        // IQR-matched Student-t TWAP60 fair probability with HAR-RV vol + Chainlink basis anchor
-        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_with_basis(
+        // v6-core Student-t TWAP60 fair probability (configurable scale/vol) + Chainlink basis anchor
+        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_scaled(
             spot_for_pricing,
             strike_k,
             tw_for_pricing,
@@ -1197,6 +1199,7 @@ fn evaluate_once(
             eff_oracle_bps,
             basis_drift,
             cfg.student_t_df,
+            cfg.student_t_scale(),
         );
         let p_fair_down = 1.0 - p_fair_up;
 

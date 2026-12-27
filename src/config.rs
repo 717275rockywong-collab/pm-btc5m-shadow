@@ -20,6 +20,8 @@ pub struct AppConfig {
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
+    pub student_t_scale_mode: String,     // "variance" (v6 core, default) or "iqr" (v7/v8)
+    pub har_rv_floor: bool,               // true = v8 max(HAR, short, fast); false = v6 short-term sigma
     pub oracle_noise_usd: f64,
     pub oracle_noise_bps: f64,            // Single-endpoint drift bps when official priceToBeat is locked
     pub oracle_noise_bps_unanchored: f64, // Fallback bps before official priceToBeat arrives
@@ -46,6 +48,7 @@ pub struct AppConfig {
     pub maker_min_margin: f64,            // Minimum passive discount below p_true to quote a Maker bid
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
     pub maker_min_p_true: f64,            // Minimum favorite confidence required for one-sided Maker bids
+    pub maker_price_max: f64,             // Max passive bid price (blocks 13:1 negative-skew $0.90+ bids)
     pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20 on BTC 5m)
 
     // Virtual Fill Simulator latency
@@ -77,7 +80,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v8-20261226".to_string());
+            .unwrap_or_else(|| "v8-v6core-20261227".to_string());
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -87,26 +90,34 @@ impl AppConfig {
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
-            // Hard no-entry zone T <= 15s preserved; scan Late-Window [16, 80]s (avoids 85-90s fakeout zone)
+            // v8.1 v6-core: restore v6's proven Late-Window [16, 90]s (T <= 15s hard no-entry preserved).
+            // v6 earned its edge mostly at T in (70, 90]s where t_eff = 30-50s dominates oracle noise.
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 80.0),
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
             // Trade favorite/mid-high band [$0.55, $0.94] strictly enforced both at signal & fill
             price_min: env_parse("PRICE_MIN", 0.55),
             price_max: env_parse("PRICE_MAX", 0.94),
 
-            // Defensive HAR-RV (floored by 10m & fast shock) + IQR-matched Student-t df=5.0
+            // v6 core pricing: short-term sigma + variance-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
-            // Calibrated to empirically measured 5s-lagged Chainlink TWAP60 MAE ($1.34) with ~4x cushion
-            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 3.0),
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 1.1),
+            student_t_scale_mode: env::var("STUDENT_T_SCALE_MODE")
+                .ok()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| s == "variance" || s == "iqr")
+                .unwrap_or_else(|| "variance".to_string()),
+            har_rv_floor: env_parse("HAR_RV_FLOOR", false),
+            // v6 proven oracle cushions ($4.5 / 2.0 bps anchored, 2.5 bps unanchored)
+            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.5),
-            base_edge: env_parse("BASE_EDGE", 0.025),
+            base_edge: env_parse("BASE_EDGE", 0.03),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            min_roi_pct: env_parse("MIN_ROI_PCT", 0.03),
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.60),
-            // Anti-falling-knife & anti-upside-chase microstructure guards
+            // v6 had no ROI gate (0.0 disables it)
+            min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.55),
+            // Anti-falling-knife & anti-upside-chase microstructure guards (v8 fixes retained)
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
@@ -115,7 +126,8 @@ impl AppConfig {
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             // Seamless upgrade when Gamma publishes official priceToBeat (never stall late windows past T=82s)
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 65.0),
+            // v6 had no high-price time gate: = WINDOW_MAX_SECS disables it (v6 winners were $0.82-$0.85)
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 90.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
@@ -124,10 +136,11 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.01),
 
-            // Hardened Maker shadow quoting: deep discount, final 60s only, strong favorites only
-            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.04),
-            maker_max_secs: env_parse("MAKER_MAX_SECS", 60.0),
+            // Hardened Maker shadow quoting: deep discount, final 50s, <=$0.85 cap (no 13:1 $0.93 suicide bids)
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
+            maker_max_secs: env_parse("MAKER_MAX_SECS", 50.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.68),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.85),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             latency_min_ms: env_parse("LATENCY_MIN_MS", 150),
@@ -243,6 +256,9 @@ impl AppConfig {
         if !(0.50..=0.95).contains(&self.maker_min_p_true) {
             bail!("MAKER_MIN_P_TRUE must be in [0.50, 0.95]");
         }
+        if self.maker_price_max < self.price_min || self.maker_price_max > self.price_max {
+            bail!("MAKER_PRICE_MAX must be within [PRICE_MIN, PRICE_MAX]");
+        }
         if !(0.0..=0.50).contains(&self.maker_rebate_rate) {
             bail!("MAKER_REBATE_RATE must be in [0.0, 0.50]");
         }
@@ -268,6 +284,11 @@ impl AppConfig {
             bail!("EST_SLIPPAGE_BASE must be in [0.0, 0.05]");
         }
         Ok(())
+    }
+
+    /// Resolved Student-t scale factor for the configured mode (`variance` = 1.291 @ df=5, `iqr` = 1.077).
+    pub fn student_t_scale(&self) -> f64 {
+        crate::pricing::student_t_scale_for_mode(&self.student_t_scale_mode, self.student_t_df)
     }
 
     pub fn db_path(&self) -> String {

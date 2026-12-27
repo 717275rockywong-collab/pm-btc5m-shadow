@@ -257,6 +257,19 @@ impl EwmaVolTracker {
             .sqrt()
     }
 
+    /// Sigma used by the pricing engine.
+    /// - `har_floor = false` (v8.1 default): v6-proven short-term sigma `max(0.3*EWMA + 0.7*10m, fast)`.
+    ///   Empirically v6 traded 48 times at 79.2% actual vs 75.0% predicted win rate with this estimator.
+    /// - `har_floor = true`: v8 defensive `max(HAR, short, fast)` which is always >= short-term sigma
+    ///   and systematically depresses favorite probabilities in calm regimes.
+    pub fn pricing_sigma(&self, har_floor: bool) -> f64 {
+        if har_floor {
+            self.current_sigma()
+        } else {
+            self.short_term_sigma()
+        }
+    }
+
     /// Ratio of fast defensive sigma (~5s) to 10m baseline sigma.
     /// Values >> 2.0 indicate an active volatility shock.
     pub fn vol_shock_ratio(&self) -> f64 {
@@ -307,6 +320,27 @@ pub fn student_t_iqr_scale(df: f64) -> f64 {
     (0.5 * (lo + hi)) / Q75_NORM
 }
 
+/// Variance-matching Student-t scale `sqrt(df / (df - 2))` used by v4–v6.
+/// Empirically (v6, 48 settled trades) this produced 79.2% actual vs 75.0% predicted win rate,
+/// i.e. still slightly UNDER-confident on late-window favorites — the opposite of the theoretical
+/// "+3.75% overconfidence" concern that motivated the v7 IQR switch.
+pub fn student_t_variance_scale(df: f64) -> f64 {
+    if df > 2.0 {
+        (df / (df - 2.0)).sqrt()
+    } else {
+        1.0
+    }
+}
+
+/// Resolves the Student-t scale factor for a configured mode (`"variance"` = v6, `"iqr"` = v7/v8).
+pub fn student_t_scale_for_mode(mode: &str, df: f64) -> f64 {
+    if mode.eq_ignore_ascii_case("iqr") {
+        student_t_iqr_scale(df)
+    } else {
+        student_t_variance_scale(df)
+    }
+}
+
 /// Exact Polymarket 60-second TWAP Asian-option pricing using IQR-matched Student-t CDF.
 /// Settlement is Up (1) iff TWAP60(close_ts) >= TWAP60(open_ts).
 ///
@@ -328,6 +362,37 @@ pub fn twap60_fair_prob_with_basis(
     oracle_noise_bps: f64,
     basis_drift_usd: f64,
     df: f64,
+) -> (f64, f64, f64, f64) {
+    // IQR-matched Student-t: zero leptokurtic peak inflation in [50%, 75%], genuine fat tails above 75%
+    twap60_fair_prob_scaled(
+        spot,
+        strike_k,
+        twap_so_far,
+        sigma_per_sqrt_sec,
+        time_remaining_s,
+        oracle_noise_usd,
+        oracle_noise_bps,
+        basis_drift_usd,
+        df,
+        student_t_iqr_scale(df),
+    )
+}
+
+/// TWAP60 Asian-option pricing core with an explicit Student-t scale factor
+/// (`student_t_variance_scale` for v6 core, `student_t_iqr_scale` for v7/v8).
+/// Returns (mu_twap, t_eff_s, d2, p_fair_up).
+#[allow(clippy::too_many_arguments)]
+pub fn twap60_fair_prob_scaled(
+    spot: f64,
+    strike_k: f64,
+    twap_so_far: Option<f64>,
+    sigma_per_sqrt_sec: f64,
+    time_remaining_s: f64,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    basis_drift_usd: f64,
+    df: f64,
+    t_scale: f64,
 ) -> (f64, f64, f64, f64) {
     const W: f64 = 60.0;
     let t = time_remaining_s.max(0.5);
@@ -355,9 +420,8 @@ pub fn twap60_fair_prob_with_basis(
     let std_total = var_total.sqrt();
     let d2 = ((mu_twap / strike_k).ln() - 0.5 * sigma * sigma * t_eff) / std_total;
 
-    // IQR-matched Student-t: zero leptokurtic peak inflation in [50%, 75%], genuine fat tails above 75%
-    let t_scale = student_t_iqr_scale(df);
-    let p_up = student_t_cdf(d2 * t_scale, df);
+    let scale = if t_scale.is_finite() && t_scale > 0.0 { t_scale } else { 1.0 };
+    let p_up = student_t_cdf(d2 * scale, df);
     (mu_twap, t_eff, d2, p_up)
 }
 
@@ -711,5 +775,57 @@ mod tests {
         assert!((r50 - 0.0025).abs() < 1e-12);
         let r80 = maker_rebate_per_share(0.80, 0.20);
         assert!((r80 - 0.0016).abs() < 1e-12);
+    }
+
+    #[test]
+    fn v6_core_variance_scale_and_pricing_sigma_selector() {
+        let var_s = student_t_scale_for_mode("variance", 5.0);
+        let iqr_s = student_t_scale_for_mode("iqr", 5.0);
+        assert!((var_s - (5.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert!(var_s > iqr_s + 0.2);
+
+        let (_, _, _, p_var) = twap60_fair_prob_scaled(
+            50025.0,
+            50000.0,
+            None,
+            0.00007,
+            75.0,
+            4.5,
+            2.0,
+            0.0,
+            5.0,
+            var_s,
+        );
+        let (_, _, _, p_iqr) = twap60_fair_prob_with_basis(
+            50025.0,
+            50000.0,
+            None,
+            0.00007,
+            75.0,
+            4.5,
+            2.0,
+            0.0,
+            5.0,
+        );
+        assert!(p_var > p_iqr, "variance-matched v6 core ({p_var}) must price favorites higher than IQR ({p_iqr})");
+
+        let mut vt = EwmaVolTracker::new(0.96, 0.000035);
+        let mut closes = Vec::with_capacity(241);
+        let mut px = 50000.0;
+        closes.push(px);
+        for m in 1..=240 {
+            px += if m <= 230 {
+                if m % 2 == 0 { 50.0 } else { -50.0 }
+            } else if m % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            };
+            closes.push(px);
+        }
+        vt.seed_from_1m_closes(&closes);
+        assert!((vt.pricing_sigma(false) - vt.short_term_sigma()).abs() < 1e-15);
+        assert!((vt.pricing_sigma(true) - vt.current_sigma()).abs() < 1e-15);
+        assert!(vt.pricing_sigma(false) < vt.pricing_sigma(true));
     }
 }

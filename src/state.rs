@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-verified-edge";
+pub const STRATEGY_VERSION: &str = "plan-c-v8-v6core";
 /// Empirically verified Chainlink `btc-usd-twap-60s-streams` lag (~5s: [t-64..t-5] cuts MAE from $2.17 to $1.34)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Deadband below which slow CEX-Chainlink EMA basis is ignored to prevent single-window noise bias
@@ -415,16 +415,19 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8 (epoch={}, verified-edge: defensive HAR-RV + 5s Chainlink TWAP lag + slow-EMA deadband + anti-chase + hardened Maker) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], oracle_bps={:.1}/{:.1}, base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}",
+                "Shadow engine v8-v6core (epoch={}, v6 pricing core + 5s Chainlink TWAP lag + atomic A/B + wide-book & anti-chase guards) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
                 cfg.window_min_secs,
                 cfg.window_max_secs,
                 cfg.price_min,
                 cfg.price_max,
+                cfg.student_t_scale_mode,
+                cfg.har_rv_floor,
                 cfg.oracle_noise_bps,
                 cfg.oracle_noise_bps_unanchored,
                 cfg.base_edge,
+                cfg.min_roi_pct * 100.0,
                 cfg.market_prior_alpha,
                 cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
@@ -432,7 +435,8 @@ impl AppState {
                 cfg.max_high_price_exposure_pct * 100.0,
                 cfg.maker_min_margin,
                 cfg.maker_max_secs,
-                cfg.maker_min_p_true
+                cfg.maker_min_p_true,
+                cfg.maker_price_max
             ),
             None,
         );

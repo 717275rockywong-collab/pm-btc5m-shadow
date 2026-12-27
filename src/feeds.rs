@@ -116,7 +116,7 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
                 info!(
                     "Seeded {} Coinbase 1m BTC-USD candles | sigma={:.6} | vol_q={:.2}",
                     closes.len(),
-                    inner.vol_tracker.current_sigma(),
+                    inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
                     inner.vol_tracker.current_quantile()
                 );
             }
@@ -1100,7 +1100,7 @@ pub async fn run_raw_recorder(state: AppState) {
                 "coinbase_mid": inner.coinbase.as_ref().map(|q| q.mid),
                 "basis_bn_cb": inner.ema_basis_bn_cb,
                 "inst_basis": inner.last_inst_basis,
-                "sigma_ewma": inner.vol_tracker.current_sigma(),
+                "sigma_ewma": inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
                 "sigma_fast": inner.vol_tracker.fast_sigma(),
                 "sigma_10m": inner.vol_tracker.baseline_10m_sigma(),
                 "vol_shock_ratio": inner.vol_tracker.vol_shock_ratio(),

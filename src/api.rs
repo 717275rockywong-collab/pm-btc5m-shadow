@@ -114,7 +114,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
             spot_mid: inner.last_spot_mid,
             spot_spread: inner.last_spot_spread,
             basis_bn_cb: inner.ema_basis_bn_cb,
-            sigma_ewma: inner.vol_tracker.current_sigma(),
+            sigma_ewma: inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
             vol_quantile: inner.vol_tracker.current_quantile(),
             active_window,
             last_eval: inner.last_eval.clone(),
