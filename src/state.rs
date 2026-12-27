@@ -325,9 +325,10 @@ impl AppState {
             }
         } else {
             for mut b in saved {
-                // Enforce invariant: min_edge_k may never sit below configured base_edge
-                if b.min_edge_k < cfg.base_edge {
-                    b.min_edge_k = bandit.effective_min_edge(b.w_k, b.state);
+                // Re-sync derived min_edge_k with current configured base_edge & w_k on startup
+                let expected_min_edge = bandit.effective_min_edge(b.w_k, b.state);
+                if (b.min_edge_k - expected_min_edge).abs() > 1e-9 {
+                    b.min_edge_k = expected_min_edge;
                     let _ = db::save_bucket(&conn, &b, now_ts);
                 }
                 bandit.buckets.insert(b.bucket_id.clone(), b);
