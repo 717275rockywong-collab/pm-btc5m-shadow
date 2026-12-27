@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-v6core";
+pub const STRATEGY_VERSION: &str = "plan-c-v8-v6core-2b";
 /// Empirically verified Chainlink `btc-usd-twap-60s-streams` lag (~5s: [t-64..t-5] cuts MAE from $2.17 to $1.34)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
-/// Deadband below which slow CEX-Chainlink EMA basis is ignored to prevent single-window noise bias
-pub const CHAINLINK_BASIS_DEADBAND_USD: f64 = 2.5;
+/// Safety clamp for smooth slow-EMA CEX-to-Chainlink basis offset (no hard deadband cliff)
+pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
 
 #[derive(Clone)]
 pub struct CachedApiMetrics {
@@ -283,11 +283,13 @@ impl InnerState {
         }
     }
 
-    /// Deadbanded slow-EMA CEX-to-Chainlink offset: ignores noise below $2.50 so random
-    /// single-window basis jitter never biases UP vs DOWN pricing.
+    /// Smooth slow-EMA CEX-to-Chainlink offset (0.85/0.15 EMA, clamped to ±$50).
+    /// Applying the smoothed EMA directly removes both the one-sided directional bias inside
+    /// [-$2.50, +$2.50] and the discontinuous jump at the deadband cliff.
     pub fn effective_chainlink_offset(&self) -> f64 {
         self.ema_basis_cex_chainlink
-            .filter(|v| v.is_finite() && v.abs() >= CHAINLINK_BASIS_DEADBAND_USD)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-CHAINLINK_BASIS_MAX_CLAMP_USD, CHAINLINK_BASIS_MAX_CLAMP_USD))
             .unwrap_or(0.0)
     }
 
@@ -415,7 +417,7 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8-v6core (epoch={}, v6 pricing core + 5s Chainlink TWAP lag + atomic A/B + wide-book & anti-chase guards) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
+                "Shadow engine v8-v6core-2b (epoch={}, v6 pricing core + 5s-aligned Chainlink TWAP axis + smooth EMA + atomic A/B + wide-book & +5c anti-chase) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
                 cfg.window_min_secs,
@@ -610,10 +612,12 @@ mod tests {
         assert!(exact);
         assert!((tw.unwrap() - 50000.0).abs() < 1e-6);
 
-        // Deadband ignores sub-$2.50 jitter, applies persistent >=$2.50 offset
-        assert!((inner.effective_chainlink_offset() - 0.0).abs() < 1e-12);
+        // Smooth EMA applies sub-$2.50 offset cleanly (no one-sided deadband bias) and clamps extremes
+        assert!((inner.effective_chainlink_offset() - 1.8).abs() < 1e-12);
         inner.ema_basis_cex_chainlink = Some(-4.2);
         assert!((inner.effective_chainlink_offset() - (-4.2)).abs() < 1e-12);
+        inner.ema_basis_cex_chainlink = Some(120.0);
+        assert!((inner.effective_chainlink_offset() - 50.0).abs() < 1e-12);
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{tmp}-wal"));

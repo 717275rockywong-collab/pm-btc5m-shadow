@@ -8,7 +8,9 @@ use crate::pricing::{
 use crate::simulator::{
     sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
 };
-use crate::state::{ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder};
+use crate::state::{
+    ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder, CHAINLINK_TWAP_LAG_SECS,
+};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -205,12 +207,13 @@ fn execute_virtual_fill_locked(
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
     let book_healthy = is_healthy_two_sided_book(mid_now, sp_now);
 
-    // Recompute fair probability & market-shrunk p_true post-latency (anchored to deadbanded slow
-    // Chainlink EMA when locked) so mid-flight spot reversals properly trigger MISSED_SLIPPAGE,
-    // while capping shrinkage mid at best_ask_at_sig so an upward ask spike cannot inflate p_true
-    // to rubber-stamp a chased fill.
+    // Recompute fair probability & market-shrunk p_true post-latency (anchored to smooth slow
+    // Chainlink EMA when locked, with closing TWAP60 time axis aligned to Chainlink's 5s lag)
+    // so mid-flight spot reversals properly trigger MISSED_SLIPPAGE, while capping shrinkage mid
+    // at best_ask_at_sig so an upward ask spike cannot inflate p_true to rubber-stamp a chase.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
+        let twap_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
         let tw_now = inner
             .twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64)
@@ -227,7 +230,7 @@ fn execute_virtual_fill_locked(
             sig.strike_k,
             tw_now,
             sigma_now,
-            rem_s,
+            twap_rem_s,
             cfg.oracle_noise_usd,
             eff_oracle_bps,
             drift,
@@ -1188,13 +1191,14 @@ fn evaluate_once(
             cfg.oracle_noise_bps_unanchored
         };
 
-        // v6-core Student-t TWAP60 fair probability (configurable scale/vol) + Chainlink basis anchor
+        // v6-core Student-t TWAP60 fair probability with 5s Chainlink-aligned closing time axis + smooth EMA anchor
+        let twap_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_scaled(
             spot_for_pricing,
             strike_k,
             tw_for_pricing,
             sigma,
-            time_remaining_s,
+            twap_time_remaining_s,
             cfg.oracle_noise_usd,
             eff_oracle_bps,
             basis_drift,
@@ -1693,8 +1697,8 @@ mod tests {
                 strike_k_is_exact: true,
                 official_strike_k: Some(50000.0),
                 chainlink_basis_offset: Some(0.0),
-                up_bids: vec![BookLevel { price: 0.70, size: 100.0 }],
-                up_asks: vec![BookLevel { price: 0.71, size: 100.0 }],
+                up_bids: vec![BookLevel { price: 0.74, size: 100.0 }],
+                up_asks: vec![BookLevel { price: 0.75, size: 100.0 }],
                 ..Default::default()
             }),
             vol_tracker: EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
@@ -1741,12 +1745,12 @@ mod tests {
             sigma_ewma: 0.00006,
             vol_quantile: 0.5,
             d2: 1.0,
-            p_fair: 0.83,
-            p_true: 0.78,
-            best_ask_at_sig: 0.71,
+            p_fair: 0.86,
+            p_true: 0.81,
+            best_ask_at_sig: 0.75,
             est_slippage: 0.004,
-            min_edge_used: 0.025,
-            ev_at_sig: 0.055,
+            min_edge_used: 0.03,
+            ev_at_sig: 0.047,
             kelly_fraction: 0.01,
             w_k_at_sig: 1.0,
             target_notional_usd: 2.0,

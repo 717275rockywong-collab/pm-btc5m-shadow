@@ -80,7 +80,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v8-v6core-20261227".to_string());
+            .unwrap_or_else(|| "v8-2b-20261227".to_string());
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -90,7 +90,7 @@ impl AppConfig {
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
-            // v8.1 v6-core: restore v6's proven Late-Window [16, 90]s (T <= 15s hard no-entry preserved).
+            // v8-2B v6-core: restore v6's proven Late-Window [16, 90]s (T <= 15s hard no-entry preserved).
             // v6 earned its edge mostly at T in (70, 90]s where t_eff = 30-50s dominates oracle noise.
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
@@ -108,20 +108,20 @@ impl AppConfig {
                 .filter(|s| s == "variance" || s == "iqr")
                 .unwrap_or_else(|| "variance".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // v6 proven oracle cushions ($4.5 / 2.0 bps anchored, 2.5 bps unanchored)
+            // v6 proven oracle cushions ($4.5 / 2.0 bps both anchored & unanchored so 80-90s isn't choked)
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
-            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.5),
+            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.0),
             base_edge: env_parse("BASE_EDGE", 0.03),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
             // v6 had no ROI gate (0.0 disables it)
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
             market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.55),
-            // Anti-falling-knife & anti-upside-chase microstructure guards (v8 fixes retained)
+            // Anti-falling-knife & relaxed anti-chase (+5c blocks extreme spikes while restoring v6 fill rate)
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
-            max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.02),
+            max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.05),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             // Seamless upgrade when Gamma publishes official priceToBeat (never stall late windows past T=82s)
@@ -131,8 +131,8 @@ impl AppConfig {
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // Risk-parity caps calibrated to 3.5% Watchdog limit (~4 net losses buffer, keeps DD < $8)
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.0125),
+            // v6 core 2.0% sizing in [$0.70, $0.80) with 1.0% risk-parity caps on <$0.70 and >=$0.80 skew
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.02),
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.01),
 
