@@ -44,6 +44,17 @@ pub fn maker_bid_filled_through(
     ask_crossed || bid_wiped
 }
 
+pub const MAX_HEALTHY_BOOK_SPREAD: f64 = 0.12;
+
+/// Returns true iff a two-sided Polymarket book exists with a healthy spread (<= $0.12),
+/// matching `apply_market_prior_shrinkage` so wide/pulled books never bypass shrinkage or divergence checks.
+pub fn is_healthy_two_sided_book(mid: Option<f64>, spread: Option<f64>) -> bool {
+    matches!(
+        (mid, spread),
+        (Some(m), Some(sp)) if m > 0.01 && m < 0.99 && (0.0..=MAX_HEALTHY_BOOK_SPREAD).contains(&sp)
+    )
+}
+
 fn book_mid_and_spread(bids: &[BookLevel], asks: &[BookLevel]) -> (Option<f64>, Option<f64>) {
     match (bids.first(), asks.first()) {
         (Some(b), Some(a)) if a.price >= b.price => {
@@ -146,20 +157,33 @@ fn record_blocked_signal(state: &AppState, sig: &PendingSignal, fill_status: &st
     inner.metrics_cache = None;
 }
 
-fn spawn_delayed_fill(state: AppState, sig: PendingSignal) {
+/// Spawns one shared-latency delayed task for all ledgers triggered by the same signal
+/// (Common Random Numbers + single mutex snapshot so Plan B vs Plan C A/B comparisons
+/// never diverge from independent RNG latency draws or mid-batch book updates).
+fn spawn_delayed_fill_batch(state: AppState, latency_ms: u64, batch: Vec<PendingSignal>) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(sig.latency_ms)).await;
-        execute_virtual_fill(&state, &sig);
+        tokio::time::sleep(Duration::from_millis(latency_ms)).await;
+        execute_virtual_fill_batch(&state, &batch);
     });
 }
 
-fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
+fn execute_virtual_fill_batch(state: &AppState, batch: &[PendingSignal]) {
     let fill_ts = now_sec();
-    let cfg = &state.cfg;
+    let mut inner = state.inner.lock().unwrap();
+    for sig in batch {
+        execute_virtual_fill_locked(&mut inner, &state.cfg, sig, fill_ts);
+    }
+}
+
+fn execute_virtual_fill_locked(
+    inner: &mut InnerState,
+    cfg: &AppConfig,
+    sig: &PendingSignal,
+    fill_ts: f64,
+) {
     let price_min = cfg.price_min;
     let price_max = cfg.price_max;
 
-    let mut inner = state.inner.lock().unwrap();
     let eff_cl_offset = inner.effective_chainlink_offset();
     let (latest_asks, latest_bids, close_ts_opt, official_locked, cl_offset) = inner
         .active_window
@@ -179,6 +203,7 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     let spot_at_fill = inner.last_spot_mid;
     let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
+    let book_healthy = is_healthy_two_sided_book(mid_now, sp_now);
 
     // Recompute fair probability & market-shrunk p_true post-latency (anchored to deadbanded slow
     // Chainlink EMA when locked) so mid-flight spot reversals properly trigger MISSED_SLIPPAGE,
@@ -230,16 +255,28 @@ fn execute_virtual_fill(state: &AppState, sig: &PendingSignal) {
     };
     let flight_spot_limit = (sig.sigma_ewma * spot_at_fill.max(1.0) * 1.5)
         .max(spot_at_fill.max(1.0) * 0.00015);
-    let divergence_too_wide = match (mid_now, sp_now) {
-        (Some(m), Some(sp)) if sp <= 0.12 => {
-            (p_cal_at_fill - m).abs() > cfg.max_model_market_divergence
-        }
-        _ => false,
+    let divergence_too_wide = if book_healthy {
+        mid_now
+            .map(|m| (p_cal_at_fill - m).abs() > cfg.max_model_market_divergence)
+            .unwrap_or(false)
+    } else {
+        false
     };
 
     // Require at least half of the target edge (floor 0.5%) to survive latency & slippage
     let min_fill_edge = (sig.min_edge_used * 0.5).max(0.005);
-    let outcome = if divergence_too_wide {
+    let outcome = if !book_healthy {
+        FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: latest_asks.first().map(|l| l.price),
+            realized_slippage: latest_asks.first().map(|l| l.price - sig.best_ask_at_sig),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: None,
+            skip_reason: Some(format!("WIDE_OR_ONE_SIDED_BOOK (spread={:?})", sp_now)),
+        }
+    } else if divergence_too_wide {
         FillOutcome {
             status: "MISSED_SLIPPAGE".to_string(),
             vwap_price: latest_asks.first().map(|l| l.price),
@@ -994,8 +1031,11 @@ fn step_maker_shadow_locked(
         if drop_2s > (cfg.max_ask_drop_2s * 0.75).min(0.03) {
             continue;
         }
-        if let (Some(mid), Some(sp)) = (side.mid, side.spread) {
-            if sp <= 0.12 && (side.p_cal - mid).abs() > cfg.max_model_market_divergence {
+        if !is_healthy_two_sided_book(side.mid, side.spread) {
+            continue;
+        }
+        if let Some(mid) = side.mid {
+            if (side.p_cal - mid).abs() > cfg.max_model_market_divergence {
                 continue;
             }
         }
@@ -1081,7 +1121,7 @@ fn evaluate_once(
     }
 
     let cfg = &state.cfg;
-    let mut signals_to_spawn: Vec<PendingSignal> = Vec::new();
+    let mut signal_batches_to_spawn: Vec<(u64, Vec<PendingSignal>)> = Vec::new();
     let mut blocked_to_record: Vec<(PendingSignal, &'static str, String)> = Vec::new();
 
     {
@@ -1286,9 +1326,17 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // Anti-falling-knife #2: extreme model-vs-market divergence signals stale spot or hidden news
-                    if let (Some(mid), Some(sp)) = (maybe_mid, maybe_sp) {
-                        if sp <= 0.12 && (p_cal - mid).abs() > cfg.max_model_market_divergence {
+                    // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books so
+                    // market-prior shrinkage and divergence guards are never bypassed (fixes 1798346700).
+                    if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
+                        status_reason = format!(
+                            "{}_WIDE_OR_ONE_SIDED_BOOK (sp={:?})",
+                            dir, maybe_sp
+                        );
+                        continue;
+                    }
+                    if let Some(mid) = maybe_mid {
+                        if (p_cal - mid).abs() > cfg.max_model_market_divergence {
                             status_reason = format!(
                                 "{}_DIVERGENCE_{:.0}PCT_SKIP",
                                 dir,
@@ -1328,8 +1376,12 @@ fn evaluate_once(
                     any_triggered = true;
                     status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
 
-                    // Risk-parity tiered cap: 1.0% on high-skew >=$0.80, 1.25% on <$0.70, 1.50% on [$0.70,$0.80)
+                    // Risk-parity tiered cap
                     let eff_cap = risk_parity_cap(best_ask, cfg);
+                    // Common Random Numbers: all ledgers on the same signal share one latency & book snapshot
+                    let shared_latency_ms =
+                        sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+                    let mut dir_batch: Vec<PendingSignal> = Vec::new();
 
                     // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + retry cooldown)
                     let win_key_b = format!("plan_b:{}", win.window_id);
@@ -1353,7 +1405,7 @@ fn evaluate_once(
                             inner
                                 .filled_window_dir
                                 .insert(win_key_b, dir.to_string());
-                            signals_to_spawn.push(PendingSignal {
+                            dir_batch.push(PendingSignal {
                                 trade_uid: format!("b-{}", Uuid::new_v4()),
                                 ledger_type: "plan_b",
                                 window_id: win.window_id.clone(),
@@ -1377,10 +1429,7 @@ fn evaluate_once(
                                 kelly_fraction: kf,
                                 w_k_at_sig: bucket.w_k,
                                 target_notional_usd: notional,
-                                latency_ms: sample_latency_ms(
-                                    cfg.latency_min_ms,
-                                    cfg.latency_max_ms,
-                                ),
+                                latency_ms: shared_latency_ms,
                             });
                         }
                     }
@@ -1424,7 +1473,7 @@ fn evaluate_once(
                             kelly_fraction: 0.0,
                             w_k_at_sig: bucket.w_k,
                             target_notional_usd: 0.0,
-                            latency_ms: sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms),
+                            latency_ms: shared_latency_ms,
                         };
 
                         if inner.watchdog.kill_switch_active {
@@ -1447,7 +1496,7 @@ fn evaluate_once(
                                 probe_sig.ledger_type = "probe";
                                 probe_sig.target_notional_usd =
                                     (cfg.initial_bankroll * 0.01).max(1.0);
-                                signals_to_spawn.push(probe_sig);
+                                dir_batch.push(probe_sig);
                             }
                         } else if bucket.state == BucketState::SOFT_BAN {
                             if let std::collections::hash_map::Entry::Vacant(e) =
@@ -1464,7 +1513,7 @@ fn evaluate_once(
                                 probe_sig.ledger_type = "probe";
                                 probe_sig.target_notional_usd =
                                     (cfg.initial_bankroll * 0.01).max(1.0);
-                                signals_to_spawn.push(probe_sig);
+                                dir_batch.push(probe_sig);
                             }
                         } else if ev > min_edge_k {
                             last_attempt_ts.insert(dir_key_c, (ts, win.close_ts));
@@ -1483,9 +1532,13 @@ fn evaluate_once(
                                 let mut sig = base_sig;
                                 sig.kelly_fraction = kf;
                                 sig.target_notional_usd = notional;
-                                signals_to_spawn.push(sig);
+                                dir_batch.push(sig);
                             }
                         }
+                    }
+
+                    if !dir_batch.is_empty() {
+                        signal_batches_to_spawn.push((shared_latency_ms, dir_batch));
                     }
                 }
 
@@ -1525,8 +1578,8 @@ fn evaluate_once(
         record_blocked_signal(state, &sig, status, &reason);
     }
 
-    for sig in signals_to_spawn {
-        spawn_delayed_fill(state.clone(), sig);
+    for (latency_ms, batch) in signal_batches_to_spawn {
+        spawn_delayed_fill_batch(state.clone(), latency_ms, batch);
     }
 }
 
@@ -1583,6 +1636,9 @@ pub async fn run_shadow_orchestrator(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::defense::{BanditManager, HardWatchdog};
+    use crate::pricing::{CalibrationModel, EwmaVolTracker};
+    use std::collections::{BTreeMap, VecDeque};
 
     #[test]
     fn risk_parity_cap_tightens_high_price_skew() {
@@ -1604,5 +1660,133 @@ mod tests {
         assert!(maker_bid_filled_through(0.70, Some(0.69), Some(0.71)));
         // Market rallies away (0.72 / 0.73) -> NOT filled
         assert!(!maker_bid_filled_through(0.70, Some(0.72), Some(0.73)));
+    }
+
+    #[test]
+    fn wide_or_one_sided_book_fails_closed() {
+        // Normal tight 1c spread -> healthy
+        assert!(is_healthy_two_sided_book(Some(0.655), Some(0.01)));
+        // Boundary 12c spread -> healthy
+        assert!(is_healthy_two_sided_book(Some(0.66), Some(0.12)));
+        // Pulled wide spread (e.g., 1798346700 liquidity vacuum) -> fail-closed
+        assert!(!is_healthy_two_sided_book(Some(0.45), Some(0.18)));
+        // One-sided book (missing bid) -> fail-closed
+        assert!(!is_healthy_two_sided_book(None, None));
+    }
+
+    #[test]
+    fn paired_batch_fill_evaluates_plan_b_and_plan_c_against_identical_snapshot() {
+        let cfg = AppConfig::from_env().unwrap();
+        let tmp = format!("/tmp/pm_engine_batch_test_{}.db", Uuid::new_v4());
+        let conn = db::init_db(&tmp).unwrap();
+        let mut inner = InnerState {
+            binance: None,
+            coinbase: None,
+            active_window: Some(ActiveWindow {
+                window_id: "btc-updown-5m-test".to_string(),
+                open_ts: 1000.0,
+                close_ts: 1300.0,
+                strike_k: Some(50000.0),
+                strike_k_is_exact: true,
+                official_strike_k: Some(50000.0),
+                chainlink_basis_offset: Some(0.0),
+                up_bids: vec![BookLevel { price: 0.67, size: 100.0 }],
+                up_asks: vec![BookLevel { price: 0.68, size: 100.0 }],
+                ..Default::default()
+            }),
+            vol_tracker: EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
+            calibration: CalibrationModel::default(),
+            bandit: BanditManager::new(cfg.base_edge),
+            watchdog: HardWatchdog::new(
+                cfg.initial_bankroll,
+                cfg.watchdog_max_daily_drawdown_pct,
+                cfg.watchdog_max_consec_losses,
+            ),
+            db: conn,
+            last_feed_healthy: true,
+            last_spot_mid: 50018.0,
+            last_spot_spread: 0.1,
+            ema_basis_bn_cb: Some(40.0),
+            last_inst_basis: Some(40.0),
+            ema_basis_cex_chainlink: Some(0.0),
+            plan_c_bankroll: 200.0,
+            plan_b_bankroll: 200.0,
+            maker_bankroll: 200.0,
+            active_maker_order: None,
+            filled_window_dir: HashMap::new(),
+            price_history_1s: VecDeque::new(),
+            candle_twap_fallback: BTreeMap::new(),
+            last_eval: None,
+            last_eval_us: 0,
+            pending_markouts: false,
+            metrics_cache: None,
+            started_at_ts: 0.0,
+        };
+
+        let make_sig = |uid: &str, ledger: &'static str| PendingSignal {
+            trade_uid: uid.to_string(),
+            ledger_type: ledger,
+            window_id: "btc-updown-5m-test".to_string(),
+            direction: "UP",
+            bucket_id: "MID_MIDLATE".to_string(),
+            bucket_state_at_sig: "ALLOW".to_string(),
+            signal_ts: 1240.0,
+            time_remaining_s: 60.0,
+            spot_s_at_sig: 50018.0,
+            cex_spread_at_sig: 0.1,
+            strike_k: 50000.0,
+            sigma_ewma: 0.00006,
+            vol_quantile: 0.5,
+            d2: 1.0,
+            p_fair: 0.80,
+            p_true: 0.74,
+            best_ask_at_sig: 0.68,
+            est_slippage: 0.004,
+            min_edge_used: 0.03,
+            ev_at_sig: 0.045,
+            kelly_fraction: 0.01,
+            w_k_at_sig: 1.0,
+            target_notional_usd: 2.0,
+            latency_ms: 190,
+        };
+
+        let fill_ts = 1240.19;
+        let sig_b = make_sig("b-same", "plan_b");
+        let sig_c = make_sig("c-same", "plan_c");
+        execute_virtual_fill_locked(&mut inner, &cfg, &sig_b, fill_ts);
+        execute_virtual_fill_locked(&mut inner, &cfg, &sig_c, fill_ts);
+
+        let rows: Vec<(String, String, Option<f64>, Option<f64>)> = inner
+            .db
+            .prepare("SELECT ledger_type, fill_status, fill_price_vwap, fill_ts FROM paper_trades ORDER BY ledger_type")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1, "FILLED");
+        assert_eq!(rows[1].1, "FILLED");
+        assert_eq!(rows[0].2, rows[1].2);
+        assert_eq!(rows[0].3, rows[1].3);
+
+        // Wide book (>12c spread) rejects fill cleanly as WIDE_OR_ONE_SIDED_BOOK
+        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.45, size: 100.0 }];
+        let sig_wide = make_sig("c-wide", "plan_c");
+        execute_virtual_fill_locked(&mut inner, &cfg, &sig_wide, fill_ts + 5.0);
+        let (status, reason): (String, Option<String>) = inner
+            .db
+            .query_row(
+                "SELECT fill_status, skip_reason FROM paper_trades WHERE trade_uid = 'c-wide'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "MISSED_SLIPPAGE");
+        assert!(reason.unwrap().contains("WIDE_OR_ONE_SIDED_BOOK"));
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{tmp}-wal"));
+        let _ = std::fs::remove_file(format!("{tmp}-shm"));
     }
 }
