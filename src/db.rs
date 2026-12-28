@@ -489,10 +489,10 @@ pub fn build_launch_gates(plan_c: &LedgerMetrics, initial_bankroll: f64) -> Vec<
     vec![
         GateStatus {
             id: "trades_count".to_string(),
-            label: "模擬成交筆數 ≥ 50".to_string(),
+            label: "模擬成交筆數 ≥ 100".to_string(),
             current_display: format!("{} 筆", plan_c.settled_trades),
-            target_display: "≥ 50 筆".to_string(),
-            passed: plan_c.settled_trades >= 50,
+            target_display: "≥ 100 筆".to_string(),
+            passed: plan_c.settled_trades >= 100,
         },
         GateStatus {
             id: "calibration_error".to_string(),
