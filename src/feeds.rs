@@ -1040,12 +1040,46 @@ pub async fn run_settlement_poller(state: AppState) {
     }
 }
 
+/// Removes oldest `ticks_YYYYMMDD.jsonl` files beyond `keep_days` so the 1GB volume never fills up.
+/// Never touches SQLite ledger files (`shadow.db` / archives) or non-matching filenames.
+fn prune_old_raw_ticks(raw_dir: &str, keep_days: usize) -> usize {
+    let Ok(entries) = fs::read_dir(raw_dir) else {
+        return 0;
+    };
+    let mut tick_files: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            if name.starts_with("ticks_") && name.ends_with(".jsonl") && name.len() == 20 {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if tick_files.len() <= keep_days {
+        return 0;
+    }
+    tick_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let to_remove = tick_files.len().saturating_sub(keep_days);
+    let mut removed = 0usize;
+    for (name, path) in tick_files.into_iter().take(to_remove) {
+        if fs::remove_file(&path).is_ok() {
+            info!("[RAW RETENTION] Pruned old raw tick log: {}", name);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Asynchronous raw JSONL recorder + Fail-Closed health state transition logger.
 /// Builds the JSON line under lock, releases the mutex immediately, then writes via
 /// a persistent rotated BufWriter<File> so disk I/O never stalls WS feeds or HTTP.
 pub async fn run_raw_recorder(state: AppState) {
+    const RAW_KEEP_DAYS: usize = 3;
     let raw_dir = state.cfg.raw_dir();
     let _ = fs::create_dir_all(&raw_dir);
+    prune_old_raw_ticks(&raw_dir, RAW_KEEP_DAYS);
     let mut current_date = String::new();
     let mut writer: Option<BufWriter<std::fs::File>> = None;
 
@@ -1132,6 +1166,7 @@ pub async fn run_raw_recorder(state: AppState) {
             if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
                 current_date = date;
                 writer = Some(BufWriter::new(f));
+                prune_old_raw_ticks(&raw_dir, RAW_KEEP_DAYS);
             }
         }
         if let Some(w) = writer.as_mut() {
@@ -1206,5 +1241,30 @@ mod tests {
         let (u3, gap3) = process_clob_event(&stale, "UP_TOK", "DN_TOK", &mut up, &mut dn);
         assert!(!u3 && !gap3);
         assert_eq!(up.top_asks(1)[0].size, 15.0);
+    }
+
+    #[test]
+    fn prunes_oldest_raw_tick_files_keeping_latest_n_days() {
+        let dir = format!("/tmp/pm_raw_prune_test_{}", uuid::Uuid::new_v4());
+        fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "ticks_20261224.jsonl",
+            "ticks_20261225.jsonl",
+            "ticks_20261226.jsonl",
+            "ticks_20261227.jsonl",
+            "ticks_20261228.jsonl",
+            "shadow.db",
+        ] {
+            fs::write(format!("{}/{}", dir, name), "x").unwrap();
+        }
+        let removed = prune_old_raw_ticks(&dir, 3);
+        assert_eq!(removed, 2);
+        assert!(!std::path::Path::new(&format!("{}/ticks_20261224.jsonl", dir)).exists());
+        assert!(!std::path::Path::new(&format!("{}/ticks_20261225.jsonl", dir)).exists());
+        assert!(std::path::Path::new(&format!("{}/ticks_20261226.jsonl", dir)).exists());
+        assert!(std::path::Path::new(&format!("{}/ticks_20261227.jsonl", dir)).exists());
+        assert!(std::path::Path::new(&format!("{}/ticks_20261228.jsonl", dir)).exists());
+        assert!(std::path::Path::new(&format!("{}/shadow.db", dir)).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -81,9 +81,9 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
                     plan_b: compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default(),
                     probe: compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default(),
                     maker: compute_ledger_metrics(&inner.db, "maker", initial).unwrap_or_default(),
-                    trades: recent_trades(&inner.db, 20).unwrap_or_default(),
-                    maker_trades: recent_maker_trades(&inner.db, 10).unwrap_or_default(),
-                    events: recent_events(&inner.db, 20).unwrap_or_default(),
+                    trades: recent_trades(&inner.db, 500).unwrap_or_default(),
+                    maker_trades: recent_maker_trades(&inner.db, 200).unwrap_or_default(),
+                    events: recent_events(&inner.db, 60).unwrap_or_default(),
                 };
                 inner.metrics_cache = Some(fresh.clone());
                 fresh
