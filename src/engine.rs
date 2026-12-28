@@ -8,9 +8,7 @@ use crate::pricing::{
 use crate::simulator::{
     sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
 };
-use crate::state::{
-    ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder, CHAINLINK_TWAP_LAG_SECS,
-};
+use crate::state::{ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -186,53 +184,40 @@ fn execute_virtual_fill_locked(
     let price_min = cfg.price_min;
     let price_max = cfg.price_max;
 
-    let eff_cl_offset = inner.effective_chainlink_offset();
-    let (latest_asks, latest_bids, close_ts_opt, official_locked, cl_offset) = inner
+    let (latest_asks, latest_bids, close_ts_opt) = inner
         .active_window
         .as_ref()
         .filter(|w| w.window_id == sig.window_id)
         .map(|w| {
-            let locked = w.official_strike_k.is_some();
-            let off = if locked { eff_cl_offset } else { 0.0 };
             if sig.direction == "UP" {
-                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts), locked, off)
+                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
             } else {
-                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts), locked, off)
+                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
             }
         })
-        .unwrap_or((Vec::new(), Vec::new(), None, false, 0.0));
+        .unwrap_or((Vec::new(), Vec::new(), None));
 
     let spot_at_fill = inner.last_spot_mid;
     let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
     let book_healthy = is_healthy_two_sided_book(mid_now, sp_now);
 
-    // Recompute fair probability & market-shrunk p_true post-latency (anchored to smooth slow
-    // Chainlink EMA when locked, with closing TWAP60 time axis aligned to Chainlink's 5s lag)
-    // so mid-flight spot reversals properly trigger MISSED_SLIPPAGE, while capping shrinkage mid
+    // Recompute fair probability & market-shrunk p_true post-latency in exact v6 same-coordinate
+    // CEX space (no cross-coordinate Chainlink offset subtraction), while capping shrinkage mid
     // at best_ask_at_sig so an upward ask spike cannot inflate p_true to rubber-stamp a chase.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
-        let twap_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
-        let tw_now = inner
-            .twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64)
-            .map(|t| t - cl_offset);
-        let spot_pricing = spot_at_fill - cl_offset;
-        let eff_oracle_bps = if official_locked {
-            cfg.oracle_noise_bps
-        } else {
-            cfg.oracle_noise_bps_unanchored
-        };
+        let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
         let drift = inner.basis_drift_usd();
         let (_, _, _, p_up_now) = twap60_fair_prob_scaled(
-            spot_pricing,
+            spot_at_fill,
             sig.strike_k,
             tw_now,
             sigma_now,
-            twap_rem_s,
+            rem_s,
             cfg.oracle_noise_usd,
-            eff_oracle_bps,
+            cfg.oracle_noise_bps,
             drift,
             cfg.student_t_df,
             cfg.student_t_scale(),
@@ -1064,7 +1049,8 @@ fn step_maker_shadow_locked(
             continue;
         }
 
-        let eff_cap = risk_parity_cap(limit_price, cfg);
+        // Hard-cap Maker shadow ledger at 1.0% ($2 max loss on $200) regardless of Taker core 2.0% cap
+        let eff_cap = risk_parity_cap(limit_price, cfg).min(0.01);
         let all_in_cost = (limit_price - rebate_ps).clamp(0.01, 0.99);
         let (kf, notional) = kelly_stake_usd(
             inner.maker_bankroll,
@@ -1170,37 +1156,24 @@ fn evaluate_once(
         let vol_q = inner.vol_tracker.current_quantile();
         let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
 
-        // Anchor spot & realized TWAP60 into Chainlink USD space via deadbanded slow EMA only
-        // (never subtract noisy single-window raw_off which had lag-5m corr=0.38 < 0.5).
+        // Record official Chainlink PTB lock & EMA basis purely for telemetry (NEVER mix Chainlink K
+        // into CEX spot pricing; same-coordinate CEX space cancels CB-vs-Chainlink basis identically).
         let official_locked = win.official_strike_k.is_some();
-        let cl_offset = if official_locked {
-            inner.effective_chainlink_offset()
-        } else {
-            0.0
-        };
         let cl_offset_opt = if official_locked && inner.ema_basis_cex_chainlink.is_some() {
-            Some(cl_offset)
+            Some(inner.effective_chainlink_offset())
         } else {
             None
         };
-        let spot_for_pricing = spot_mid - cl_offset;
-        let tw_for_pricing = tw_so_far_raw.map(|t| t - cl_offset);
-        let eff_oracle_bps = if official_locked {
-            cfg.oracle_noise_bps
-        } else {
-            cfg.oracle_noise_bps_unanchored
-        };
 
-        // v6-core Student-t TWAP60 fair probability with 5s Chainlink-aligned closing time axis + smooth EMA anchor
-        let twap_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
+        // Exact v6 same-coordinate Student-t TWAP60 fair probability
         let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_scaled(
-            spot_for_pricing,
+            spot_mid,
             strike_k,
-            tw_for_pricing,
+            tw_so_far_raw,
             sigma,
-            twap_time_remaining_s,
+            time_remaining_s,
             cfg.oracle_noise_usd,
-            eff_oracle_bps,
+            cfg.oracle_noise_bps,
             basis_drift,
             cfg.student_t_df,
             cfg.student_t_scale(),

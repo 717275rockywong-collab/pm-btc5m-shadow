@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-v6core-2b";
-/// Empirically verified Chainlink `btc-usd-twap-60s-streams` lag (~5s: [t-64..t-5] cuts MAE from $2.17 to $1.34)
-pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
-/// Safety clamp for smooth slow-EMA CEX-to-Chainlink basis offset (no hard deadband cliff)
+pub const STRATEGY_VERSION: &str = "plan-c-v8-v6clean";
+/// v6-clean same-coordinate CEX TWAP60: [end_sec - 59, end_sec] (0s lag, exact v6 formula)
+pub const CHAINLINK_TWAP_LAG_SECS: i64 = 0;
+/// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
 pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
 
 #[derive(Clone)]
@@ -417,7 +417,7 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8-v6core-2b (epoch={}, v6 pricing core + 5s-aligned Chainlink TWAP axis + smooth EMA + atomic A/B + wide-book & +5c anti-chase) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
+                "Shadow engine v8-v6clean (epoch={}, same-coord v6 pricing [t-59..t] + atomic A/B + wide-book & +5c anti-chase + 1% Maker) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
                 cfg.ledger_epoch,
                 plan_c_bankroll,
                 cfg.window_min_secs,
@@ -601,18 +601,15 @@ mod tests {
             started_at_ts: 0.0,
         };
 
-        // Populate [1000 - 64 ..= 1000 - 5] with 50000.0, and final 5 seconds [996..=1000] with 50500.0
-        for s in 936..=995 {
+        // Populate [1000 - 59 ..= 1000] with 50000.0 (exact v6 unlagged TWAP60)
+        for s in 941..=1000 {
             inner.record_price_1s(s, 50000.0);
-        }
-        for s in 996..=1000 {
-            inner.record_price_1s(s, 50500.0);
         }
         let (tw, exact) = inner.twap60_at_with_exactness(1000);
         assert!(exact);
         assert!((tw.unwrap() - 50000.0).abs() < 1e-6);
 
-        // Smooth EMA applies sub-$2.50 offset cleanly (no one-sided deadband bias) and clamps extremes
+        // Smooth telemetry EMA clamps extremes cleanly
         assert!((inner.effective_chainlink_offset() - 1.8).abs() < 1e-12);
         inner.ema_basis_cex_chainlink = Some(-4.2);
         assert!((inner.effective_chainlink_offset() - (-4.2)).abs() < 1e-12);

@@ -408,18 +408,9 @@ pub fn twap60_fair_prob_scaled(
         (spot, (t - W) + (W / 3.0))
     };
 
-    // Keep full 2.0 bps ($9.84) cushion outside the final 60s TWAP (protects LOW_MIDLATE identically
-    // to v6), while scaling smoothly with the unrealized TWAP fraction (t / W, floor $3.50 = 2.6x
-    // measured $1.34 Chainlink MAE) inside the final 60s so 16-55s LATE buckets are not dead-zoned.
-    let base_oracle_usd =
-        oracle_noise_usd.max(spot.max(0.0) * (oracle_noise_bps.max(0.0) / 10_000.0));
-    let scaled_oracle_usd = if t < W {
-        let floor_usd = 3.5_f64.min(base_oracle_usd);
-        (base_oracle_usd * (t / W)).max(floor_usd)
-    } else {
-        base_oracle_usd
-    };
-    let eff_oracle_usd = scaled_oracle_usd.hypot(basis_drift_usd.abs() * 0.5);
+    let eff_oracle_usd = oracle_noise_usd
+        .max(spot.max(0.0) * (oracle_noise_bps.max(0.0) / 10_000.0))
+        .hypot(basis_drift_usd.abs() * 0.5);
     let oracle_var = if spot > 0.0 {
         (eff_oracle_usd / spot).powi(2)
     } else {
@@ -839,9 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn proportional_late_window_oracle_scaling_preserves_midlate_cushion() {
+    fn v6_unscaled_oracle_noise_matches_v6_formula() {
         let var_s = student_t_variance_scale(5.0);
-        // At t_twap = 75s (>= 60s), full 2.0 bps ($10) cushion is active: d2 must match unscaled oracle_var
+        // Full 2.0 bps (0.0002) relative oracle noise applies identically at both T=75s and T=30s
         let (_, t_eff_75, d2_75, _) = twap60_fair_prob_scaled(
             50020.0, 50000.0, None, 0.00006, 75.0, 4.5, 2.0, 0.0, 5.0, var_s,
         );
@@ -849,13 +840,11 @@ mod tests {
         let expected_d2_75 = ((50020.0_f64 / 50000.0).ln() - 0.5 * 0.00006_f64.powi(2) * t_eff_75) / expected_std_75;
         assert!((d2_75 - expected_d2_75).abs() < 1e-9);
 
-        // At t_twap = 30s (< 60s), oracle noise scales down to 50% ($5.00 > $3.50 floor), lifting |d2| cleanly
-        let (_, t_eff_30, d2_30, p_30) = twap60_fair_prob_scaled(
+        let (_, t_eff_30, d2_30, _) = twap60_fair_prob_scaled(
             50012.0, 50000.0, Some(50012.0), 0.00006, 30.0, 4.5, 2.0, 0.0, 5.0, var_s,
         );
-        let unscaled_std_30 = (0.00006_f64.powi(2) * t_eff_30 + 0.0002_f64.powi(2)).sqrt();
-        let unscaled_d2_30 = ((50012.0_f64 / 50000.0).ln() - 0.5 * 0.00006_f64.powi(2) * t_eff_30) / unscaled_std_30;
-        assert!(d2_30 > unscaled_d2_30 * 1.4, "expected scaled d2 ({d2_30}) >> unscaled ({unscaled_d2_30})");
-        assert!(p_30 > 0.90, "expected decisive favorite prob ({p_30}) at +$12 with 30s remaining");
+        let expected_std_30 = (0.00006_f64.powi(2) * t_eff_30 + 0.0002_f64.powi(2)).sqrt();
+        let expected_d2_30 = ((50012.0_f64 / 50000.0).ln() - 0.5 * 0.00006_f64.powi(2) * t_eff_30) / expected_std_30;
+        assert!((d2_30 - expected_d2_30).abs() < 1e-9);
     }
 }

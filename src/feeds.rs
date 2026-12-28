@@ -353,17 +353,13 @@ fn lock_official_strike_locked(
 
     if let Some(w) = inner.active_window.as_mut() {
         if w.window_id == slug {
-            w.strike_k = Some(ptb);
+            // Keep w.strike_k strictly in local CEX coordinate space (same as spot) to prevent
+            // cross-coordinate CB-vs-Chainlink directional bias; record official PTB as telemetry only.
             w.official_strike_k = Some(ptb);
-            w.strike_k_is_exact = true;
             w.chainlink_basis_offset = stored_offset;
         }
     }
-
-    let _ = inner.db.execute(
-        "UPDATE market_windows SET strike_k = ?1, updated_at = ?2 WHERE window_id = ?3",
-        rusqlite::params![ptb, now_ts, slug],
-    );
+    let _ = now_ts;
     (raw_off_opt, stored_offset)
 }
 
@@ -536,8 +532,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                         .as_ref()
                         .and_then(|w| w.chainlink_basis_offset);
 
-                    // Strike K: prefer exact official Chainlink priceToBeat; otherwise local lag-aligned TWAP60 proxy
-                    let (strike_k, strike_k_is_exact) = if let Some(ptb) = official_strike_k {
+                    // Record diagnostic Chainlink PTB offset as telemetry only (never mixed into CEX pricing)
+                    if let Some(ptb) = official_strike_k {
                         if chainlink_basis_offset.is_none() {
                             let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
                             if local_exact {
@@ -553,8 +549,11 @@ pub async fn run_polymarket_poller(state: AppState) {
                             let eff_off = inner.effective_chainlink_offset();
                             chainlink_basis_offset = inner.ema_basis_cex_chainlink.map(|_| eff_off);
                         }
-                        (Some(ptb), true)
-                    } else if let Some(prev) = &same_win_prev {
+                    }
+
+                    // Strike K: ALWAYS same-coordinate local CEX TWAP60 (exact v6 formula — any CB/Chainlink
+                    // basis cancels identically in spot - strike_k without lagging EMA bias).
+                    let (strike_k, strike_k_is_exact) = if let Some(prev) = &same_win_prev {
                         if prev.strike_k.is_some() {
                             (prev.strike_k, prev.strike_k_is_exact)
                         } else {
