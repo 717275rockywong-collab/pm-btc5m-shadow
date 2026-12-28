@@ -94,7 +94,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v6-clean-20261228".to_string());
+            .unwrap_or_else(|| "v6-opt-20261228".to_string());
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -107,9 +107,9 @@ impl AppConfig {
             // Clean v6 core: proven Late-Window [16, 90]s (T <= 15s hard no-entry preserved)
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
-            // Trade favorite/mid-high band [$0.55, $0.94] strictly enforced both at signal & fill
-            price_min: env_parse("PRICE_MIN", 0.55),
-            price_max: env_parse("PRICE_MAX", 0.94),
+            // Verified high-edge favorite band [$0.65, $0.85] — cuts <$0.65 oracle-noise coin-flip bleed & >$0.85 negative skew
+            price_min: env_parse("PRICE_MIN", 0.65),
+            price_max: env_parse("PRICE_MAX", 0.85),
 
             // Clean v6 core pricing: same-coord CEX TWAP60 + short-term sigma + variance-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
@@ -139,21 +139,22 @@ impl AppConfig {
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             // Same-coordinate CEX TWAP60 pricing never blocks on Gamma official priceToBeat
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            // v6 had no high-price time gate (= WINDOW_MAX_SECS disables it)
-            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 90.0),
+            // Require >=10s of final-60s settlement TWAP lock-in before entering >=$0.82 negative-skew contracts
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 50.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // v6 core 2.0% sizing in [$0.70, $0.80) with 1.0% risk-parity caps on <$0.70 and >=$0.80 skew
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.02),
+            // Balanced risk-parity caps aligned with <$8 (4%) Launch Gate & 3.5% Daily Watchdog:
+            // 1.25% ($2.50) core [$0.70, $0.80), 1.0% ($2.00) [$0.65, $0.70), 0.8% ($1.60) [$0.80, $0.85]
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.0125),
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
-            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.01),
+            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.008),
 
-            // Conservative parallel Maker shadow quoting (hard-capped at 1.0% exposure, <=$0.85)
-            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
+            // Conservative parallel Maker shadow quoting (capped <=$0.76 + 6.5c margin to cut Winner's Curse fill-throughs)
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.065),
             maker_max_secs: env_parse("MAKER_MAX_SECS", 50.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.68),
-            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.85),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.76),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike

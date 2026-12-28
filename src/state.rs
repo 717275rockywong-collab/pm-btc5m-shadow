@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-v6clean";
+pub const STRATEGY_VERSION: &str = "plan-c-v8-v6opt";
 /// v6-clean same-coordinate CEX TWAP60: [end_sec - 59, end_sec] (0s lag, exact v6 formula)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 0;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -536,7 +536,7 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8-v6clean (epoch={}, same-coord v6 pricing [t-59..t] + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%",
+                "Shadow engine v8-v6opt (epoch={}, same-coord v6 pricing [t-59..t] + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker_px<={:.2}",
                 cfg.ledger_epoch,
                 cfg.sign_latency_min_ms,
                 cfg.sign_latency_max_ms,
@@ -551,12 +551,14 @@ impl AppState {
                 cfg.window_max_secs,
                 cfg.price_min,
                 cfg.price_max,
+                cfg.high_price_max_secs,
                 cfg.base_edge,
                 cfg.market_prior_alpha,
                 cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
+                cfg.maker_price_max,
             ),
             None,
         );
