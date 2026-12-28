@@ -1082,10 +1082,44 @@ pub async fn run_raw_recorder(state: AppState) {
     prune_old_raw_ticks(&raw_dir, RAW_KEEP_DAYS);
     let mut current_date = String::new();
     let mut writer: Option<BufWriter<std::fs::File>> = None;
+    let mut ever_healthy = false;
+    let mut stale_since_ts: Option<f64> = None;
+    let mut stale_alert_sent = false;
 
     loop {
         let health = state.feed_health();
         let now = now_sec();
+        if health.all_healthy {
+            ever_healthy = true;
+            if stale_alert_sent && state.cfg.notify_on_alert {
+                state.notify(crate::notifier::NotifyMessage {
+                    title: "🟢 行情源已恢復正常".to_string(),
+                    body: format!(
+                        "紀元: {}\nBinance + Coinbase + Polymarket L2 已重新連線，恢復影子監控。",
+                        state.cfg.ledger_epoch
+                    ),
+                    priority: crate::notifier::NotifyPriority::Normal,
+                    tag: "green_circle",
+                });
+            }
+            stale_since_ts = None;
+            stale_alert_sent = false;
+        } else if ever_healthy {
+            let started = *stale_since_ts.get_or_insert(now);
+            if !stale_alert_sent && (now - started) >= 30.0 && state.cfg.notify_on_alert {
+                stale_alert_sent = true;
+                state.notify(crate::notifier::NotifyMessage {
+                    title: "🚨 行情源斷線超過 30 秒".to_string(),
+                    body: format!(
+                        "狀態: {}\nBinance={} | Coinbase={} | PM={}\nFail-Closed 已啟動保護，暫停新模擬單。",
+                        health.status, health.binance_ok, health.coinbase_ok, health.polymarket_ok
+                    ),
+                    priority: crate::notifier::NotifyPriority::High,
+                    tag: "rotating_light",
+                });
+            }
+        }
+
         let line = {
             let mut inner = state.inner.lock().unwrap();
             if inner.last_feed_healthy != health.all_healthy {

@@ -77,6 +77,18 @@ pub struct AppConfig {
     pub feed_heartbeat_timeout_ms: u64,
     pub feed_max_clock_lag_ms: u64,
 
+    // Push notifications (iPhone Bark / ntfy.sh; secrets injected via `fly secrets set`)
+    #[serde(skip_serializing)]
+    pub bark_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub ntfy_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub ntfy_token: Option<String>,
+    pub notify_on_fill: bool,
+    pub notify_on_settle: bool,
+    pub notify_on_alert: bool,
+    pub notify_summary_interval_mins: u64,
+
     // CORS
     pub cors_allowed_origins: String,
 }
@@ -86,6 +98,13 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .ok()
         .and_then(|v| v.parse::<T>().ok())
         .unwrap_or(default)
+}
+
+fn env_nonempty(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 impl AppConfig {
@@ -181,6 +200,14 @@ impl AppConfig {
 
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
+
+            bark_url: env_nonempty("BARK_URL"),
+            ntfy_url: env_nonempty("NTFY_URL"),
+            ntfy_token: env_nonempty("NTFY_TOKEN"),
+            notify_on_fill: env_parse("NOTIFY_ON_FILL", true),
+            notify_on_settle: env_parse("NOTIFY_ON_SETTLE", true),
+            notify_on_alert: env_parse("NOTIFY_ON_ALERT", true),
+            notify_summary_interval_mins: env_parse("NOTIFY_SUMMARY_INTERVAL_MINS", 240),
 
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_else(|_| "*".to_string()),
@@ -340,6 +367,19 @@ impl AppConfig {
         }
         if !(0.0..=0.05).contains(&self.est_slippage_base) {
             bail!("EST_SLIPPAGE_BASE must be in [0.0, 0.05]");
+        }
+        if self.notify_summary_interval_mins > 1440 {
+            bail!("NOTIFY_SUMMARY_INTERVAL_MINS must be in [0, 1440]");
+        }
+        if let Some(ref u) = self.bark_url {
+            if u.to_ascii_lowercase().contains("polymarket.com") {
+                bail!("BARK_URL cannot target polymarket.com (SHADOW_READ_ONLY)");
+            }
+        }
+        if let Some(ref u) = self.ntfy_url {
+            if u.to_ascii_lowercase().contains("polymarket.com") {
+                bail!("NTFY_URL cannot target polymarket.com (SHADOW_READ_ONLY)");
+            }
         }
         Ok(())
     }

@@ -4,6 +4,7 @@ mod db;
 mod defense;
 mod engine;
 mod feeds;
+mod notifier;
 mod pricing;
 mod simulator;
 mod state;
@@ -47,12 +48,12 @@ async fn main() -> Result<()> {
         cfg.port
     );
 
-    let state = AppState::new(cfg)?;
+    let (state, notify_rx) = AppState::new(cfg)?;
 
     // Seed volatility regimes and recent TWAP60 proxy before/alongside live feeds
     feeds::seed_candles_from_coinbase(state.clone()).await;
 
-    // Spawn read-only market data feeds, CLOB WS, read-only CLOB RTT probe, official settlement poller, recorder, and Plan B/C orchestrator
+    // Spawn read-only market data feeds, CLOB WS, read-only CLOB RTT probe, official settlement poller, recorder, notifier, and Plan B/C orchestrator
     tokio::spawn(feeds::run_binance_feed(state.clone()));
     tokio::spawn(feeds::run_coinbase_feed(state.clone()));
     tokio::spawn(feeds::run_polymarket_poller(state.clone()));
@@ -60,6 +61,7 @@ async fn main() -> Result<()> {
     tokio::spawn(feeds::run_clob_rtt_probe(state.clone()));
     tokio::spawn(feeds::run_settlement_poller(state.clone()));
     tokio::spawn(feeds::run_raw_recorder(state.clone()));
+    tokio::spawn(notifier::run_notifier(state.clone(), notify_rx));
     tokio::spawn(engine::run_shadow_orchestrator(state.clone()));
 
     let addr = SocketAddr::from(([0, 0, 0, 0], state.cfg.port));

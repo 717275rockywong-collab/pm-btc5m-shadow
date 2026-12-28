@@ -1,6 +1,9 @@
 use crate::config::AppConfig;
 use crate::db::{self, init_db_with_epoch};
 use crate::defense::{BanditManager, HardWatchdog};
+use crate::notifier::{
+    normalize_bark_url, split_ntfy_url, NotificationTelemetry, NotifyMessage,
+};
 use crate::pricing::{CalibrationModel, EwmaVolTracker};
 use crate::simulator::{BookLevel, ExecutionLatencyBreakdown};
 use anyhow::Result;
@@ -8,7 +11,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
 pub const STRATEGY_VERSION: &str = "plan-c-v8-v6opt";
 /// v6-clean same-coordinate CEX TWAP60: [end_sec - 59, end_sec] (0s lag, exact v6 formula)
@@ -256,6 +259,8 @@ pub struct InnerState {
     pub exec_latency_samples: u64,
     pub exec_latency_tail_spikes: u64,
     pub last_exec_latency: Option<ExecutionLatencyBreakdown>,
+    pub notify_sent_count: u64,
+    pub notify_failed_count: u64,
     pub pending_markouts: bool,
     pub metrics_cache: Option<CachedApiMetrics>,
     pub started_at_ts: f64,
@@ -426,10 +431,11 @@ pub struct AppState {
     pub inner: Arc<Mutex<InnerState>>,
     pub eval_notify: Arc<Notify>,
     pub window_notify: Arc<Notify>,
+    pub notify_tx: mpsc::Sender<NotifyMessage>,
 }
 
 impl AppState {
-    pub fn new(cfg: AppConfig) -> Result<Self> {
+    pub fn new(cfg: AppConfig) -> Result<(Self, mpsc::Receiver<NotifyMessage>)> {
         let (conn, archived_from) = init_db_with_epoch(
             &cfg.db_path(),
             &cfg.ledger_epoch,
@@ -564,45 +570,84 @@ impl AppState {
         );
 
         let clob_rtt_probe_enabled = cfg.clob_rtt_probe_enabled;
+        let (notify_tx, notify_rx) = mpsc::channel(64);
 
-        Ok(Self {
-            cfg: Arc::new(cfg),
-            eval_notify: Arc::new(Notify::new()),
-            window_notify: Arc::new(Notify::new()),
-            inner: Arc::new(Mutex::new(InnerState {
-                binance: None,
-                coinbase: None,
-                active_window: None,
-                vol_tracker,
-                calibration,
-                bandit,
-                watchdog,
-                db: conn,
-                last_feed_healthy: false,
-                last_spot_mid: 0.0,
-                last_spot_spread: 0.0,
-                ema_basis_bn_cb: None,
-                last_inst_basis: None,
-                ema_basis_cex_chainlink: None,
-                plan_c_bankroll,
-                plan_b_bankroll,
-                maker_bankroll,
-                active_maker_order: None,
-                filled_window_dir,
-                price_history_1s: VecDeque::with_capacity(1200),
-                candle_twap_fallback: BTreeMap::new(),
-                last_eval: None,
-                last_eval_us: 0,
-                clob_rtt: ClobRttProbeState::new(clob_rtt_probe_enabled),
-                recent_exec_latencies: VecDeque::with_capacity(200),
-                exec_latency_samples: 0,
-                exec_latency_tail_spikes: 0,
-                last_exec_latency: None,
-                pending_markouts,
-                metrics_cache: None,
-                started_at_ts: now_ts,
-            })),
-        })
+        Ok((
+            Self {
+                cfg: Arc::new(cfg),
+                eval_notify: Arc::new(Notify::new()),
+                window_notify: Arc::new(Notify::new()),
+                notify_tx,
+                inner: Arc::new(Mutex::new(InnerState {
+                    binance: None,
+                    coinbase: None,
+                    active_window: None,
+                    vol_tracker,
+                    calibration,
+                    bandit,
+                    watchdog,
+                    db: conn,
+                    last_feed_healthy: false,
+                    last_spot_mid: 0.0,
+                    last_spot_spread: 0.0,
+                    ema_basis_bn_cb: None,
+                    last_inst_basis: None,
+                    ema_basis_cex_chainlink: None,
+                    plan_c_bankroll,
+                    plan_b_bankroll,
+                    maker_bankroll,
+                    active_maker_order: None,
+                    filled_window_dir,
+                    price_history_1s: VecDeque::with_capacity(1200),
+                    candle_twap_fallback: BTreeMap::new(),
+                    last_eval: None,
+                    last_eval_us: 0,
+                    clob_rtt: ClobRttProbeState::new(clob_rtt_probe_enabled),
+                    recent_exec_latencies: VecDeque::with_capacity(200),
+                    exec_latency_samples: 0,
+                    exec_latency_tail_spikes: 0,
+                    last_exec_latency: None,
+                    notify_sent_count: 0,
+                    notify_failed_count: 0,
+                    pending_markouts,
+                    metrics_cache: None,
+                    started_at_ts: now_ts,
+                })),
+            },
+            notify_rx,
+        ))
+    }
+
+    /// Non-blocking enqueue for iPhone Bark / ntfy.sh notifications (never blocks engine loop).
+    pub fn notify(&self, msg: NotifyMessage) {
+        let _ = self.notify_tx.try_send(msg);
+    }
+
+    pub fn notification_telemetry(&self) -> NotificationTelemetry {
+        let (sent_count, failed_count) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.notify_sent_count, inner.notify_failed_count)
+        };
+        NotificationTelemetry {
+            bark_enabled: self
+                .cfg
+                .bark_url
+                .as_deref()
+                .and_then(normalize_bark_url)
+                .is_some(),
+            ntfy_enabled: self
+                .cfg
+                .ntfy_url
+                .as_deref()
+                .and_then(split_ntfy_url)
+                .is_some(),
+            notify_on_fill: self.cfg.notify_on_fill,
+            notify_on_settle: self.cfg.notify_on_settle,
+            notify_on_alert: self.cfg.notify_on_alert,
+            summary_interval_mins: self.cfg.notify_summary_interval_mins,
+            sent_count,
+            failed_count,
+        }
     }
 
     pub fn feed_health(&self) -> FeedHealth {
@@ -728,6 +773,8 @@ mod tests {
             exec_latency_samples: 0,
             exec_latency_tail_spikes: 0,
             last_exec_latency: None,
+            notify_sent_count: 0,
+            notify_failed_count: 0,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,

@@ -20,6 +20,7 @@ struct PaperSnapshotResponse {
     uptime_secs: u64,
     eval_latency_us: u64,
     execution_latency: crate::state::ExecutionLatencyTelemetry,
+    notifications: crate::notifier::NotificationTelemetry,
     initial_bankroll: f64,
     calibration_version: String,
     feed_health: crate::state::FeedHealth,
@@ -69,6 +70,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse {
     let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     let feed_health = state.feed_health();
+    let notifications = state.notification_telemetry();
     let initial = state.cfg.initial_bankroll;
 
     let payload = {
@@ -111,6 +113,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
             uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
             eval_latency_us: inner.last_eval_us,
             execution_latency,
+            notifications,
             initial_bankroll: initial,
             calibration_version: inner.calibration.version_id.clone(),
             feed_health,

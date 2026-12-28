@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::db;
 use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
+use crate::notifier::{NotifyMessage, NotifyPriority};
 use crate::pricing::{
     apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, maker_rebate_per_share,
     net_ev, twap60_fair_prob_scaled,
@@ -171,9 +172,17 @@ fn spawn_delayed_fill_batch(state: AppState, latency_ms: u64, batch: Vec<Pending
 
 fn execute_virtual_fill_batch(state: &AppState, batch: &[PendingSignal]) {
     let fill_ts = now_sec();
-    let mut inner = state.inner.lock().unwrap();
-    for sig in batch {
-        execute_virtual_fill_locked(&mut inner, &state.cfg, sig, fill_ts);
+    let mut alerts: Vec<NotifyMessage> = Vec::new();
+    {
+        let mut inner = state.inner.lock().unwrap();
+        for sig in batch {
+            if let Some(msg) = execute_virtual_fill_locked(&mut inner, &state.cfg, sig, fill_ts) {
+                alerts.push(msg);
+            }
+        }
+    }
+    for msg in alerts {
+        state.notify(msg);
     }
 }
 
@@ -182,7 +191,7 @@ fn execute_virtual_fill_locked(
     cfg: &AppConfig,
     sig: &PendingSignal,
     fill_ts: f64,
-) {
+) -> Option<NotifyMessage> {
     let price_min = cfg.price_min;
     let price_max = cfg.price_max;
 
@@ -388,6 +397,7 @@ fn execute_virtual_fill_locked(
         ],
     );
 
+    let mut notify_msg: Option<NotifyMessage> = None;
     if outcome.status == "FILLED" {
         if let Some(fill_price) = outcome.vwap_price {
             let _ = inner.db.execute(
@@ -418,6 +428,30 @@ fn execute_virtual_fill_locked(
                 lb.tail_ms,
                 lb.rtt_source
             );
+            if sig.ledger_type == "plan_c" && cfg.notify_on_fill {
+                let short_win = sig.window_id.rsplit('-').next().unwrap_or(&sig.window_id);
+                let notional = outcome.notional_usd.unwrap_or(sig.target_notional_usd);
+                let ev_pct = outcome.ev_after_fill.unwrap_or(sig.ev_at_sig) * 100.0;
+                notify_msg = Some(NotifyMessage {
+                    title: format!("⚡ 方案 C 開倉 {} @ ${:.3}", sig.direction, fill_price),
+                    body: format!(
+                        "窗口: {} (T={:.0}s) | 桶: {}\n勝率預估: {:.1}% | EV: {:+.2}% | 注碼: ${:.2}\n延遲: {}ms (簽{}/送{}/排{}/尾{})",
+                        short_win,
+                        sig.time_remaining_s,
+                        sig.bucket_id,
+                        p_true_at_fill * 100.0,
+                        ev_pct,
+                        notional,
+                        sig.latency_ms,
+                        lb.sign_ms,
+                        lb.submit_ms,
+                        lb.queue_ms,
+                        lb.tail_ms
+                    ),
+                    priority: NotifyPriority::Normal,
+                    tag: "zap",
+                });
+            }
         }
     } else {
         let lb = &sig.latency_breakdown;
@@ -436,6 +470,7 @@ fn execute_virtual_fill_locked(
         );
     }
     inner.metrics_cache = None;
+    notify_msg
 }
 
 fn update_markouts(state: &AppState, ts: f64) {
@@ -538,6 +573,7 @@ fn update_markouts(state: &AppState, ts: f64) {
 /// falling back to local TWAP60(close_ts) >= TWAP60(open_ts) only after 15 minutes.
 fn settle_closed_windows(state: &AppState, ts: f64) {
     let initial = state.cfg.initial_bankroll;
+    let mut pending_alerts: Vec<NotifyMessage> = Vec::new();
     let mut inner = state.inner.lock().unwrap();
     let spot_now = inner.last_spot_mid;
 
@@ -732,6 +768,18 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                             ),
                             None,
                         );
+                        if next_state == BucketState::SOFT_BAN && state.cfg.notify_on_alert {
+                            pending_alerts.push(NotifyMessage {
+                                title: format!("⚠️ 狀態桶進入 SOFT_BAN ({bucket_id})"),
+                                body: format!(
+                                    "桶 {} 由 {} 切換為 SOFT_BAN\n該波動/時段組合已自動改由純探針監控直至回溫。",
+                                    bucket_id,
+                                    prev_state.as_str()
+                                ),
+                                priority: NotifyPriority::High,
+                                tag: "warning",
+                            });
+                        }
                     }
                 }
             }
@@ -748,6 +796,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             );
 
             if ledger_type == "plan_c" {
+                let mut wd_tripped_reason: Option<String> = None;
                 if let Some(reason) = inner.watchdog.on_plan_c_settlement(won, bankroll_after) {
                     warn!("[WATCHDOG] Kill-Switch triggered: {}", reason);
                     db::log_event(
@@ -757,9 +806,50 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                         &format!("Hard Watchdog locked Plan C: {}", reason),
                         None,
                     );
+                    wd_tripped_reason = Some(reason);
                 }
                 let wd_snap = inner.watchdog.clone();
                 let _ = db::save_watchdog(&inner.db, &wd_snap);
+
+                if state.cfg.notify_on_settle {
+                    let m = db::compute_ledger_metrics(&inner.db, "plan_c", initial)
+                        .unwrap_or_default();
+                    let short_win = win_id.rsplit('-').next().unwrap_or(&win_id);
+                    let pnl_sign = if m.net_pnl >= 0.0 { "+" } else { "" };
+                    let (icon, label, tag) = if won {
+                        ("✅", "盈利", "white_check_mark")
+                    } else {
+                        ("❌", "虧損", "x")
+                    };
+                    pending_alerts.push(NotifyMessage {
+                        title: format!("{icon} 方案 C 結算{label} {:+.2} USD", net_pnl),
+                        body: format!(
+                            "窗口: {short_win} | 方向: {dir} | 歸因: {attribution}\n本金: ${:.2} (累計 {pnl_sign}${:.2}) | 回撤: ${:.2}\n勝率: {:.1}% (預測 {:.1}%) | 進度: {}/100 筆",
+                            m.bankroll,
+                            m.net_pnl,
+                            m.max_drawdown_usd,
+                            m.actual_win_rate_pct,
+                            m.avg_pred_prob_pct,
+                            m.settled_trades,
+                        ),
+                        priority: NotifyPriority::Normal,
+                        tag,
+                    });
+                }
+
+                if let Some(reason) = wd_tripped_reason {
+                    if state.cfg.notify_on_alert {
+                        pending_alerts.push(NotifyMessage {
+                            title: "🚨 Hard Watchdog 熔斷鎖倉".to_string(),
+                            body: format!(
+                                "原因: {reason}\n最新本金: ${:.2} | 連敗: {} 筆\n方案 C 已自動暫停新倉，直至次日 UTC 重置。",
+                                bankroll_after, wd_snap.consecutive_losses
+                            ),
+                            priority: NotifyPriority::High,
+                            tag: "rotating_light",
+                        });
+                    }
+                }
             }
 
             info!(
@@ -768,6 +858,10 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             );
             inner.metrics_cache = None;
         }
+    }
+    drop(inner);
+    for msg in pending_alerts {
+        state.notify(msg);
     }
 }
 
@@ -1748,6 +1842,8 @@ mod tests {
             exec_latency_samples: 0,
             exec_latency_tail_spikes: 0,
             last_exec_latency: None,
+            notify_sent_count: 0,
+            notify_failed_count: 0,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,

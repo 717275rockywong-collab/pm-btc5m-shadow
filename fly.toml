@@ -65,6 +65,10 @@ primary_region = "fra"
   WATCHDOG_MAX_DAILY_DRAWDOWN_PCT = "0.035"
   WATCHDOG_MAX_CONSEC_LOSSES = "4"
   FEED_HEARTBEAT_TIMEOUT_MS = "5000"
+  NOTIFY_ON_FILL = "true"
+  NOTIFY_ON_SETTLE = "true"
+  NOTIFY_ON_ALERT = "true"
+  NOTIFY_SUMMARY_INTERVAL_MINS = "240"
 
 [mounts]
   source = "shadow_data"
