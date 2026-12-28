@@ -6,7 +6,8 @@ use crate::pricing::{
     net_ev, twap60_fair_prob_scaled,
 };
 use crate::simulator::{
-    sample_latency_ms, walk_asks_for_fill_guarded, BookLevel, FillOutcome,
+    sample_execution_latency, walk_asks_for_fill_guarded, BookLevel, ExecutionLatencyBreakdown,
+    FillOutcome, OrderAction,
 };
 use crate::state::{ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder};
 use rusqlite::params;
@@ -90,6 +91,7 @@ struct PendingSignal {
     w_k_at_sig: f64,
     target_notional_usd: f64,
     latency_ms: u64,
+    latency_breakdown: ExecutionLatencyBreakdown,
 }
 
 type PendingMarkoutRow = (String, String, String, f64, f64, f64, Option<f64>, Option<f64>);
@@ -397,8 +399,9 @@ fn execute_virtual_fill_locked(
                 params![sig.trade_uid, fill_price, spot_at_fill, spread_at_fill, fill_ts],
             );
             inner.pending_markouts = true;
+            let lb = &sig.latency_breakdown;
             info!(
-                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} (sig={:.3}) ev={:.4} latency={}ms",
+                "[SHADOW FILL] {} {} {} {} vwap={:.4} shares={:.2} p_true={:.3} (sig={:.3}) ev={:.4} latency={}ms (sign={} submit={} queue={} tail={} src={})",
                 sig.ledger_type,
                 sig.window_id,
                 sig.direction,
@@ -408,13 +411,28 @@ fn execute_virtual_fill_locked(
                 p_true_at_fill,
                 sig.p_true,
                 outcome.ev_after_fill.unwrap_or(0.0),
-                sig.latency_ms
+                sig.latency_ms,
+                lb.sign_ms,
+                lb.submit_ms,
+                lb.queue_ms,
+                lb.tail_ms,
+                lb.rtt_source
             );
         }
     } else {
+        let lb = &sig.latency_breakdown;
         info!(
-            "[SHADOW SKIP] {} {} {} reason={:?}",
-            sig.ledger_type, sig.window_id, sig.direction, outcome.skip_reason
+            "[SHADOW SKIP] {} {} {} reason={:?} latency={}ms (sign={} submit={} queue={} tail={} src={})",
+            sig.ledger_type,
+            sig.window_id,
+            sig.direction,
+            outcome.skip_reason,
+            sig.latency_ms,
+            lb.sign_ms,
+            lb.submit_ms,
+            lb.queue_ms,
+            lb.tail_ms,
+            lb.rtt_source
         );
     }
     inner.metrics_cache = None;
@@ -928,8 +946,9 @@ fn step_maker_shadow_locked(
                     .filled_window_dir
                     .insert(format!("maker:{}", ord.window_id), ord.direction.to_string());
                 inner.metrics_cache = None;
+                let lb = &ord.latency_breakdown;
                 info!(
-                    "[MAKER FILL] {} {} {} limit={:.2} shares={:.2} rebate=${:.4} p_true={:.3} (sig={:.3})",
+                    "[MAKER FILL] {} {} {} limit={:.2} shares={:.2} rebate=${:.4} p_true={:.3} (sig={:.3}) post_latency={}ms (sign={} submit={} queue={} tail={} src={})",
                     ord.window_id,
                     ord.direction,
                     ord.bucket_id,
@@ -937,7 +956,13 @@ fn step_maker_shadow_locked(
                     shares,
                     total_rebate,
                     side_q.p_true,
-                    ord.p_true
+                    ord.p_true,
+                    ord.latency_ms,
+                    lb.sign_ms,
+                    lb.submit_ms,
+                    lb.queue_ms,
+                    lb.tail_ms,
+                    lb.rtt_source
                 );
             } else if ord.cancel_effective_ts.map(|ct| ctx.ts >= ct).unwrap_or(false) {
                 if ctx.time_remaining_s <= 15.0 || !ctx.gates_ok {
@@ -969,7 +994,13 @@ fn step_maker_shadow_locked(
                         || ask_drop > (cfg.max_ask_drop_2s * 0.75).min(0.03)
                         || adverse_spot_move > spot_cancel_thresh;
                     if must_cancel {
-                        let cancel_ms = sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+                        let cancel_bd = sample_execution_latency(
+                            cfg,
+                            OrderAction::CancelOrder,
+                            inner.fresh_clob_rtt_ms(ctx.ts),
+                        );
+                        let cancel_ms = cancel_bd.total_ms;
+                        inner.record_exec_latency(cancel_bd);
                         ord.cancel_effective_ts = Some(ctx.ts + cancel_ms as f64 / 1000.0);
                     }
                 }
@@ -1064,7 +1095,13 @@ fn step_maker_shadow_locked(
             continue;
         }
 
-        let lat_ms = sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+        let lat_bd = sample_execution_latency(
+            cfg,
+            OrderAction::NewOrder,
+            inner.fresh_clob_rtt_ms(ctx.ts),
+        );
+        let lat_ms = lat_bd.total_ms;
+        inner.record_exec_latency(lat_bd.clone());
         last_attempt_ts.insert(dir_key_m, (ctx.ts, ctx.win.close_ts));
         inner.active_maker_order = Some(PendingMakerOrder {
             trade_uid: format!("m-{}", Uuid::new_v4()),
@@ -1089,6 +1126,7 @@ fn step_maker_shadow_locked(
             kelly_fraction: kf,
             w_k_at_sig: bucket.w_k,
             latency_ms: lat_ms,
+            latency_breakdown: lat_bd,
         });
         break;
     }
@@ -1358,9 +1396,13 @@ fn evaluate_once(
 
                     // Risk-parity tiered cap
                     let eff_cap = risk_parity_cap(best_ask, cfg);
-                    // Common Random Numbers: all ledgers on the same signal share one latency & book snapshot
-                    let shared_latency_ms =
-                        sample_latency_ms(cfg.latency_min_ms, cfg.latency_max_ms);
+                    // Common Random Numbers: all ledgers on the same signal share one 3-stage latency & book snapshot
+                    let shared_latency = sample_execution_latency(
+                        cfg,
+                        OrderAction::NewOrder,
+                        inner.fresh_clob_rtt_ms(ts),
+                    );
+                    let shared_latency_ms = shared_latency.total_ms;
                     let mut dir_batch: Vec<PendingSignal> = Vec::new();
 
                     // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + retry cooldown)
@@ -1410,6 +1452,7 @@ fn evaluate_once(
                                 w_k_at_sig: bucket.w_k,
                                 target_notional_usd: notional,
                                 latency_ms: shared_latency_ms,
+                                latency_breakdown: shared_latency.clone(),
                             });
                         }
                     }
@@ -1454,6 +1497,7 @@ fn evaluate_once(
                             w_k_at_sig: bucket.w_k,
                             target_notional_usd: 0.0,
                             latency_ms: shared_latency_ms,
+                            latency_breakdown: shared_latency.clone(),
                         };
 
                         if inner.watchdog.kill_switch_active {
@@ -1518,6 +1562,7 @@ fn evaluate_once(
                     }
 
                     if !dir_batch.is_empty() {
+                        inner.record_exec_latency(shared_latency);
                         signal_batches_to_spawn.push((shared_latency_ms, dir_batch));
                     }
                 }
@@ -1698,6 +1743,11 @@ mod tests {
             candle_twap_fallback: BTreeMap::new(),
             last_eval: None,
             last_eval_us: 0,
+            clob_rtt: crate::state::ClobRttProbeState::new(true),
+            recent_exec_latencies: VecDeque::new(),
+            exec_latency_samples: 0,
+            exec_latency_tail_spikes: 0,
+            last_exec_latency: None,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,
@@ -1728,6 +1778,16 @@ mod tests {
             w_k_at_sig: 1.0,
             target_notional_usd: 2.0,
             latency_ms: 190,
+            latency_breakdown: ExecutionLatencyBreakdown {
+                action: OrderAction::NewOrder,
+                sign_ms: 6,
+                submit_ms: 134,
+                queue_ms: 50,
+                tail_ms: 0,
+                total_ms: 190,
+                live_rtt_ms: Some(45),
+                rtt_source: "LIVE_CLOB_GET_TIME".to_string(),
+            },
         };
 
         let fill_ts = 1240.19;

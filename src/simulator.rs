@@ -1,3 +1,4 @@
+use crate::config::AppConfig;
 use crate::pricing::{dynamic_taker_fee, net_ev};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,155 @@ pub struct FillOutcome {
     pub skip_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderAction {
+    NewOrder,
+    CancelOrder,
+}
+
+impl OrderAction {
+    #[allow(dead_code)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrderAction::NewOrder => "NEW_ORDER",
+            OrderAction::CancelOrder => "CANCEL_ORDER",
+        }
+    }
+}
+
+/// Multi-stage simulated execution latency breakdown (strictly SHADOW_READ_ONLY;
+/// zero real wallet keys or real order signing/submission):
+/// 1. `sign_ms`: local EIP-712 secp256k1 + HMAC + JSON serialize (or HMAC-only for cancels)
+/// 2. `submit_ms`: HTTPS network RTT (live read-only CLOB `GET /time` probe or fallback) + POST WAF/verify overhead
+/// 3. `queue_ms`: CLOB matching engine queue & jitter
+/// 4. `tail_ms`: right-skewed congestion / volatility-burst tail spike
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionLatencyBreakdown {
+    pub action: OrderAction,
+    pub sign_ms: u64,
+    pub submit_ms: u64,
+    pub queue_ms: u64,
+    pub tail_ms: u64,
+    pub total_ms: u64,
+    pub live_rtt_ms: Option<u64>,
+    pub rtt_source: String,
+}
+
+fn sample_range_inclusive(rng: &mut impl Rng, min_v: u64, max_v: u64) -> u64 {
+    if min_v >= max_v {
+        min_v
+    } else {
+        rng.gen_range(min_v..=max_v)
+    }
+}
+
+/// Samples a realistic right-skewed 3-stage Polymarket CLOB execution latency.
+/// Guarantees `sign_ms + submit_ms + queue_ms + tail_ms == total_ms` and enforces
+/// safety floor/ceiling invariants (`>= 100ms`, `<= latency_max_ms`).
+pub fn sample_execution_latency(
+    cfg: &AppConfig,
+    action: OrderAction,
+    live_rtt_ms: Option<f64>,
+) -> ExecutionLatencyBreakdown {
+    let mut rng = rand::thread_rng();
+    let usable_live_rtt = live_rtt_ms.filter(|v| v.is_finite() && *v > 0.0);
+
+    let (mut sign_ms, mut submit_ms, mut queue_ms, mut tail_ms, min_floor, rtt_source) = match action {
+        OrderAction::NewOrder => {
+            let sign = sample_range_inclusive(&mut rng, cfg.sign_latency_min_ms, cfg.sign_latency_max_ms);
+            let (submit, source) = if let Some(rtt) = usable_live_rtt {
+                let jitter = rng.gen_range(0.90..=1.15);
+                let net_ms = (rtt.clamp(5.0, 500.0) * jitter).round() as u64;
+                let post_overhead = sample_range_inclusive(
+                    &mut rng,
+                    cfg.post_verify_overhead_min_ms,
+                    cfg.post_verify_overhead_max_ms,
+                );
+                (net_ms + post_overhead, "LIVE_CLOB_GET_TIME")
+            } else {
+                (
+                    sample_range_inclusive(&mut rng, cfg.submit_latency_min_ms, cfg.submit_latency_max_ms),
+                    "FALLBACK_MODEL",
+                )
+            };
+            let queue = sample_range_inclusive(&mut rng, cfg.queue_latency_min_ms, cfg.queue_latency_max_ms);
+            let tail = if cfg.tail_spike_prob > 0.0 && rng.gen_bool(cfg.tail_spike_prob.clamp(0.0, 1.0)) {
+                sample_range_inclusive(&mut rng, cfg.tail_spike_min_ms, cfg.tail_spike_max_ms)
+            } else {
+                0
+            };
+            (sign, submit, queue, tail, cfg.latency_min_ms, source)
+        }
+        OrderAction::CancelOrder => {
+            // DELETE /order uses L2 HMAC auth without full EIP-712 signing/verification
+            let sign = sample_range_inclusive(
+                &mut rng,
+                cfg.cancel_sign_latency_min_ms,
+                cfg.cancel_sign_latency_max_ms,
+            );
+            let (submit, source) = if let Some(rtt) = usable_live_rtt {
+                let jitter = rng.gen_range(0.90..=1.15);
+                let net_ms = (rtt.clamp(5.0, 500.0) * jitter).round() as u64;
+                let del_min = cfg.post_verify_overhead_min_ms * 6 / 10;
+                let del_max = cfg.post_verify_overhead_max_ms * 6 / 10;
+                let del_overhead = sample_range_inclusive(&mut rng, del_min, del_max);
+                (net_ms + del_overhead, "LIVE_CLOB_GET_TIME")
+            } else {
+                let sub_min = cfg.submit_latency_min_ms * 8 / 10;
+                let sub_max = cfg.submit_latency_max_ms * 8 / 10;
+                (sample_range_inclusive(&mut rng, sub_min, sub_max), "FALLBACK_MODEL")
+            };
+            let q_min = cfg.queue_latency_min_ms * 7 / 10;
+            let q_max = cfg.queue_latency_max_ms * 7 / 10;
+            let queue = sample_range_inclusive(&mut rng, q_min, q_max);
+            let tail = if cfg.tail_spike_prob > 0.0 && rng.gen_bool(cfg.tail_spike_prob.clamp(0.0, 1.0)) {
+                let t_min = cfg.tail_spike_min_ms * 8 / 10;
+                let t_max = cfg.tail_spike_max_ms * 8 / 10;
+                sample_range_inclusive(&mut rng, t_min, t_max)
+            } else {
+                0
+            };
+            let cancel_floor = (cfg.latency_min_ms * 8 / 10).max(100);
+            (sign, submit, queue, tail, cancel_floor, source)
+        }
+    };
+
+    let raw_total = sign_ms + submit_ms + queue_ms + tail_ms;
+    let total_ms = if raw_total < min_floor {
+        let pad = min_floor - raw_total;
+        submit_ms += pad;
+        min_floor
+    } else if raw_total > cfg.latency_max_ms {
+        let mut excess = raw_total - cfg.latency_max_ms;
+        let cut_tail = excess.min(tail_ms);
+        tail_ms -= cut_tail;
+        excess -= cut_tail;
+        let cut_queue = excess.min(queue_ms);
+        queue_ms -= cut_queue;
+        excess -= cut_queue;
+        let cut_submit = excess.min(submit_ms);
+        submit_ms -= cut_submit;
+        excess -= cut_submit;
+        let cut_sign = excess.min(sign_ms);
+        sign_ms -= cut_sign;
+        cfg.latency_max_ms
+    } else {
+        raw_total
+    };
+
+    ExecutionLatencyBreakdown {
+        action,
+        sign_ms,
+        submit_ms,
+        queue_ms,
+        tail_ms,
+        total_ms,
+        live_rtt_ms: usable_live_rtt.map(|v| v.round() as u64),
+        rtt_source: rtt_source.to_string(),
+    }
+}
+
+#[allow(dead_code)]
 pub fn sample_latency_ms(min_ms: u64, max_ms: u64) -> u64 {
     let mut rng = rand::thread_rng();
     rng.gen_range(min_ms..=max_ms)
@@ -370,5 +520,81 @@ mod tests {
             0.02,
         );
         assert_eq!(out_ok.status, "FILLED");
+    }
+
+    #[test]
+    fn execution_latency_3stage_sums_and_respects_bounds_and_tails() {
+        let cfg = AppConfig::from_env().unwrap();
+
+        let mut totals_live = Vec::with_capacity(1000);
+        let mut tails_live = 0usize;
+        for _ in 0..1000 {
+            let bd = sample_execution_latency(&cfg, OrderAction::NewOrder, Some(50.0));
+            assert_eq!(bd.sign_ms + bd.submit_ms + bd.queue_ms + bd.tail_ms, bd.total_ms);
+            assert!(bd.sign_ms >= cfg.sign_latency_min_ms && bd.sign_ms <= cfg.sign_latency_max_ms);
+            assert!(bd.total_ms >= cfg.latency_min_ms && bd.total_ms <= cfg.latency_max_ms);
+            assert_eq!(bd.rtt_source, "LIVE_CLOB_GET_TIME");
+            assert_eq!(bd.live_rtt_ms, Some(50));
+            if bd.tail_ms > 0 {
+                tails_live += 1;
+            }
+            totals_live.push(bd.total_ms);
+        }
+        totals_live.sort_unstable();
+        let p50 = totals_live[500];
+        let p95 = totals_live[950];
+        assert!(
+            (190..=270).contains(&p50),
+            "expected realistic p50 in [190, 270]ms for 50ms RTT, got {p50}"
+        );
+        assert!(
+            p95 >= 320,
+            "expected right-skewed tail spike pushing p95 >= 320ms, got {p95}"
+        );
+        assert!(
+            (50..=170).contains(&tails_live),
+            "expected ~10% tail spikes out of 1000 samples, got {tails_live}"
+        );
+
+        // Fallback mode when probe unavailable
+        let mut fallback_sum = 0u64;
+        for _ in 0..300 {
+            let bd = sample_execution_latency(&cfg, OrderAction::NewOrder, None);
+            assert_eq!(bd.sign_ms + bd.submit_ms + bd.queue_ms + bd.tail_ms, bd.total_ms);
+            assert_eq!(bd.rtt_source, "FALLBACK_MODEL");
+            assert!(bd.live_rtt_ms.is_none());
+            assert!(bd.total_ms >= cfg.latency_min_ms && bd.total_ms <= cfg.latency_max_ms);
+            fallback_sum += bd.total_ms;
+        }
+        let fallback_avg = fallback_sum as f64 / 300.0;
+        assert!(
+            (215.0..=290.0).contains(&fallback_avg),
+            "expected realistic fallback mean latency, got {fallback_avg}"
+        );
+
+        // Higher live RTT (180ms vs 50ms) shifts average submit/total latency upward
+        let mut high_rtt_sum = 0u64;
+        for _ in 0..300 {
+            let bd = sample_execution_latency(&cfg, OrderAction::NewOrder, Some(180.0));
+            assert_eq!(bd.sign_ms + bd.submit_ms + bd.queue_ms + bd.tail_ms, bd.total_ms);
+            high_rtt_sum += bd.total_ms;
+        }
+        let high_avg = high_rtt_sum as f64 / 300.0;
+        let low_avg = totals_live.iter().sum::<u64>() as f64 / totals_live.len() as f64;
+        assert!(
+            high_avg > low_avg + 90.0,
+            "expected 180ms live RTT ({high_avg:.1}ms) >> 50ms RTT ({low_avg:.1}ms)"
+        );
+
+        // CancelOrder uses lighter HMAC-only signing (1-3ms) and never falls below 100ms
+        for _ in 0..200 {
+            let bd = sample_execution_latency(&cfg, OrderAction::CancelOrder, Some(50.0));
+            assert_eq!(bd.sign_ms + bd.submit_ms + bd.queue_ms + bd.tail_ms, bd.total_ms);
+            assert!(
+                bd.sign_ms >= cfg.cancel_sign_latency_min_ms
+                    && bd.sign_ms <= cfg.cancel_sign_latency_max_ms
+            );
+            assert!(bd.total_ms >= 100 && bd.total_ms <= cfg.latency_max_ms);
+        }
     }
 }

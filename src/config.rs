@@ -51,9 +51,23 @@ pub struct AppConfig {
     pub maker_price_max: f64,             // Max passive bid price (blocks 13:1 negative-skew $0.90+ bids)
     pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20 on BTC 5m)
 
-    // Virtual Fill Simulator latency
+    // Virtual Fill Simulator 3-stage realistic latency (strictly READ-ONLY: zero real keys/orders)
     pub latency_min_ms: u64,
     pub latency_max_ms: u64,
+    pub sign_latency_min_ms: u64,
+    pub sign_latency_max_ms: u64,
+    pub cancel_sign_latency_min_ms: u64,
+    pub cancel_sign_latency_max_ms: u64,
+    pub submit_latency_min_ms: u64,
+    pub submit_latency_max_ms: u64,
+    pub post_verify_overhead_min_ms: u64,
+    pub post_verify_overhead_max_ms: u64,
+    pub queue_latency_min_ms: u64,
+    pub queue_latency_max_ms: u64,
+    pub tail_spike_prob: f64,
+    pub tail_spike_min_ms: u64,
+    pub tail_spike_max_ms: u64,
+    pub clob_rtt_probe_enabled: bool,
 
     // Hard Watchdog
     pub watchdog_max_daily_drawdown_pct: f64,
@@ -142,8 +156,23 @@ impl AppConfig {
             maker_price_max: env_parse("MAKER_PRICE_MAX", 0.85),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
+            // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike
             latency_min_ms: env_parse("LATENCY_MIN_MS", 150),
-            latency_max_ms: env_parse("LATENCY_MAX_MS", 250),
+            latency_max_ms: env_parse("LATENCY_MAX_MS", 650),
+            sign_latency_min_ms: env_parse("SIGN_LATENCY_MIN_MS", 3),
+            sign_latency_max_ms: env_parse("SIGN_LATENCY_MAX_MS", 10),
+            cancel_sign_latency_min_ms: env_parse("CANCEL_SIGN_LATENCY_MIN_MS", 1),
+            cancel_sign_latency_max_ms: env_parse("CANCEL_SIGN_LATENCY_MAX_MS", 3),
+            submit_latency_min_ms: env_parse("SUBMIT_LATENCY_MIN_MS", 120),
+            submit_latency_max_ms: env_parse("SUBMIT_LATENCY_MAX_MS", 220),
+            post_verify_overhead_min_ms: env_parse("POST_VERIFY_OVERHEAD_MIN_MS", 75),
+            post_verify_overhead_max_ms: env_parse("POST_VERIFY_OVERHEAD_MAX_MS", 125),
+            queue_latency_min_ms: env_parse("QUEUE_LATENCY_MIN_MS", 30),
+            queue_latency_max_ms: env_parse("QUEUE_LATENCY_MAX_MS", 85),
+            tail_spike_prob: env_parse("TAIL_SPIKE_PROB", 0.10),
+            tail_spike_min_ms: env_parse("TAIL_SPIKE_MIN_MS", 100),
+            tail_spike_max_ms: env_parse("TAIL_SPIKE_MAX_MS", 250),
+            clob_rtt_probe_enabled: env_parse("CLOB_RTT_PROBE_ENABLED", true),
 
             // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate)
             watchdog_max_daily_drawdown_pct: env_parse("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT", 0.035),
@@ -262,10 +291,39 @@ impl AppConfig {
             bail!("MAKER_REBATE_RATE must be in [0.0, 0.50]");
         }
         if self.latency_min_ms < 100
-            || self.latency_max_ms > 300
+            || self.latency_max_ms > 2000
             || self.latency_min_ms > self.latency_max_ms
         {
-            bail!("LATENCY bounds must stay inside [100, 300] ms");
+            bail!("LATENCY bounds must stay inside [100, 2000] ms");
+        }
+        if self.sign_latency_min_ms > self.sign_latency_max_ms || self.sign_latency_max_ms > 250 {
+            bail!("SIGN_LATENCY bounds must stay inside [0, 250] ms");
+        }
+        if self.cancel_sign_latency_min_ms > self.cancel_sign_latency_max_ms
+            || self.cancel_sign_latency_max_ms > 100
+        {
+            bail!("CANCEL_SIGN_LATENCY bounds must stay inside [0, 100] ms");
+        }
+        if self.submit_latency_min_ms < 20
+            || self.submit_latency_max_ms > 1000
+            || self.submit_latency_min_ms > self.submit_latency_max_ms
+        {
+            bail!("SUBMIT_LATENCY bounds must stay inside [20, 1000] ms");
+        }
+        if self.post_verify_overhead_min_ms > self.post_verify_overhead_max_ms
+            || self.post_verify_overhead_max_ms > 500
+        {
+            bail!("POST_VERIFY_OVERHEAD bounds must stay inside [0, 500] ms");
+        }
+        if self.queue_latency_min_ms > self.queue_latency_max_ms || self.queue_latency_max_ms > 500
+        {
+            bail!("QUEUE_LATENCY bounds must stay inside [0, 500] ms");
+        }
+        if !(0.0..=0.50).contains(&self.tail_spike_prob) {
+            bail!("TAIL_SPIKE_PROB must be in [0.0, 0.50]");
+        }
+        if self.tail_spike_min_ms > self.tail_spike_max_ms || self.tail_spike_max_ms > 1000 {
+            bail!("TAIL_SPIKE bounds must stay inside [0, 1000] ms");
         }
         if !(0.005..=0.20).contains(&self.watchdog_max_daily_drawdown_pct) {
             bail!("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT must be in [0.005, 0.20]");

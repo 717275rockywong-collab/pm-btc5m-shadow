@@ -1178,6 +1178,100 @@ pub async fn run_raw_recorder(state: AppState) {
     }
 }
 
+/// Strictly READ-ONLY background Keep-Alive RTT probe against Polymarket CLOB `GET /time`.
+/// Zero private keys, zero signing, zero POST /order — solely measures warm HTTPS network
+/// latency from this host to `clob.polymarket.com` every 25s to calibrate simulated submit RTT.
+pub async fn run_clob_rtt_probe(state: AppState) {
+    if !state.cfg.clob_rtt_probe_enabled {
+        info!("CLOB RTT probe disabled by CLOB_RTT_PROBE_ENABLED=false; using static submit fallback");
+        return;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(2)
+        .tcp_nodelay(true)
+        .user_agent("pm-btc5m-shadow/0.5")
+        .build()
+        .expect("clob rtt reqwest client");
+
+    const CLOB_TIME_URL: &str = "https://clob.polymarket.com/time";
+
+    // Discard initial cold TCP/TLS handshake so EWMA reflects warm Keep-Alive order path
+    if let Ok(resp) = client.get(CLOB_TIME_URL).send().await {
+        let _ = resp.bytes().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    loop {
+        let t0 = std::time::Instant::now();
+        let probe_res = match client.get(CLOB_TIME_URL).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if resp.bytes().await.is_ok() {
+                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if rtt_ms.is_finite() && (1.0..=5000.0).contains(&rtt_ms) {
+                        Ok(rtt_ms)
+                    } else {
+                        Err("out_of_range_rtt".to_string())
+                    }
+                } else {
+                    Err("body_read_err".to_string())
+                }
+            }
+            Ok(resp) => Err(format!("http_{}", resp.status().as_u16())),
+            Err(e) => Err(e.to_string()),
+        };
+
+        let ts = now_sec();
+        match probe_res {
+            Ok(rtt_ms) => {
+                let (samples, ewma) = {
+                    let mut inner = state.inner.lock().unwrap();
+                    let p = &mut inner.clob_rtt;
+                    let next_ewma = match p.ewma_rtt_ms {
+                        Some(prev) => 0.70 * prev + 0.30 * rtt_ms,
+                        None => rtt_ms,
+                    };
+                    p.last_rtt_ms = Some(rtt_ms);
+                    p.ewma_rtt_ms = Some(next_ewma);
+                    p.min_rtt_ms = Some(p.min_rtt_ms.map(|m| m.min(rtt_ms)).unwrap_or(rtt_ms));
+                    p.max_rtt_ms = Some(p.max_rtt_ms.map(|m| m.max(rtt_ms)).unwrap_or(rtt_ms));
+                    p.samples += 1;
+                    p.last_probe_ts = Some(ts);
+                    p.status = "LIVE".to_string();
+                    (p.samples, next_ewma)
+                };
+                if samples == 1 || samples % 20 == 0 {
+                    info!(
+                        "[CLOB RTT PROBE] GET /time warm RTT={:.1}ms ewma={:.1}ms (samples={})",
+                        rtt_ms, ewma, samples
+                    );
+                }
+            }
+            Err(err) => {
+                let fails = {
+                    let mut inner = state.inner.lock().unwrap();
+                    let stale = inner.fresh_clob_rtt_ms(ts).is_none();
+                    inner.clob_rtt.failures += 1;
+                    if stale {
+                        inner.clob_rtt.status = "FALLBACK".to_string();
+                    }
+                    inner.clob_rtt.failures
+                };
+                if fails == 1 || fails % 10 == 0 {
+                    warn!(
+                        "[CLOB RTT PROBE] GET /time probe failed ({}) — using fallback when stale (failures={})",
+                        err, fails
+                    );
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(25)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

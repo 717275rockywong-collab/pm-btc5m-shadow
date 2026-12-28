@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::db::{self, init_db_with_epoch};
 use crate::defense::{BanditManager, HardWatchdog};
 use crate::pricing::{CalibrationModel, EwmaVolTracker};
-use crate::simulator::BookLevel;
+use crate::simulator::{BookLevel, ExecutionLatencyBreakdown};
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ pub struct PendingMakerOrder {
     pub kelly_fraction: f64,
     pub w_k_at_sig: f64,
     pub latency_ms: u64,
+    pub latency_breakdown: ExecutionLatencyBreakdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -177,6 +178,51 @@ pub struct EvalTelemetry {
     pub status_reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClobRttProbeState {
+    pub enabled: bool,
+    pub status: String, // "LIVE" | "FALLBACK" | "DISABLED"
+    pub last_rtt_ms: Option<f64>,
+    pub ewma_rtt_ms: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub max_rtt_ms: Option<f64>,
+    pub samples: u64,
+    pub failures: u64,
+    pub last_probe_ts: Option<f64>,
+}
+
+impl ClobRttProbeState {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            status: if enabled {
+                "FALLBACK".to_string()
+            } else {
+                "DISABLED".to_string()
+            },
+            last_rtt_ms: None,
+            ewma_rtt_ms: None,
+            min_rtt_ms: None,
+            max_rtt_ms: None,
+            samples: 0,
+            failures: 0,
+            last_probe_ts: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionLatencyTelemetry {
+    pub model: String,
+    pub probe: ClobRttProbeState,
+    pub sample_count: u64,
+    pub avg_total_ms: f64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub tail_spike_count: u64,
+    pub last_order: Option<ExecutionLatencyBreakdown>,
+}
+
 pub struct InnerState {
     pub binance: Option<CexQuote>,
     pub coinbase: Option<CexQuote>,
@@ -205,12 +251,85 @@ pub struct InnerState {
     pub candle_twap_fallback: BTreeMap<i64, f64>,
     pub last_eval: Option<EvalTelemetry>,
     pub last_eval_us: u64,
+    pub clob_rtt: ClobRttProbeState,
+    pub recent_exec_latencies: VecDeque<ExecutionLatencyBreakdown>,
+    pub exec_latency_samples: u64,
+    pub exec_latency_tail_spikes: u64,
+    pub last_exec_latency: Option<ExecutionLatencyBreakdown>,
     pub pending_markouts: bool,
     pub metrics_cache: Option<CachedApiMetrics>,
     pub started_at_ts: f64,
 }
 
 impl InnerState {
+    /// Returns live read-only CLOB `GET /time` EWMA RTT in ms when probe is enabled and fresh (<= 120s).
+    pub fn fresh_clob_rtt_ms(&self, now_ts: f64) -> Option<f64> {
+        if !self.clob_rtt.enabled {
+            return None;
+        }
+        let fresh = self
+            .clob_rtt
+            .last_probe_ts
+            .map(|t| (now_ts - t) <= 120.0)
+            .unwrap_or(false);
+        if fresh {
+            self.clob_rtt.ewma_rtt_ms
+        } else {
+            None
+        }
+    }
+
+    pub fn record_exec_latency(&mut self, bd: ExecutionLatencyBreakdown) {
+        self.exec_latency_samples += 1;
+        if bd.tail_ms > 0 {
+            self.exec_latency_tail_spikes += 1;
+        }
+        self.last_exec_latency = Some(bd.clone());
+        self.recent_exec_latencies.push_back(bd);
+        while self.recent_exec_latencies.len() > 200 {
+            self.recent_exec_latencies.pop_front();
+        }
+    }
+
+    pub fn execution_latency_snapshot(&self, now_ts: f64) -> ExecutionLatencyTelemetry {
+        let mut probe = self.clob_rtt.clone();
+        if !probe.enabled {
+            probe.status = "DISABLED".to_string();
+        } else if self.fresh_clob_rtt_ms(now_ts).is_some() {
+            probe.status = "LIVE".to_string();
+        } else {
+            probe.status = "FALLBACK".to_string();
+        }
+
+        let (avg_total_ms, p50_ms, p95_ms) = if self.recent_exec_latencies.is_empty() {
+            (0.0, 0, 0)
+        } else {
+            let mut totals: Vec<u64> = self
+                .recent_exec_latencies
+                .iter()
+                .map(|x| x.total_ms)
+                .collect();
+            totals.sort_unstable();
+            let sum: u64 = totals.iter().sum();
+            let avg = sum as f64 / totals.len() as f64;
+            let p50 = totals[totals.len() / 2];
+            let p95_idx = ((totals.len() * 95) / 100).min(totals.len() - 1);
+            let p95 = totals[p95_idx];
+            (avg, p50, p95)
+        };
+
+        ExecutionLatencyTelemetry {
+            model: "3-stage: sign + live_clob_rtt_submit + queue + tail_spike".to_string(),
+            probe,
+            sample_count: self.exec_latency_samples,
+            avg_total_ms,
+            p50_ms,
+            p95_ms,
+            tail_spike_count: self.exec_latency_tail_spikes,
+            last_order: self.last_exec_latency.clone(),
+        }
+    }
+
     pub fn record_price_1s(&mut self, sec: i64, price: f64) {
         if price <= 0.0 {
             return;
@@ -417,31 +536,32 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8-v6clean (epoch={}, same-coord v6 pricing [t-59..t] + atomic A/B + wide-book & +5c anti-chase + 1% Maker) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], t_scale={}, har_floor={}, oracle_bps={:.1}/{:.1}, base_edge={:.3}, min_roi={:.1}%, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker={:.3}/T<={:.0}s/p>={:.2}/px<={:.2}",
+                "Shadow engine v8-v6clean (epoch={}, same-coord v6 pricing [t-59..t] + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%",
                 cfg.ledger_epoch,
+                cfg.sign_latency_min_ms,
+                cfg.sign_latency_max_ms,
+                cfg.clob_rtt_probe_enabled,
+                cfg.queue_latency_min_ms,
+                cfg.queue_latency_max_ms,
+                cfg.tail_spike_prob * 100.0,
+                cfg.tail_spike_min_ms,
+                cfg.tail_spike_max_ms,
                 plan_c_bankroll,
                 cfg.window_min_secs,
                 cfg.window_max_secs,
                 cfg.price_min,
                 cfg.price_max,
-                cfg.student_t_scale_mode,
-                cfg.har_rv_floor,
-                cfg.oracle_noise_bps,
-                cfg.oracle_noise_bps_unanchored,
                 cfg.base_edge,
-                cfg.min_roi_pct * 100.0,
                 cfg.market_prior_alpha,
                 cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
-                cfg.maker_min_margin,
-                cfg.maker_max_secs,
-                cfg.maker_min_p_true,
-                cfg.maker_price_max
             ),
             None,
         );
+
+        let clob_rtt_probe_enabled = cfg.clob_rtt_probe_enabled;
 
         Ok(Self {
             cfg: Arc::new(cfg),
@@ -471,6 +591,11 @@ impl AppState {
                 candle_twap_fallback: BTreeMap::new(),
                 last_eval: None,
                 last_eval_us: 0,
+                clob_rtt: ClobRttProbeState::new(clob_rtt_probe_enabled),
+                recent_exec_latencies: VecDeque::with_capacity(200),
+                exec_latency_samples: 0,
+                exec_latency_tail_spikes: 0,
+                last_exec_latency: None,
                 pending_markouts,
                 metrics_cache: None,
                 started_at_ts: now_ts,
@@ -596,6 +721,11 @@ mod tests {
             candle_twap_fallback: BTreeMap::new(),
             last_eval: None,
             last_eval_us: 0,
+            clob_rtt: ClobRttProbeState::new(true),
+            recent_exec_latencies: VecDeque::new(),
+            exec_latency_samples: 0,
+            exec_latency_tail_spikes: 0,
+            last_exec_latency: None,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,
@@ -615,6 +745,17 @@ mod tests {
         assert!((inner.effective_chainlink_offset() - (-4.2)).abs() < 1e-12);
         inner.ema_basis_cex_chainlink = Some(120.0);
         assert!((inner.effective_chainlink_offset() - 50.0).abs() < 1e-12);
+
+        // CLOB RTT probe freshness window (<= 120s) + latency snapshot stats
+        assert!(inner.fresh_clob_rtt_ms(1000.0).is_none());
+        inner.clob_rtt.ewma_rtt_ms = Some(48.5);
+        inner.clob_rtt.last_probe_ts = Some(950.0);
+        assert_eq!(inner.fresh_clob_rtt_ms(1000.0), Some(48.5));
+        assert!(inner.fresh_clob_rtt_ms(1100.0).is_none());
+        let snap_live = inner.execution_latency_snapshot(1000.0);
+        assert_eq!(snap_live.probe.status, "LIVE");
+        let snap_stale = inner.execution_latency_snapshot(1100.0);
+        assert_eq!(snap_stale.probe.status, "FALLBACK");
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{tmp}-wal"));

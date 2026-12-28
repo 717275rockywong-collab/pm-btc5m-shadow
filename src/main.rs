@@ -24,16 +24,23 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v6 (epoch={} READ-ONLY, anti-knife) | bankroll=${:.2} | price=[{:.2},{:.2}] | oracle_bps={:.1} | alpha={:.2} | div_max={:.2} | crash2s={:.2} | fill_drop={:.2} | kelly={:.2} | cap={:.1}%/{:.1}% | port={}",
+        "Starting pm-btc5m-shadow v6 (epoch={} READ-ONLY, anti-knife) | bankroll=${:.2} | price=[{:.2},{:.2}] | oracle_bps={:.1} | alpha={:.2} | latency=[{},{}]ms sign=[{},{}]ms probe={} queue=[{},{}]ms tail={:.0}%+[{},{}]ms | kelly={:.2} | cap={:.1}%/{:.1}% | port={}",
         cfg.ledger_epoch,
         cfg.initial_bankroll,
         cfg.price_min,
         cfg.price_max,
         cfg.oracle_noise_bps,
         cfg.market_prior_alpha,
-        cfg.max_model_market_divergence,
-        cfg.max_ask_drop_2s,
-        cfg.max_adverse_fill_drop,
+        cfg.latency_min_ms,
+        cfg.latency_max_ms,
+        cfg.sign_latency_min_ms,
+        cfg.sign_latency_max_ms,
+        cfg.clob_rtt_probe_enabled,
+        cfg.queue_latency_min_ms,
+        cfg.queue_latency_max_ms,
+        cfg.tail_spike_prob * 100.0,
+        cfg.tail_spike_min_ms,
+        cfg.tail_spike_max_ms,
         cfg.kelly_multiplier,
         cfg.max_exposure_pct * 100.0,
         cfg.max_value_exposure_pct * 100.0,
@@ -45,11 +52,12 @@ async fn main() -> Result<()> {
     // Seed volatility regimes and recent TWAP60 proxy before/alongside live feeds
     feeds::seed_candles_from_coinbase(state.clone()).await;
 
-    // Spawn read-only market data feeds, CLOB WS, official settlement poller, recorder, and Plan B/C orchestrator
+    // Spawn read-only market data feeds, CLOB WS, read-only CLOB RTT probe, official settlement poller, recorder, and Plan B/C orchestrator
     tokio::spawn(feeds::run_binance_feed(state.clone()));
     tokio::spawn(feeds::run_coinbase_feed(state.clone()));
     tokio::spawn(feeds::run_polymarket_poller(state.clone()));
     tokio::spawn(feeds::run_polymarket_ws(state.clone()));
+    tokio::spawn(feeds::run_clob_rtt_probe(state.clone()));
     tokio::spawn(feeds::run_settlement_poller(state.clone()));
     tokio::spawn(feeds::run_raw_recorder(state.clone()));
     tokio::spawn(engine::run_shadow_orchestrator(state.clone()));

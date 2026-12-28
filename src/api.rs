@@ -19,6 +19,7 @@ struct PaperSnapshotResponse {
     ledger_epoch: String,
     uptime_secs: u64,
     eval_latency_us: u64,
+    execution_latency: crate::state::ExecutionLatencyTelemetry,
     initial_bankroll: f64,
     calibration_version: String,
     feed_health: crate::state::FeedHealth,
@@ -93,6 +94,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
         let gates = build_launch_gates(&cached.plan_c, initial);
         let all_gates_passed = gates.iter().all(|g| g.passed);
         let buckets = inner.bandit.snapshot_sorted();
+        let execution_latency = inner.execution_latency_snapshot(now_ts);
         let active_window = inner.active_window.as_ref().map(|w| WindowSummary {
             window_id: w.window_id.clone(),
             strike_k: w.strike_k,
@@ -108,6 +110,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
             ledger_epoch: state.cfg.ledger_epoch.clone(),
             uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
             eval_latency_us: inner.last_eval_us,
+            execution_latency,
             initial_bankroll: initial,
             calibration_version: inner.calibration.version_id.clone(),
             feed_health,
@@ -190,8 +193,11 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
+  const el = d.execution_latency;
+  const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
+  const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
   document.getElementById('sub').textContent =
-    `BTC USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | HAR-σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'}`;
+    `BTC USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | HAR-σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | CLOB RTT ${rttTxt} | 模擬延遲 ${simLatTxt} | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'}`;
   if(d.last_eval){
     const e = d.last_eval;
     const kTag = e.official_strike_locked ? '✓官方Chainlink' : '本地代理';

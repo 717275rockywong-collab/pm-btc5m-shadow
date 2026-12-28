@@ -48,6 +48,7 @@ pub struct RecentTradeRow {
     pub net_pnl: Option<f64>,
     pub attribution: Option<String>,
     pub signal_ts: f64,
+    pub latency_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -520,7 +521,7 @@ pub fn build_launch_gates(plan_c: &LedgerMetrics, initial_bankroll: f64) -> Vec<
 
 pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
     let mut stmt = conn.prepare(
-        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts FROM paper_trades WHERE ledger_type IN ('plan_c', 'plan_b', 'probe') ORDER BY id DESC LIMIT ?1",
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms FROM paper_trades WHERE ledger_type IN ('plan_c', 'plan_b', 'probe') ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![limit as i64], |r| {
         Ok(RecentTradeRow {
@@ -536,6 +537,7 @@ pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeR
             net_pnl: r.get(9)?,
             attribution: r.get(10)?,
             signal_ts: r.get(11)?,
+            latency_ms: r.get(12)?,
         })
     })?;
     let mut out = Vec::new();
@@ -547,7 +549,7 @@ pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeR
 
 pub fn recent_maker_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
     let mut stmt = conn.prepare(
-        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts FROM paper_trades WHERE ledger_type = 'maker' ORDER BY id DESC LIMIT ?1",
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms FROM paper_trades WHERE ledger_type = 'maker' ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![limit as i64], |r| {
         Ok(RecentTradeRow {
@@ -563,6 +565,7 @@ pub fn recent_maker_trades(conn: &Connection, limit: usize) -> Result<Vec<Recent
             net_pnl: r.get(9)?,
             attribution: r.get(10)?,
             signal_ts: r.get(11)?,
+            latency_ms: r.get(12)?,
         })
     })?;
     let mut out = Vec::new();
