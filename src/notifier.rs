@@ -322,10 +322,10 @@ fn format_hkt_now() -> String {
 pub fn build_test_message(state: &AppState) -> NotifyMessage {
     let initial = state.cfg.initial_bankroll;
     let hkt_now = format_hkt_now();
-    let (pc, status) = {
+    let status = state.feed_health().status;
+    let pc = {
         let inner = state.inner.lock().unwrap();
-        let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
-        (pc, state.feed_health().status)
+        compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default()
     };
     let pnl_sign = if pc.net_pnl >= 0.0 { "+" } else { "" };
     NotifyMessage {
@@ -766,5 +766,26 @@ mod tests {
             Some(("https://ntfy.sh".to_string(), "rocky-btc5m-alerts".to_string()))
         );
         assert!(split_ntfy_url("https://clob.polymarket.com/order").is_none());
+    }
+
+    #[test]
+    fn build_test_and_summary_messages_never_deadlock() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        let dir = format!("/tmp/pm_notifier_deadlock_test_{}", uuid::Uuid::new_v4());
+        cfg.data_dir = dir.clone();
+        cfg.calibration_file = format!("{dir}/calibration.json");
+        let (state, _rx) = AppState::new(cfg).unwrap();
+
+        let test_msg = build_test_message(&state);
+        assert!(test_msg.title.contains("Discord 通知測試成功"));
+        assert!(test_msg.body.contains("進度"));
+
+        let summary_msg = build_periodic_summary(&state);
+        assert!(summary_msg.title.contains("BTC 5m 戰報"));
+        assert!(summary_msg.body.contains("方案 C"));
+
+        // Confirm state.inner lock is completely released afterward
+        assert!(state.feed_health().status == "WARMING_UP");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
