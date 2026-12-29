@@ -13,6 +13,101 @@ use serde::Serialize;
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Serialize)]
+struct ActiveConfigSummary {
+    window_min_secs: f64,
+    window_max_secs: f64,
+    price_min: f64,
+    price_max: f64,
+    high_price_max_secs: f64,
+    student_t_df: f64,
+    student_t_scale_mode: String,
+    har_rv_floor: bool,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    base_edge: f64,
+    value_min_edge: f64,
+    min_roi_pct: f64,
+    market_prior_alpha: f64,
+    max_model_market_divergence: f64,
+    max_ask_drop_2s: f64,
+    max_adverse_fill_drop: f64,
+    max_adverse_fill_slippage: f64,
+    vol_shock_ratio_max: f64,
+    kelly_multiplier: f64,
+    max_exposure_pct: f64,
+    max_value_exposure_pct: f64,
+    max_high_price_exposure_pct: f64,
+    maker_min_margin: f64,
+    maker_max_secs: f64,
+    maker_min_p_true: f64,
+    maker_price_max: f64,
+    maker_rebate_rate: f64,
+    latency_min_ms: u64,
+    latency_max_ms: u64,
+    sign_latency_min_ms: u64,
+    sign_latency_max_ms: u64,
+    submit_latency_min_ms: u64,
+    submit_latency_max_ms: u64,
+    queue_latency_min_ms: u64,
+    queue_latency_max_ms: u64,
+    tail_spike_prob: f64,
+    tail_spike_min_ms: u64,
+    tail_spike_max_ms: u64,
+    clob_rtt_probe_enabled: bool,
+    watchdog_max_daily_drawdown_pct: f64,
+    watchdog_max_consec_losses: u32,
+}
+
+impl ActiveConfigSummary {
+    fn from_cfg(cfg: &crate::config::AppConfig) -> Self {
+        Self {
+            window_min_secs: cfg.window_min_secs,
+            window_max_secs: cfg.window_max_secs,
+            price_min: cfg.price_min,
+            price_max: cfg.price_max,
+            high_price_max_secs: cfg.high_price_max_secs,
+            student_t_df: cfg.student_t_df,
+            student_t_scale_mode: cfg.student_t_scale_mode.clone(),
+            har_rv_floor: cfg.har_rv_floor,
+            oracle_noise_usd: cfg.oracle_noise_usd,
+            oracle_noise_bps: cfg.oracle_noise_bps,
+            base_edge: cfg.base_edge,
+            value_min_edge: cfg.value_min_edge,
+            min_roi_pct: cfg.min_roi_pct,
+            market_prior_alpha: cfg.market_prior_alpha,
+            max_model_market_divergence: cfg.max_model_market_divergence,
+            max_ask_drop_2s: cfg.max_ask_drop_2s,
+            max_adverse_fill_drop: cfg.max_adverse_fill_drop,
+            max_adverse_fill_slippage: cfg.max_adverse_fill_slippage,
+            vol_shock_ratio_max: cfg.vol_shock_ratio_max,
+            kelly_multiplier: cfg.kelly_multiplier,
+            max_exposure_pct: cfg.max_exposure_pct,
+            max_value_exposure_pct: cfg.max_value_exposure_pct,
+            max_high_price_exposure_pct: cfg.max_high_price_exposure_pct,
+            maker_min_margin: cfg.maker_min_margin,
+            maker_max_secs: cfg.maker_max_secs,
+            maker_min_p_true: cfg.maker_min_p_true,
+            maker_price_max: cfg.maker_price_max,
+            maker_rebate_rate: cfg.maker_rebate_rate,
+            latency_min_ms: cfg.latency_min_ms,
+            latency_max_ms: cfg.latency_max_ms,
+            sign_latency_min_ms: cfg.sign_latency_min_ms,
+            sign_latency_max_ms: cfg.sign_latency_max_ms,
+            submit_latency_min_ms: cfg.submit_latency_min_ms,
+            submit_latency_max_ms: cfg.submit_latency_max_ms,
+            queue_latency_min_ms: cfg.queue_latency_min_ms,
+            queue_latency_max_ms: cfg.queue_latency_max_ms,
+            tail_spike_prob: cfg.tail_spike_prob,
+            tail_spike_min_ms: cfg.tail_spike_min_ms,
+            tail_spike_max_ms: cfg.tail_spike_max_ms,
+            clob_rtt_probe_enabled: cfg.clob_rtt_probe_enabled,
+            watchdog_max_daily_drawdown_pct: cfg.watchdog_max_daily_drawdown_pct,
+            watchdog_max_consec_losses: cfg.watchdog_max_consec_losses,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct PaperSnapshotResponse {
     mode: &'static str,
     strategy_version: &'static str,
@@ -21,6 +116,7 @@ struct PaperSnapshotResponse {
     eval_latency_us: u64,
     execution_latency: crate::state::ExecutionLatencyTelemetry,
     notifications: crate::notifier::NotificationTelemetry,
+    active_config: ActiveConfigSummary,
     initial_bankroll: f64,
     calibration_version: String,
     feed_health: crate::state::FeedHealth,
@@ -71,6 +167,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
     let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     let feed_health = state.feed_health();
     let notifications = state.notification_telemetry();
+    let active_config = ActiveConfigSummary::from_cfg(&state.cfg);
     let initial = state.cfg.initial_bankroll;
 
     let payload = {
@@ -114,6 +211,7 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
             eval_latency_us: inner.last_eval_us,
             execution_latency,
             notifications,
+            active_config,
             initial_bankroll: initial,
             calibration_version: inner.calibration.version_id.clone(),
             feed_health,
@@ -514,3 +612,46 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .with_state(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_config_summary_never_leaks_secrets() {
+        let mut cfg = crate::config::AppConfig::from_env().expect("default config");
+        cfg.admin_token = Some("SUPER_SECRET_ADMIN_999".to_string());
+        cfg.discord_webhook_url =
+            Some("https://discord.com/api/webhooks/123456/SECRET_HOOK_TOKEN".to_string());
+        cfg.bark_url = Some("https://api.day.app/SECRET_BARK".to_string());
+        cfg.ntfy_url = Some("https://ntfy.sh/SECRET_TOPIC".to_string());
+        cfg.ntfy_token = Some("SECRET_NTFY_TOKEN".to_string());
+
+        let summary = ActiveConfigSummary::from_cfg(&cfg);
+        let json = serde_json::to_string(&summary).expect("serialize active_config");
+        for forbidden in [
+            "SUPER_SECRET_ADMIN_999",
+            "SECRET_HOOK_TOKEN",
+            "SECRET_BARK",
+            "SECRET_TOPIC",
+            "SECRET_NTFY_TOKEN",
+            "admin_token",
+            "discord_webhook",
+            "bark_url",
+            "ntfy_",
+        ] {
+            assert!(
+                !json.contains(forbidden),
+                "ActiveConfigSummary leaked forbidden content: {forbidden}"
+            );
+        }
+
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!((val["price_min"].as_f64().unwrap() - cfg.price_min).abs() < 1e-9);
+        assert!((val["price_max"].as_f64().unwrap() - cfg.price_max).abs() < 1e-9);
+        assert!((val["window_max_secs"].as_f64().unwrap() - cfg.window_max_secs).abs() < 1e-9);
+        assert!((val["maker_min_margin"].as_f64().unwrap() - cfg.maker_min_margin).abs() < 1e-9);
+        assert_eq!(val["latency_max_ms"].as_u64().unwrap(), cfg.latency_max_ms);
+    }
+}
+
