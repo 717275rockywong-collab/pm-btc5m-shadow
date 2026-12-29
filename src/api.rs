@@ -235,6 +235,243 @@ setInterval(refresh, 3000);
     )
 }
 
+use crate::notifier::{
+    save_runtime_config, send_discord_test_now, validate_discord_webhook_url_strict,
+};
+use axum::http::{HeaderMap, StatusCode};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct UpdateNotifyConfigReq {
+    discord_webhook_url: Option<String>,
+    #[serde(default)]
+    clear_discord_url: bool,
+    notify_on_fill: Option<bool>,
+    notify_on_settle: Option<bool>,
+    notify_on_alert: Option<bool>,
+    summary_interval_mins: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct TestNotifyReq {
+    discord_webhook_url: Option<String>,
+}
+
+fn check_admin_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref expected) = state.cfg.admin_token {
+        let provided = headers
+            .get("x-admin-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if provided != expected.as_str() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "管理密碼（X-Admin-Token）不正確或未填寫"
+                })),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn update_notifications_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateNotifyConfigReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+
+    if let Some(mins) = req.summary_interval_mins {
+        if mins > 1440 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "定時戰報間隔必須介乎 0 至 1440 分鐘之間"
+                })),
+            );
+        }
+    }
+
+    let validated_new_url = match req.discord_webhook_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => match validate_discord_webhook_url_strict(raw) {
+            Some(clean) => Some(clean),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "無效嘅 Discord Webhook 網址（必須為 https://discord.com/api/webhooks/數字ID/Token）"
+                    })),
+                );
+            }
+        },
+        _ => None,
+    };
+
+    let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let updated_rc = {
+        let mut inner = state.inner.lock().unwrap();
+        let mut rc = inner.runtime_notify.clone();
+        if req.clear_discord_url {
+            rc.discord_webhook_url = None;
+            rc.discord_url_overridden = true;
+        } else if let Some(url) = validated_new_url {
+            rc.discord_webhook_url = Some(url);
+            rc.discord_url_overridden = true;
+        }
+        if let Some(v) = req.notify_on_fill {
+            rc.notify_on_fill = v;
+        }
+        if let Some(v) = req.notify_on_settle {
+            rc.notify_on_settle = v;
+        }
+        if let Some(v) = req.notify_on_alert {
+            rc.notify_on_alert = v;
+        }
+        if let Some(v) = req.summary_interval_mins {
+            rc.summary_interval_mins = v;
+        }
+        rc.updated_at = Some(now_ts);
+
+        if let Err(e) = save_runtime_config(&state.cfg.notifier_config_path(), &rc) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("儲存通知設定失敗: {e}")
+                })),
+            );
+        }
+
+        let action_desc = if req.clear_discord_url {
+            "Disconnected Discord Webhook via dashboard"
+        } else if rc.effective_discord_url(&state.cfg).is_some() {
+            "Updated Discord Webhook notification config via dashboard"
+        } else {
+            "Updated notification toggles via dashboard"
+        };
+        db::log_event(
+            &inner.db,
+            "NOTIFY_CONFIG_UPDATED",
+            "INFO",
+            &format!(
+                "{action_desc} (fill={}, settle={}, alert={}, summary={}m)",
+                rc.notify_on_fill,
+                rc.notify_on_settle,
+                rc.notify_on_alert,
+                rc.summary_interval_mins
+            ),
+            None,
+        );
+        inner.runtime_notify = rc.clone();
+        inner.metrics_cache = None;
+        rc
+    };
+
+    state.notify_config_notify.notify_waiters();
+    let telemetry = state.notification_telemetry();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "message": if updated_rc.effective_discord_url(&state.cfg).is_some() {
+                "Discord 通知設定已儲存並即時生效"
+            } else {
+                "已更新通知設定（目前未連接 Discord Webhook）"
+            },
+            "notifications": telemetry,
+        })),
+    )
+}
+
+async fn test_notifications_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Option<Json<TestNotifyReq>>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+
+    let req = payload.map(|j| j.0).unwrap_or_default();
+    let target_url = match req.discord_webhook_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => match validate_discord_webhook_url_strict(raw) {
+            Some(clean) => clean,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "測試網址格式錯誤（必須為 https://discord.com/api/webhooks/數字ID/Token）"
+                    })),
+                );
+            }
+        },
+        _ => {
+            let saved = {
+                let inner = state.inner.lock().unwrap();
+                inner.runtime_notify.effective_discord_url(&state.cfg)
+            };
+            match saved {
+                Some(u) => u,
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "尚未設定 Discord Webhook 網址，請先貼上網址或儲存設定"
+                        })),
+                    );
+                }
+            }
+        }
+    };
+
+    let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    {
+        let mut inner = state.inner.lock().unwrap();
+        if (now_ts - inner.last_notify_test_ts) < 10.0 {
+            let wait_s = (10.0 - (now_ts - inner.last_notify_test_ts)).ceil() as u64;
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("測試發送過於頻繁，請於 {wait_s} 秒後再試")
+                })),
+            );
+        }
+        inner.last_notify_test_ts = now_ts;
+    }
+
+    match send_discord_test_now(&target_url, &state).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "message": "測試卡片已成功送達 Discord 頻道！",
+                "notifications": state.notification_telemetry(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err,
+                "notifications": state.notification_telemetry(),
+            })),
+        ),
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let raw_origins = state.cfg.cors_allowed_origins.trim();
     let cors = if raw_origins.is_empty() || raw_origins == "*" {
@@ -266,6 +503,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_handler))
         .route("/paper", get(paper_html_handler))
         .route("/paper.json", get(paper_json_handler))
+        .route(
+            "/api/notifications/config",
+            axum::routing::post(update_notifications_config_handler),
+        )
+        .route(
+            "/api/notifications/test",
+            axum::routing::post(test_notifications_handler),
+        )
         .layer(cors)
         .with_state(state)
 }

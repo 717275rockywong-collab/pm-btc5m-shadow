@@ -2,7 +2,8 @@ use crate::config::AppConfig;
 use crate::db::{self, init_db_with_epoch};
 use crate::defense::{BanditManager, HardWatchdog};
 use crate::notifier::{
-    normalize_bark_url, split_ntfy_url, NotificationTelemetry, NotifyMessage,
+    load_runtime_config, mask_discord_webhook_url, normalize_bark_url, split_ntfy_url,
+    NotificationTelemetry, NotifyMessage, RuntimeNotifyConfig,
 };
 use crate::pricing::{CalibrationModel, EwmaVolTracker};
 use crate::simulator::{BookLevel, ExecutionLatencyBreakdown};
@@ -261,6 +262,8 @@ pub struct InnerState {
     pub last_exec_latency: Option<ExecutionLatencyBreakdown>,
     pub notify_sent_count: u64,
     pub notify_failed_count: u64,
+    pub runtime_notify: RuntimeNotifyConfig,
+    pub last_notify_test_ts: f64,
     pub pending_markouts: bool,
     pub metrics_cache: Option<CachedApiMetrics>,
     pub started_at_ts: f64,
@@ -432,6 +435,7 @@ pub struct AppState {
     pub eval_notify: Arc<Notify>,
     pub window_notify: Arc<Notify>,
     pub notify_tx: mpsc::Sender<NotifyMessage>,
+    pub notify_config_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -570,6 +574,7 @@ impl AppState {
         );
 
         let clob_rtt_probe_enabled = cfg.clob_rtt_probe_enabled;
+        let runtime_notify = load_runtime_config(&cfg.notifier_config_path(), &cfg);
         let (notify_tx, notify_rx) = mpsc::channel(64);
 
         Ok((
@@ -578,6 +583,7 @@ impl AppState {
                 eval_notify: Arc::new(Notify::new()),
                 window_notify: Arc::new(Notify::new()),
                 notify_tx,
+                notify_config_notify: Arc::new(Notify::new()),
                 inner: Arc::new(Mutex::new(InnerState {
                     binance: None,
                     coinbase: None,
@@ -609,6 +615,8 @@ impl AppState {
                     last_exec_latency: None,
                     notify_sent_count: 0,
                     notify_failed_count: 0,
+                    runtime_notify,
+                    last_notify_test_ts: 0.0,
                     pending_markouts,
                     metrics_cache: None,
                     started_at_ts: now_ts,
@@ -618,23 +626,26 @@ impl AppState {
         ))
     }
 
-    /// Non-blocking enqueue for iPhone Bark / ntfy.sh notifications (never blocks engine loop).
+    /// Non-blocking enqueue for Discord / Bark / ntfy.sh notifications (never blocks engine loop).
     pub fn notify(&self, msg: NotifyMessage) {
         let _ = self.notify_tx.try_send(msg);
     }
 
     pub fn notification_telemetry(&self) -> NotificationTelemetry {
-        let (sent_count, failed_count) = {
+        let (sent_count, failed_count, rc) = {
             let inner = self.inner.lock().unwrap();
-            (inner.notify_sent_count, inner.notify_failed_count)
+            (
+                inner.notify_sent_count,
+                inner.notify_failed_count,
+                inner.runtime_notify.clone(),
+            )
         };
+        let eff_discord = rc.effective_discord_url(&self.cfg);
         NotificationTelemetry {
-            discord_enabled: self
-                .cfg
-                .discord_webhook_url
-                .as_deref()
-                .and_then(crate::notifier::normalize_discord_webhook_url)
-                .is_some(),
+            discord_enabled: eff_discord.is_some(),
+            discord_webhook_masked: eff_discord.as_deref().map(mask_discord_webhook_url),
+            config_source: rc.config_source(&self.cfg).to_string(),
+            admin_token_required: self.cfg.admin_token.is_some(),
             bark_enabled: self
                 .cfg
                 .bark_url
@@ -647,10 +658,10 @@ impl AppState {
                 .as_deref()
                 .and_then(split_ntfy_url)
                 .is_some(),
-            notify_on_fill: self.cfg.notify_on_fill,
-            notify_on_settle: self.cfg.notify_on_settle,
-            notify_on_alert: self.cfg.notify_on_alert,
-            summary_interval_mins: self.cfg.notify_summary_interval_mins,
+            notify_on_fill: rc.notify_on_fill,
+            notify_on_settle: rc.notify_on_settle,
+            notify_on_alert: rc.notify_on_alert,
+            summary_interval_mins: rc.summary_interval_mins,
             sent_count,
             failed_count,
         }
@@ -781,6 +792,8 @@ mod tests {
             last_exec_latency: None,
             notify_sent_count: 0,
             notify_failed_count: 0,
+            runtime_notify: RuntimeNotifyConfig::from_app_cfg(&cfg),
+            last_notify_test_ts: 0.0,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,

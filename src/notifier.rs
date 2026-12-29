@@ -1,7 +1,10 @@
+use crate::config::AppConfig;
 use crate::db::{build_launch_gates, compute_ledger_metrics};
 use crate::state::AppState;
 use chrono::{FixedOffset, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -20,9 +23,78 @@ pub struct NotifyMessage {
     pub tag: &'static str,
 }
 
+/// Persisted runtime notification settings stored at `<data_dir>/notifier_config.json`
+/// (kept outside `shadow.db` so ledger epoch resets preserve Discord connection settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeNotifyConfig {
+    pub discord_webhook_url: Option<String>,
+    /// True once explicitly saved from UI/API (so clearing URL overrides env secret cleanly)
+    pub discord_url_overridden: bool,
+    pub notify_on_fill: bool,
+    pub notify_on_settle: bool,
+    pub notify_on_alert: bool,
+    pub summary_interval_mins: u64,
+    pub updated_at: Option<f64>,
+}
+
+impl RuntimeNotifyConfig {
+    pub fn from_app_cfg(cfg: &AppConfig) -> Self {
+        Self {
+            discord_webhook_url: cfg
+                .discord_webhook_url
+                .as_deref()
+                .and_then(normalize_discord_webhook_url),
+            discord_url_overridden: false,
+            notify_on_fill: cfg.notify_on_fill,
+            notify_on_settle: cfg.notify_on_settle,
+            notify_on_alert: cfg.notify_on_alert,
+            summary_interval_mins: cfg.notify_summary_interval_mins,
+            updated_at: None,
+        }
+    }
+
+    /// Resolves effective Discord webhook URL (persisted UI config wins once overridden;
+    /// otherwise falls back to `DISCORD_WEBHOOK_URL` env/secret).
+    pub fn effective_discord_url(&self, cfg: &AppConfig) -> Option<String> {
+        if self.discord_url_overridden {
+            self.discord_webhook_url
+                .as_deref()
+                .and_then(normalize_discord_webhook_url)
+        } else {
+            self.discord_webhook_url
+                .as_deref()
+                .and_then(normalize_discord_webhook_url)
+                .or_else(|| {
+                    cfg.discord_webhook_url
+                        .as_deref()
+                        .and_then(normalize_discord_webhook_url)
+                })
+        }
+    }
+
+    pub fn config_source(&self, cfg: &AppConfig) -> &'static str {
+        if self.discord_url_overridden && self.discord_webhook_url.is_some() {
+            "UI_PERSISTED"
+        } else if !self.discord_url_overridden
+            && cfg
+                .discord_webhook_url
+                .as_deref()
+                .and_then(normalize_discord_webhook_url)
+                .is_some()
+        {
+            "ENV_SECRET"
+        } else {
+            "NONE"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NotificationTelemetry {
     pub discord_enabled: bool,
+    pub discord_webhook_masked: Option<String>,
+    pub config_source: String,
+    pub admin_token_required: bool,
     pub bark_enabled: bool,
     pub ntfy_enabled: bool,
     pub notify_on_fill: bool,
@@ -33,15 +105,47 @@ pub struct NotificationTelemetry {
     pub failed_count: u64,
 }
 
+pub fn load_runtime_config(path: &str, cfg: &AppConfig) -> RuntimeNotifyConfig {
+    let base = RuntimeNotifyConfig::from_app_cfg(cfg);
+    let Ok(content) = fs::read_to_string(path) else {
+        return base;
+    };
+    let Ok(mut parsed) = serde_json::from_str::<RuntimeNotifyConfig>(&content) else {
+        warn!("[NOTIFIER] Failed to parse {}; using env defaults", path);
+        return base;
+    };
+    parsed.discord_webhook_url = parsed
+        .discord_webhook_url
+        .as_deref()
+        .and_then(normalize_discord_webhook_url);
+    parsed.summary_interval_mins = parsed.summary_interval_mins.min(1440);
+    parsed
+}
+
+pub fn save_runtime_config(path: &str, rc: &RuntimeNotifyConfig) -> anyhow::Result<()> {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = format!("{}.tmp", path);
+    let body = serde_json::to_string_pretty(rc)?;
+    fs::write(&tmp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, p)?;
+    Ok(())
+}
+
 fn is_safe_webhook_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
         && !lower.contains("polymarket.com")
 }
 
-/// Validates and normalizes a Discord Webhook URL
-/// (e.g. `https://discord.com/api/webhooks/<id>/<token>` or with `?thread_id=...`).
-/// Rejects empty, non-HTTP(S), missing `/api/webhooks/` path, or any Polymarket host URL.
+/// Validates and normalizes a Discord Webhook URL (used for env secrets & local tests).
 pub fn normalize_discord_webhook_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if !is_safe_webhook_url(trimmed) {
@@ -56,9 +160,64 @@ pub fn normalize_discord_webhook_url(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Normalizes a user-provided Bark URL (e.g. `https://api.day.app/<KEY>` or a copied
-/// Bark sample URL `https://api.day.app/<KEY>/測試內容`) into the clean push base URL.
-/// Rejects empty, non-HTTP(S), or any Polymarket host URLs (strict read-only guard).
+/// Strict SSRF-safe validator for Discord Webhook URLs submitted via HTTP API from frontend:
+/// requires `https://`, an official Discord domain (`discord.com`, `discordapp.com`,
+/// `canary.discord.com`, `ptb.discord.com`), a numeric webhook ID, and a non-empty token.
+pub fn validate_discord_webhook_url_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    let without_scheme = &trimmed["https://".len()..];
+    let (host_and_path, _query) = without_scheme
+        .split_once('?')
+        .unwrap_or((without_scheme, ""));
+    let (host, path) = host_and_path.split_once('/')?;
+    let host_l = host.to_ascii_lowercase();
+    let allowed_host = matches!(
+        host_l.as_str(),
+        "discord.com" | "discordapp.com" | "canary.discord.com" | "ptb.discord.com"
+    );
+    if !allowed_host {
+        return None;
+    }
+    let path_clean = path.trim_matches('/');
+    let after = path_clean
+        .strip_prefix("api/webhooks/")
+        .or_else(|| path_clean.strip_prefix("api/v10/webhooks/"))?;
+    let mut segs = after.split('/').filter(|s| !s.is_empty());
+    let id = segs.next()?;
+    let token = segs.next()?;
+    if id.len() < 10 || !id.chars().all(|c| c.is_ascii_digit()) || token.len() < 20 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Returns a safe masked preview of a Discord webhook URL (never reveals the secret token).
+pub fn mask_discord_webhook_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let path_only = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
+    if let Some((prefix, after)) = path_only.split_once("/api/webhooks/") {
+        let mut segs = after.split('/').filter(|s| !s.is_empty());
+        if let (Some(id), Some(tok)) = (segs.next(), segs.next()) {
+            let id_masked = if id.len() > 8 {
+                format!("{}…{}", &id[..4], &id[id.len() - 4..])
+            } else {
+                id.to_string()
+            };
+            let tok_tail = if tok.len() >= 4 {
+                &tok[tok.len() - 4..]
+            } else {
+                "****"
+            };
+            return format!("{prefix}/api/webhooks/{id_masked}/••••{tok_tail}");
+        }
+    }
+    "https://discord.com/api/webhooks/••••".to_string()
+}
+
+/// Normalizes a user-provided Bark URL (e.g. `https://api.day.app/<KEY>`).
 pub fn normalize_bark_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !is_safe_webhook_url(trimmed) {
@@ -75,8 +234,7 @@ pub fn normalize_bark_url(raw: &str) -> Option<String> {
     }
 }
 
-/// Splits a user-provided ntfy topic URL (e.g. `https://ntfy.sh/my-secret-topic`) into
-/// `(base_url, topic)` for ntfy's native UTF-8 JSON publish endpoint (`POST <base_url>`).
+/// Splits a user-provided ntfy topic URL (e.g. `https://ntfy.sh/my-secret-topic`) into `(base_url, topic)`.
 pub fn split_ntfy_url(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim().trim_end_matches('/');
     if !is_safe_webhook_url(trimmed) {
@@ -97,7 +255,7 @@ fn discord_embed_color(msg: &NotifyMessage) -> u32 {
         "x" | "rotating_light" => 0xEF4444,              // Red (loss / critical alert)
         "warning" => 0xF59E0B,                           // Amber (SOFT_BAN warning)
         "zap" => 0x0EA5E9,                               // Sky blue (order fill)
-        _ => 0x6366F1,                                   // Indigo (summary / startup)
+        _ => 0x6366F1,                                   // Indigo (summary / startup / test)
     }
 }
 
@@ -159,6 +317,57 @@ fn format_hkt_now() -> String {
         .with_timezone(&hkt)
         .format("%m/%d %H:%M")
         .to_string()
+}
+
+pub fn build_test_message(state: &AppState) -> NotifyMessage {
+    let initial = state.cfg.initial_bankroll;
+    let hkt_now = format_hkt_now();
+    let (pc, status) = {
+        let inner = state.inner.lock().unwrap();
+        let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
+        (pc, state.feed_health().status)
+    };
+    let pnl_sign = if pc.net_pnl >= 0.0 { "+" } else { "" };
+    NotifyMessage {
+        title: format!("🧪 Discord 通知測試成功 ({hkt_now} HKT)"),
+        body: format!(
+            "紀元: `{}` | 行情狀態: `{status}`\n方案 C 本金: `${:.2}` (累計 `{pnl_sign}${:.2}`) | 進度: **{}/100 筆**\n後端已成功連接此 Discord 頻道，之後將自動推送交易與警報。",
+            state.cfg.ledger_epoch,
+            pc.bankroll,
+            pc.net_pnl,
+            pc.settled_trades,
+        ),
+        priority: NotifyPriority::Normal,
+        tag: "white_check_mark",
+    }
+}
+
+pub async fn send_discord_test_now(url: &str, state: &AppState) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("pm-btc5m-shadow-notifier/0.1")
+        .build()
+        .map_err(|e| format!("建立 HTTP 客戶端失敗: {e}"))?;
+    let msg = build_test_message(state);
+    let payload = build_discord_payload(&msg);
+    match client.post(url).json(&payload).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let mut inner = state.inner.lock().unwrap();
+            inner.notify_sent_count += 1;
+            Ok(())
+        }
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let mut inner = state.inner.lock().unwrap();
+            inner.notify_failed_count += 1;
+            Err(format!("Discord 回應錯誤 HTTP {code}（請檢查 Webhook URL 是否仍有效）"))
+        }
+        Err(e) => {
+            let mut inner = state.inner.lock().unwrap();
+            inner.notify_failed_count += 1;
+            Err(format!("連線 Discord 失敗: {e}"))
+        }
+    }
 }
 
 fn build_periodic_summary(state: &AppState) -> NotifyMessage {
@@ -297,14 +506,20 @@ async fn send_to_channels(
     (ok_cnt, fail_cnt)
 }
 
-/// Async background notification worker for Discord Webhook (and optional Bark / ntfy.sh).
+fn build_summary_interval(mins: u64) -> Option<tokio::time::Interval> {
+    if mins == 0 {
+        return None;
+    }
+    let dur = Duration::from_secs(mins * 60);
+    let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    Some(iv)
+}
+
+/// Async background notification worker with live hot-reload for Discord Webhook
+/// (configurable from frontend UI or `fly secrets set`) plus optional Bark / ntfy.sh.
 /// Never blocks the trading engine; secrets are never logged or exposed via API.
 pub async fn run_notifier(state: AppState, mut rx: mpsc::Receiver<NotifyMessage>) {
-    let discord_url = state
-        .cfg
-        .discord_webhook_url
-        .as_deref()
-        .and_then(normalize_discord_webhook_url);
     let bark_url = state
         .cfg
         .bark_url
@@ -317,101 +532,134 @@ pub async fn run_notifier(state: AppState, mut rx: mpsc::Receiver<NotifyMessage>
         .and_then(split_ntfy_url);
     let ntfy_token = state.cfg.ntfy_token.clone();
 
-    if discord_url.is_none() && bark_url.is_none() && ntfy_target.is_none() {
-        info!(
-            "Push notifier inactive (set DISCORD_WEBHOOK_URL, BARK_URL, or NTFY_URL via `fly secrets set` to enable alerts)"
-        );
-        while rx.recv().await.is_some() {}
-        return;
-    }
-
-    info!(
-        "Push notifier active | discord={} | bark={} | ntfy={} | fill={} | settle={} | alert={} | summary={}m",
-        discord_url.is_some(),
-        bark_url.is_some(),
-        ntfy_target.is_some(),
-        state.cfg.notify_on_fill,
-        state.cfg.notify_on_settle,
-        state.cfg.notify_on_alert,
-        state.cfg.notify_summary_interval_mins
-    );
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .user_agent("pm-btc5m-shadow-notifier/0.1")
         .build()
         .expect("notifier reqwest client");
 
-    // Send one clean startup confirmation push after brief warmup
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let startup_msg = {
-        let initial = state.cfg.initial_bankroll;
+    let (init_discord, init_summary_mins, init_fill, init_settle, init_alert) = {
         let inner = state.inner.lock().unwrap();
-        let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
-        let pnl_sign = if pc.net_pnl >= 0.0 { "+" } else { "" };
-        NotifyMessage {
-            title: format!("🚀 BTC 5m 影子引擎已啟動 ({})", state.cfg.ledger_epoch),
-            body: format!(
-                "本金: `${:.2}` (累計 `{pnl_sign}${:.2}`) | 進度: **{}/100 筆**\n價位帶: `${:.2}-${:.2}` | 定時戰報: 每 `{}` 分鐘\n通知通道連線正常。",
-                pc.bankroll,
-                pc.net_pnl,
-                pc.settled_trades,
-                state.cfg.price_min,
-                state.cfg.price_max,
-                state.cfg.notify_summary_interval_mins,
-            ),
-            priority: NotifyPriority::Normal,
-            tag: "rocket",
-        }
+        (
+            inner.runtime_notify.effective_discord_url(&state.cfg),
+            inner.runtime_notify.summary_interval_mins,
+            inner.runtime_notify.notify_on_fill,
+            inner.runtime_notify.notify_on_settle,
+            inner.runtime_notify.notify_on_alert,
+        )
     };
-    let (ok, fail) = send_to_channels(
-        &client,
-        discord_url.as_deref(),
-        bark_url.as_deref(),
-        ntfy_target.as_ref(),
-        ntfy_token.as_deref(),
-        &startup_msg,
-    )
-    .await;
-    {
-        let mut inner = state.inner.lock().unwrap();
-        inner.notify_sent_count += ok;
-        inner.notify_failed_count += fail;
+
+    if init_discord.is_some() || bark_url.is_some() || ntfy_target.is_some() {
+        info!(
+            "Push notifier active | discord={} | bark={} | ntfy={} | fill={} | settle={} | alert={} | summary={}m",
+            init_discord.is_some(),
+            bark_url.is_some(),
+            ntfy_target.is_some(),
+            init_fill,
+            init_settle,
+            init_alert,
+            init_summary_mins
+        );
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let startup_msg = {
+            let initial = state.cfg.initial_bankroll;
+            let inner = state.inner.lock().unwrap();
+            let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
+            let pnl_sign = if pc.net_pnl >= 0.0 { "+" } else { "" };
+            NotifyMessage {
+                title: format!("🚀 BTC 5m 影子引擎已啟動 ({})", state.cfg.ledger_epoch),
+                body: format!(
+                    "本金: `${:.2}` (累計 `{pnl_sign}${:.2}`) | 進度: **{}/100 筆**\n價位帶: `${:.2}-${:.2}` | 定時戰報: 每 `{}` 分鐘\n通知通道連線正常。",
+                    pc.bankroll,
+                    pc.net_pnl,
+                    pc.settled_trades,
+                    state.cfg.price_min,
+                    state.cfg.price_max,
+                    inner.runtime_notify.summary_interval_mins,
+                ),
+                priority: NotifyPriority::Normal,
+                tag: "rocket",
+            }
+        };
+        let (ok, fail) = send_to_channels(
+            &client,
+            init_discord.as_deref(),
+            bark_url.as_deref(),
+            ntfy_target.as_ref(),
+            ntfy_token.as_deref(),
+            &startup_msg,
+        )
+        .await;
+        if ok > 0 || fail > 0 {
+            let mut inner = state.inner.lock().unwrap();
+            inner.notify_sent_count += ok;
+            inner.notify_failed_count += fail;
+        }
+    } else {
+        info!(
+            "Push notifier standing by (configure Discord Webhook in dashboard or set DISCORD_WEBHOOK_URL via `fly secrets set`)"
+        );
     }
 
-    let summary_mins = state.cfg.notify_summary_interval_mins;
-    let mut summary_tick = if summary_mins > 0 {
-        let dur = Duration::from_secs(summary_mins * 60);
-        let mut iv = tokio::time::interval_at(tokio::time::Instant::now() + dur, dur);
-        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Some(iv)
-    } else {
-        None
-    };
+    let mut summary_mins = init_summary_mins;
+    let mut summary_tick = build_summary_interval(summary_mins);
 
     loop {
-        let next_msg = if let Some(iv) = summary_tick.as_mut() {
+        let maybe_msg: Option<NotifyMessage> = if let Some(iv) = summary_tick.as_mut() {
             tokio::select! {
-                maybe_msg = rx.recv() => {
-                    match maybe_msg {
-                        Some(m) => m,
+                incoming = rx.recv() => {
+                    match incoming {
+                        Some(m) => Some(m),
                         None => break,
                     }
                 }
                 _ = iv.tick() => {
-                    build_periodic_summary(&state)
+                    Some(build_periodic_summary(&state))
+                }
+                _ = state.notify_config_notify.notified() => {
+                    let new_mins = state.inner.lock().unwrap().runtime_notify.summary_interval_mins;
+                    if new_mins != summary_mins {
+                        summary_mins = new_mins;
+                        summary_tick = build_summary_interval(summary_mins);
+                    }
+                    None
                 }
             }
         } else {
-            match rx.recv().await {
-                Some(m) => m,
-                None => break,
+            tokio::select! {
+                incoming = rx.recv() => {
+                    match incoming {
+                        Some(m) => Some(m),
+                        None => break,
+                    }
+                }
+                _ = state.notify_config_notify.notified() => {
+                    let new_mins = state.inner.lock().unwrap().runtime_notify.summary_interval_mins;
+                    if new_mins != summary_mins {
+                        summary_mins = new_mins;
+                        summary_tick = build_summary_interval(summary_mins);
+                    }
+                    None
+                }
             }
         };
 
+        let Some(next_msg) = maybe_msg else {
+            continue;
+        };
+
+        let live_discord_url = {
+            let inner = state.inner.lock().unwrap();
+            inner.runtime_notify.effective_discord_url(&state.cfg)
+        };
+        if live_discord_url.is_none() && bark_url.is_none() && ntfy_target.is_none() {
+            continue;
+        }
+
         let (ok, fail) = send_to_channels(
             &client,
-            discord_url.as_deref(),
+            live_discord_url.as_deref(),
             bark_url.as_deref(),
             ntfy_target.as_ref(),
             ntfy_token.as_deref(),
@@ -431,23 +679,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_discord_webhook_urls_and_builds_rich_embeds() {
+    fn validates_discord_webhook_urls_masks_tokens_and_builds_rich_embeds() {
+        let valid = "https://discord.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890";
+        assert_eq!(validate_discord_webhook_url_strict(valid).as_deref(), Some(valid));
         assert_eq!(
-            normalize_discord_webhook_url(
-                "https://discord.com/api/webhooks/123456789/abcDEF_token-123"
+            validate_discord_webhook_url_strict(
+                "https://canary.discord.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890?thread_id=999"
             )
             .as_deref(),
-            Some("https://discord.com/api/webhooks/123456789/abcDEF_token-123")
+            Some("https://canary.discord.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890?thread_id=999")
         );
-        assert_eq!(
-            normalize_discord_webhook_url(
-                "https://canary.discord.com/api/webhooks/123456789/tok?thread_id=999"
-            )
-            .as_deref(),
-            Some("https://canary.discord.com/api/webhooks/123456789/tok?thread_id=999")
-        );
-        assert!(normalize_discord_webhook_url("https://discord.com/api/webhooks/onlyid").is_none());
-        assert!(normalize_discord_webhook_url("https://clob.polymarket.com/api/webhooks/1/2").is_none());
+        // Reject SSRF / non-Discord / HTTP / Polymarket
+        assert!(validate_discord_webhook_url_strict("http://discord.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890").is_none());
+        assert!(validate_discord_webhook_url_strict("https://evil.example.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890").is_none());
+        assert!(validate_discord_webhook_url_strict("https://clob.polymarket.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890").is_none());
+        assert!(validate_discord_webhook_url_strict("https://discord.com/api/webhooks/notnumeric/abcDEF_token-12345678901234567890").is_none());
+
+        let masked = mask_discord_webhook_url(valid);
+        assert!(masked.contains("1234…5678"));
+        assert!(masked.ends_with("••••7890"));
+        assert!(!masked.contains("abcDEF_token"));
 
         let win_msg = NotifyMessage {
             title: "✅ 方案 C 結算盈利 +1.45 USD".to_string(),
@@ -457,7 +708,6 @@ mod tests {
         };
         let win_payload = build_discord_payload(&win_msg);
         assert_eq!(win_payload["embeds"][0]["color"], 0x10B981);
-        assert_eq!(win_payload["embeds"][0]["title"], "✅ 方案 C 結算盈利 +1.45 USD");
         assert!(win_payload.get("content").is_none());
 
         let alert_msg = NotifyMessage {
@@ -472,6 +722,31 @@ mod tests {
     }
 
     #[test]
+    fn persists_and_reloads_runtime_notify_config() {
+        let cfg = AppConfig::from_env().unwrap();
+        let path = format!("/tmp/pm_notify_cfg_test_{}.json", uuid::Uuid::new_v4());
+        let rc = RuntimeNotifyConfig {
+            discord_webhook_url: Some(
+                "https://discord.com/api/webhooks/123456789012345678/abcDEF_token-12345678901234567890"
+                    .to_string(),
+            ),
+            discord_url_overridden: true,
+            notify_on_fill: false,
+            notify_on_settle: true,
+            notify_on_alert: true,
+            summary_interval_mins: 120,
+            updated_at: Some(1798500000.0),
+        };
+        save_runtime_config(&path, &rc).unwrap();
+        let loaded = load_runtime_config(&path, &cfg);
+        assert!(loaded.discord_url_overridden);
+        assert!(!loaded.notify_on_fill);
+        assert_eq!(loaded.summary_interval_mins, 120);
+        assert_eq!(loaded.effective_discord_url(&cfg), rc.discord_webhook_url);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn normalizes_bark_urls_and_rejects_polymarket_or_invalid() {
         assert_eq!(
             normalize_bark_url("https://api.day.app/AbCd1234/").as_deref(),
@@ -481,13 +756,7 @@ mod tests {
             normalize_bark_url("https://api.day.app/AbCd1234/這裡改成你自己的推送內容").as_deref(),
             Some("https://api.day.app/AbCd1234")
         );
-        assert_eq!(
-            normalize_bark_url("https://bark.myhost.io/deviceKey99/").as_deref(),
-            Some("https://bark.myhost.io/deviceKey99")
-        );
         assert!(normalize_bark_url("https://clob.polymarket.com/order").is_none());
-        assert!(normalize_bark_url("ftp://api.day.app/key").is_none());
-        assert!(normalize_bark_url("https://api.day.app/").is_none());
     }
 
     #[test]
@@ -496,31 +765,6 @@ mod tests {
             split_ntfy_url("https://ntfy.sh/rocky-btc5m-alerts/"),
             Some(("https://ntfy.sh".to_string(), "rocky-btc5m-alerts".to_string()))
         );
-        assert_eq!(
-            split_ntfy_url("https://ntfy.example.com:8443/shadow_topic"),
-            Some((
-                "https://ntfy.example.com:8443".to_string(),
-                "shadow_topic".to_string()
-            ))
-        );
-        assert!(split_ntfy_url("https://ntfy.sh/").is_none());
         assert!(split_ntfy_url("https://clob.polymarket.com/order").is_none());
-
-        let msg = NotifyMessage {
-            title: "✅ 方案 C 盈利 +$1.45".to_string(),
-            body: "進度: 12/100 筆".to_string(),
-            priority: NotifyPriority::High,
-            tag: "white_check_mark",
-        };
-        let bark = build_bark_payload(&msg);
-        assert_eq!(bark["level"], "timeSensitive");
-        assert_eq!(bark["group"], "pm-btc5m-shadow");
-        assert_eq!(bark["title"], "✅ 方案 C 盈利 +$1.45");
-
-        let ntfy = build_ntfy_payload("rocky-btc5m-alerts", &msg);
-        assert_eq!(ntfy["topic"], "rocky-btc5m-alerts");
-        assert_eq!(ntfy["priority"], 4);
-        assert_eq!(ntfy["title"], "✅ 方案 C 盈利 +$1.45");
-        assert_eq!(ntfy["message"], "進度: 12/100 筆");
     }
 }

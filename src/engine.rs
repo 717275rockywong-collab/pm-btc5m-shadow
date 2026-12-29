@@ -428,7 +428,7 @@ fn execute_virtual_fill_locked(
                 lb.tail_ms,
                 lb.rtt_source
             );
-            if sig.ledger_type == "plan_c" && cfg.notify_on_fill {
+            if sig.ledger_type == "plan_c" && inner.runtime_notify.notify_on_fill {
                 let short_win = sig.window_id.rsplit('-').next().unwrap_or(&sig.window_id);
                 let notional = outcome.notional_usd.unwrap_or(sig.target_notional_usd);
                 let ev_pct = outcome.ev_after_fill.unwrap_or(sig.ev_at_sig) * 100.0;
@@ -768,7 +768,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                             ),
                             None,
                         );
-                        if next_state == BucketState::SOFT_BAN && state.cfg.notify_on_alert {
+                        if next_state == BucketState::SOFT_BAN && inner.runtime_notify.notify_on_alert {
                             pending_alerts.push(NotifyMessage {
                                 title: format!("⚠️ 狀態桶進入 SOFT_BAN ({bucket_id})"),
                                 body: format!(
@@ -811,7 +811,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                 let wd_snap = inner.watchdog.clone();
                 let _ = db::save_watchdog(&inner.db, &wd_snap);
 
-                if state.cfg.notify_on_settle {
+                if inner.runtime_notify.notify_on_settle {
                     let m = db::compute_ledger_metrics(&inner.db, "plan_c", initial)
                         .unwrap_or_default();
                     let short_win = win_id.rsplit('-').next().unwrap_or(&win_id);
@@ -838,7 +838,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                 }
 
                 if let Some(reason) = wd_tripped_reason {
-                    if state.cfg.notify_on_alert {
+                    if inner.runtime_notify.notify_on_alert {
                         pending_alerts.push(NotifyMessage {
                             title: "🚨 Hard Watchdog 熔斷鎖倉".to_string(),
                             body: format!(
@@ -1844,6 +1844,8 @@ mod tests {
             last_exec_latency: None,
             notify_sent_count: 0,
             notify_failed_count: 0,
+            runtime_notify: crate::notifier::RuntimeNotifyConfig::from_app_cfg(&cfg),
+            last_notify_test_ts: 0.0,
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,

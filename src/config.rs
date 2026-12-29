@@ -81,6 +81,8 @@ pub struct AppConfig {
     #[serde(skip_serializing)]
     pub discord_webhook_url: Option<String>,
     #[serde(skip_serializing)]
+    pub admin_token: Option<String>,
+    #[serde(skip_serializing)]
     pub bark_url: Option<String>,
     #[serde(skip_serializing)]
     pub ntfy_url: Option<String>,
@@ -204,6 +206,7 @@ impl AppConfig {
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
 
             discord_webhook_url: env_nonempty("DISCORD_WEBHOOK_URL"),
+            admin_token: env_nonempty("ADMIN_TOKEN"),
             bark_url: env_nonempty("BARK_URL"),
             ntfy_url: env_nonempty("NTFY_URL"),
             ntfy_token: env_nonempty("NTFY_TOKEN"),
@@ -403,5 +406,9 @@ impl AppConfig {
 
     pub fn raw_dir(&self) -> String {
         format!("{}/raw", self.data_dir)
+    }
+
+    pub fn notifier_config_path(&self) -> String {
+        format!("{}/notifier_config.json", self.data_dir)
     }
 }
