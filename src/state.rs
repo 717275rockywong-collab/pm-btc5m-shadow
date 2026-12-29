@@ -629,6 +629,12 @@ impl AppState {
             (inner.notify_sent_count, inner.notify_failed_count)
         };
         NotificationTelemetry {
+            discord_enabled: self
+                .cfg
+                .discord_webhook_url
+                .as_deref()
+                .and_then(crate::notifier::normalize_discord_webhook_url)
+                .is_some(),
             bark_enabled: self
                 .cfg
                 .bark_url

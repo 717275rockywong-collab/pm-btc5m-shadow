@@ -77,7 +77,9 @@ pub struct AppConfig {
     pub feed_heartbeat_timeout_ms: u64,
     pub feed_max_clock_lag_ms: u64,
 
-    // Push notifications (iPhone Bark / ntfy.sh; secrets injected via `fly secrets set`)
+    // Push notifications (Discord Webhook / Bark / ntfy.sh; secrets injected via `fly secrets set`)
+    #[serde(skip_serializing)]
+    pub discord_webhook_url: Option<String>,
     #[serde(skip_serializing)]
     pub bark_url: Option<String>,
     #[serde(skip_serializing)]
@@ -201,6 +203,7 @@ impl AppConfig {
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
 
+            discord_webhook_url: env_nonempty("DISCORD_WEBHOOK_URL"),
             bark_url: env_nonempty("BARK_URL"),
             ntfy_url: env_nonempty("NTFY_URL"),
             ntfy_token: env_nonempty("NTFY_TOKEN"),
@@ -370,6 +373,11 @@ impl AppConfig {
         }
         if self.notify_summary_interval_mins > 1440 {
             bail!("NOTIFY_SUMMARY_INTERVAL_MINS must be in [0, 1440]");
+        }
+        if let Some(ref u) = self.discord_webhook_url {
+            if u.to_ascii_lowercase().contains("polymarket.com") {
+                bail!("DISCORD_WEBHOOK_URL cannot target polymarket.com (SHADOW_READ_ONLY)");
+            }
         }
         if let Some(ref u) = self.bark_url {
             if u.to_ascii_lowercase().contains("polymarket.com") {
