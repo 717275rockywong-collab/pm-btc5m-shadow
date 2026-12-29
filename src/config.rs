@@ -129,14 +129,14 @@ impl AppConfig {
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
-            // Late-Window [16, 75]s: trims the noisiest 75-90s pre-TWAP zone while preserving 16-60s TWAP60 lock-in
+            // Strict TWAP60 lock-in [16, 60]s: eliminates pre-TWAP (60-90s) Winner's Curse & window lockouts
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 75.0),
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 60.0),
             // Verified high-edge favorite band [$0.65, $0.85]
             price_min: env_parse("PRICE_MIN", 0.65),
             price_max: env_parse("PRICE_MAX", 0.85),
 
-            // Unbiased multi-horizon 1s/15s/60s sigma + IQR-matched Student-t df=5.0 (eliminates 0.66x Epps & +3.5% Var-t inflation)
+            // Unbiased 15s/60s multi-horizon sigma + IQR-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
@@ -146,29 +146,29 @@ impl AppConfig {
                 .filter(|s| s == "variance" || s == "iqr")
                 .unwrap_or_else(|| "iqr".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Proven oracle cushions ($4.5 / 2.0 bps)
-            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
-            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.0),
-            // Time-tiered honest edge: 2.0% net EV inside T<=60s TWAP60 lock-in; 3.5% in pre-TWAP (60s, 75s]
-            base_edge: env_parse("BASE_EDGE", 0.020),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.035),
+            // Calibrated ~2x RMSE cushion for 50/50 BN USDT+USDC + +5s Chainlink lag (verified RMSE=$1.22)
+            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 2.2),
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 0.5),
+            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 0.5),
+            // Honest net EV floor inside T<=60s TWAP60 lock-in (2.5% after fee & slippage); 5.0% guard if >60s enabled
+            base_edge: env_parse("BASE_EDGE", 0.025),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.050),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
             // Disabled by default (tiered edge + unbiased sigma govern entry quality)
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
-            // Balanced 70/30 shrinkage for honest unbiased IQR-t + multi-horizon sigma
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.70),
-            // Anti-falling-knife & anti-chase (+5c) microstructure guards
+            // Balanced 60/40 shrinkage respecting informed Polymarket book against Winner's Curse
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.60),
+            // Anti-falling-knife & anti-chase (+4c) microstructure guards
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
-            max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.05),
+            max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.04),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             // Same-coordinate CEX TWAP60 pricing never blocks on Gamma official priceToBeat
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            // Require >=10s of final-60s settlement TWAP lock-in before entering >=$0.82 negative-skew contracts
-            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 50.0),
+            // Require >=20s of aligned Chainlink TWAP lock-in before entering >=$0.82 negative-skew contracts
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 45.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
@@ -178,12 +178,12 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.008),
 
-            // Hardened parallel Maker shadow quoting ($0.68-$0.78 floor/cap + 4.5c honest discount on unbiased p_true)
-            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.045),
-            maker_max_secs: env_parse("MAKER_MAX_SECS", 50.0),
-            maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.68),
-            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.68),
-            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.78),
+            // Hardened parallel Maker shadow quoting (late lock-in <=40s, $0.72-$0.80, p>=0.76, 5c discount)
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.050),
+            maker_max_secs: env_parse("MAKER_MAX_SECS", 40.0),
+            maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.76),
+            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.72),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.80),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike

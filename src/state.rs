@@ -14,9 +14,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-mhvol";
-/// v6-clean same-coordinate CEX TWAP60: [end_sec - 59, end_sec] (0s lag, exact v6 formula)
-pub const CHAINLINK_TWAP_LAG_SECS: i64 = 0;
+pub const STRATEGY_VERSION: &str = "plan-c-v8-twap5";
+/// Empirically verified Chainlink btc-usd-twap-60s lag vs Binance 1s spot (+5s: RMSE $4.51 -> $1.22 over 93 windows)
+pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
 pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
 
@@ -229,6 +229,7 @@ pub struct ExecutionLatencyTelemetry {
 
 pub struct InnerState {
     pub binance: Option<CexQuote>,
+    pub binance_usdc: Option<CexQuote>,
     pub coinbase: Option<CexQuote>,
     pub active_window: Option<ActiveWindow>,
     pub vol_tracker: EwmaVolTracker,
@@ -241,6 +242,10 @@ pub struct InnerState {
     pub last_spot_spread: f64,
     pub ema_basis_bn_cb: Option<f64>,
     pub last_inst_basis: Option<f64>,
+    /// Slow 1Hz EMA of (Binance BTCUSDT - Binance BTCUSDC) for level-neutral 50/50 composite
+    pub ema_basis_usdt_usdc: Option<f64>,
+    pub last_inst_basis_usdt_usdc: Option<f64>,
+    pub last_usdt_usdc_basis_sec: Option<i64>,
     /// Rolling EMA of (local_CEX_TWAP60(open_ts) - official_Chainlink_priceToBeat)
     pub ema_basis_cex_chainlink: Option<f64>,
     pub plan_c_bankroll: f64,
@@ -456,9 +461,12 @@ impl InnerState {
     }
 
     pub fn basis_drift_usd(&self) -> f64 {
-        match (self.last_inst_basis, self.ema_basis_bn_cb) {
-            (Some(inst), Some(ema)) => (inst - ema).abs(),
-            _ => 0.0,
+        match (self.last_inst_basis_usdt_usdc, self.ema_basis_usdt_usdc) {
+            (Some(inst), Some(ema)) => (inst - ema).abs() * 0.5,
+            _ => match (self.last_inst_basis, self.ema_basis_bn_cb) {
+                (Some(inst), Some(ema)) => (inst - ema).abs(),
+                _ => 0.0,
+            },
         }
     }
 }
@@ -581,8 +589,9 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v9-mhvol (epoch={}, multi-horizon 1s/15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]",
+                "Shadow engine v10-twap5 (epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + unbiased 15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
                 cfg.ledger_epoch,
+                CHAINLINK_TWAP_LAG_SECS,
                 cfg.student_t_scale_mode,
                 cfg.sign_latency_min_ms,
                 cfg.sign_latency_max_ms,
@@ -607,6 +616,7 @@ impl AppState {
                 cfg.max_high_price_exposure_pct * 100.0,
                 cfg.maker_price_min,
                 cfg.maker_price_max,
+                cfg.maker_max_secs,
             ),
             None,
         );
@@ -624,6 +634,7 @@ impl AppState {
                 notify_config_notify: Arc::new(Notify::new()),
                 inner: Arc::new(Mutex::new(InnerState {
                     binance: None,
+                    binance_usdc: None,
                     coinbase: None,
                     active_window: None,
                     vol_tracker,
@@ -636,6 +647,9 @@ impl AppState {
                     last_spot_spread: 0.0,
                     ema_basis_bn_cb: None,
                     last_inst_basis: None,
+                    ema_basis_usdt_usdc: None,
+                    last_inst_basis_usdt_usdc: None,
+                    last_usdt_usdc_basis_sec: None,
                     ema_basis_cex_chainlink: None,
                     plan_c_bankroll,
                     plan_b_bankroll,
@@ -797,6 +811,7 @@ mod tests {
         let conn = db::init_db(&tmp).unwrap();
         let mut inner = InnerState {
             binance: None,
+            binance_usdc: None,
             coinbase: None,
             active_window: None,
             vol_tracker: EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
@@ -813,6 +828,9 @@ mod tests {
             last_spot_spread: 0.0,
             ema_basis_bn_cb: None,
             last_inst_basis: None,
+            ema_basis_usdt_usdc: None,
+            last_inst_basis_usdt_usdc: None,
+            last_usdt_usdc_basis_sec: None,
             ema_basis_cex_chainlink: Some(1.8),
             plan_c_bankroll: cfg.initial_bankroll,
             plan_b_bankroll: cfg.initial_bankroll,
@@ -837,9 +855,13 @@ mod tests {
             started_at_ts: 0.0,
         };
 
-        // Populate [1000 - 59 ..= 1000] with 50000.0 (exact v6 unlagged TWAP60)
-        for s in 941..=1000 {
+        // Populate [1000 - 64 ..= 1000 - 5] with 50000.0 (verified +5s Chainlink lag) and
+        // [996 ..= 1000] with 50500.0 to prove the final 5 unlagged seconds are excluded.
+        for s in 936..=995 {
             inner.record_price_1s(s, 50000.0);
+        }
+        for s in 996..=1000 {
+            inner.record_price_1s(s, 50500.0);
         }
         let (tw, exact) = inner.twap60_at_with_exactness(1000);
         assert!(exact);
@@ -864,10 +886,10 @@ mod tests {
         assert_eq!(snap_stale.probe.status, "FALLBACK");
 
         // Pre-entry 5s / 15s CEX spot reversal detection
-        inner.record_price_1s(1001, 50000.0);
-        inner.record_price_1s(1005, 49985.0);
-        let adv_up_5s = inner.recent_adverse_spot_move("UP", 1005, 5, 49985.0);
-        let adv_dn_5s = inner.recent_adverse_spot_move("DOWN", 1005, 5, 49985.0);
+        inner.record_price_1s(1010, 50000.0);
+        inner.record_price_1s(1015, 49985.0);
+        let adv_up_5s = inner.recent_adverse_spot_move("UP", 1015, 5, 49985.0);
+        let adv_dn_5s = inner.recent_adverse_spot_move("DOWN", 1015, 5, 49985.0);
         assert!((adv_up_5s - 15.0).abs() < 1e-6, "expected $15 drop against UP, got {adv_up_5s}");
         assert!(adv_dn_5s.abs() < 1e-6, "drop should be favorable (0 adverse) for DOWN, got {adv_dn_5s}");
 

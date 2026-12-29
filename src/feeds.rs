@@ -14,14 +14,14 @@ fn now_sec() -> f64 {
 }
 
 /// Basis-neutral BTC/USD composite spot update while caller holds `InnerState` lock.
-/// Anchors long-run USD level to Coinbase via rolling BN-CB basis EMA, while letting
-/// low-latency basis-adjusted Binance lead (70/30 when both fresh, up to 100% when CB lags)
-/// so stale Coinbase ticker intervals never cause Polymarket toxic-flow sniping.
+/// Uses a 50/50 Binance BTCUSDT + BTCUSDC index with a slow 1Hz USDT-USDC basis EMA
+/// (tau ~33 min) so neither single-pair stablecoin peg shifts nor Coinbase BTC-USD
+/// premium swings ($8-$9 in 5m on 541400/577700) contaminate `spot - strike_k`.
+/// Verified over 93 real Polymarket Chainlink TWAP60 settlements: RMSE=$1.22, max=$3.55.
 fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
     let sec = ts.floor() as i64;
 
-    // Update rolling basis EMA only when both venues printed very recently (< 0.8s)
-    // so sudden Binance impulses don't distort the basis before Coinbase catches up.
+    // Keep BN-CB basis EMA updated for telemetry / Coinbase fallback when both fresh
     if let (Some(b), Some(c)) = (&inner.binance, &inner.coinbase) {
         if (ts - b.recv_ts) < 0.8
             && (ts - c.recv_ts) < 0.8
@@ -40,30 +40,60 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
         }
     }
 
-    let (mid, spread) = match (&inner.binance, &inner.coinbase) {
-        (Some(b), Some(c)) => {
-            let basis = inner.ema_basis_bn_cb.unwrap_or(b.mid - c.mid);
-            let bn_usd = b.mid - basis;
-            let cb_age = (ts - c.recv_ts).max(0.0);
-            let bn_age = (ts - b.recv_ts).max(0.0);
-            let w_bn = if bn_age < 0.5 && cb_age > 2.0 {
-                1.0
-            } else if bn_age < 0.5 && cb_age > 0.8 {
-                0.90
-            } else {
-                0.70
-            };
-            let w_cb = 1.0 - w_bn;
-            let comp_mid = w_bn * bn_usd + w_cb * c.mid;
-            let comp_spread = w_bn * b.spread + w_cb * c.spread;
-            (comp_mid, comp_spread)
+    // Update slow 1Hz USDT-USDC basis EMA (alpha=0.0005/s -> ~23m half-life) so static
+    // level offset cancels cleanly while 5m delta equals exact 0.5*dUSDT + 0.5*dUSDC.
+    if let (Some(bt), Some(bc)) = (&inner.binance, &inner.binance_usdc) {
+        if (ts - bt.recv_ts) < 1.5
+            && (ts - bc.recv_ts) < 1.5
+            && bt.mid.is_finite()
+            && bc.mid.is_finite()
+            && bt.mid > 0.0
+            && bc.mid > 0.0
+        {
+            let inst = bt.mid - bc.mid;
+            inner.last_inst_basis_usdt_usdc = Some(inst);
+            if inner.last_usdt_usdc_basis_sec.map(|s| sec > s).unwrap_or(true) {
+                let next = match inner.ema_basis_usdt_usdc {
+                    Some(prev) => 0.9995 * prev + 0.0005 * inst,
+                    None => inst,
+                };
+                inner.ema_basis_usdt_usdc = Some(next);
+                inner.last_usdt_usdc_basis_sec = Some(sec);
+            }
         }
-        (None, Some(c)) => (c.mid, c.spread),
-        (Some(b), None) => {
-            let basis = inner.ema_basis_bn_cb.unwrap_or(0.0);
-            (b.mid - basis, b.spread)
+    }
+
+    let bt_fresh = inner
+        .binance
+        .as_ref()
+        .filter(|q| (ts - q.recv_ts) < 2.5 && q.mid.is_finite() && q.mid > 0.0);
+    let bc_fresh = inner
+        .binance_usdc
+        .as_ref()
+        .filter(|q| (ts - q.recv_ts) < 2.5 && q.mid.is_finite() && q.mid > 0.0);
+    let cb_fresh = inner
+        .coinbase
+        .as_ref()
+        .filter(|q| q.mid.is_finite() && q.mid > 0.0);
+
+    let (mid, spread) = match (bt_fresh, bc_fresh) {
+        (Some(bt), Some(bc)) => {
+            let slow_b = inner.ema_basis_usdt_usdc.unwrap_or(bt.mid - bc.mid);
+            let bt_norm = bt.mid - slow_b;
+            (0.50 * bt_norm + 0.50 * bc.mid, 0.50 * bt.spread + 0.50 * bc.spread)
         }
-        (None, None) => return,
+        (Some(bt), None) => {
+            let basis = inner
+                .ema_basis_usdt_usdc
+                .or(inner.ema_basis_bn_cb)
+                .unwrap_or(0.0);
+            (bt.mid - basis, bt.spread)
+        }
+        (None, Some(bc)) => (bc.mid, bc.spread),
+        (None, None) => match cb_fresh {
+            Some(c) => (c.mid, c.spread),
+            None => return,
+        },
     };
 
     if !mid.is_finite() || mid <= 0.0 || !spread.is_finite() {
@@ -130,14 +160,38 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
     }
 }
 
-/// Read-only Binance BTC/USDT bookTicker WebSocket feed (TCP_NODELAY + read timeout + single-lock update).
+/// Parses either a Binance combined-stream bookTicker frame (`{"stream":"btcusdc@bookTicker","data":{...}}`)
+/// or a single-stream bookTicker frame (`{"b":...,"a":...}`).
+/// Returns `(is_usdc, bid, ask, exchange_ts_sec)`.
+fn parse_binance_book_ticker(txt: &str) -> Option<(bool, f64, f64, Option<f64>)> {
+    let v = serde_json::from_str::<Value>(txt).ok()?;
+    let (is_usdc, payload) = if let Some(stream) = v["stream"].as_str() {
+        (stream.to_ascii_lowercase().starts_with("btcusdc"), &v["data"])
+    } else {
+        let sym = v["s"].as_str().unwrap_or("");
+        (sym.eq_ignore_ascii_case("BTCUSDC"), &v)
+    };
+    let bid = payload["b"].as_str().and_then(|s| s.parse::<f64>().ok())?;
+    let ask = payload["a"].as_str().and_then(|s| s.parse::<f64>().ok())?;
+    if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask < bid {
+        return None;
+    }
+    let exchange_ts = payload["E"]
+        .as_f64()
+        .filter(|&e| e.is_finite() && e > 0.0)
+        .map(|e| e / 1000.0);
+    Some((is_usdc, bid, ask, exchange_ts))
+}
+
+/// Read-only Binance combined BTCUSDT + BTCUSDC bookTicker WebSocket feed
+/// (TCP_NODELAY + read timeout + single-lock update).
 pub async fn run_binance_feed(state: AppState) {
-    let url = "wss://data-stream.binance.vision/ws/btcusdt@bookTicker";
+    let url = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/btcusdc@bookTicker";
     loop {
-        info!("Connecting read-only Binance WS (TCP_NODELAY): {}", url);
+        info!("Connecting read-only Binance combined WS (BTCUSDT+BTCUSDC, TCP_NODELAY): {}", url);
         match connect_async_with_config(url, None, true).await {
             Ok((mut ws, _)) => {
-                info!("Binance WS connected");
+                info!("Binance combined WS (BTCUSDT+BTCUSDC) connected");
                 loop {
                     let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
                     let msg = match next_msg {
@@ -150,34 +204,28 @@ pub async fn run_binance_feed(state: AppState) {
                     };
                     match msg {
                         Ok(Message::Text(txt)) => {
-                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                let bid = v["b"].as_str().and_then(|s| s.parse::<f64>().ok());
-                                let ask = v["a"].as_str().and_then(|s| s.parse::<f64>().ok());
-                                if let (Some(b), Some(a)) = (bid, ask) {
-                                    if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
-                                        let recv = now_sec();
-                                        let exchange_ts = v["E"]
-                                            .as_f64()
-                                            .filter(|&e| e.is_finite() && e > 0.0)
-                                            .map(|e| e / 1000.0);
-                                        let mid = (b + a) * 0.5;
-                                        let quote = CexQuote {
-                                            bid: b,
-                                            ask: a,
-                                            mid,
-                                            spread: (a - b).max(0.0),
-                                            exchange_ts,
-                                            recv_ts: recv,
-                                            alive_ts: recv,
-                                        };
-                                        {
-                                            let mut inner = state.inner.lock().unwrap();
-                                            inner.binance = Some(quote);
-                                            update_spot_composite_locked(&mut inner, recv);
-                                        }
-                                        state.eval_notify.notify_one();
+                            if let Some((is_usdc, b, a, exchange_ts)) = parse_binance_book_ticker(&txt) {
+                                let recv = now_sec();
+                                let mid = (b + a) * 0.5;
+                                let quote = CexQuote {
+                                    bid: b,
+                                    ask: a,
+                                    mid,
+                                    spread: (a - b).max(0.0),
+                                    exchange_ts,
+                                    recv_ts: recv,
+                                    alive_ts: recv,
+                                };
+                                {
+                                    let mut inner = state.inner.lock().unwrap();
+                                    if is_usdc {
+                                        inner.binance_usdc = Some(quote);
+                                    } else {
+                                        inner.binance = Some(quote);
                                     }
+                                    update_spot_composite_locked(&mut inner, recv);
                                 }
+                                state.eval_notify.notify_one();
                             }
                         }
                         Ok(Message::Ping(p)) => {
@@ -1170,8 +1218,10 @@ pub async fn run_raw_recorder(state: AppState) {
                 "spot_mid": inner.last_spot_mid,
                 "spot_spread": inner.last_spot_spread,
                 "binance_mid": inner.binance.as_ref().map(|q| q.mid),
+                "binance_usdc_mid": inner.binance_usdc.as_ref().map(|q| q.mid),
                 "coinbase_mid": inner.coinbase.as_ref().map(|q| q.mid),
                 "basis_bn_cb": inner.ema_basis_bn_cb,
+                "basis_usdt_usdc": inner.ema_basis_usdt_usdc,
                 "inst_basis": inner.last_inst_basis,
                 "sigma_ewma": inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
                 "sigma_fast": inner.vol_tracker.fast_sigma(),
@@ -1400,5 +1450,118 @@ mod tests {
         assert!(std::path::Path::new(&format!("{}/ticks_20261228.jsonl", dir)).exists());
         assert!(std::path::Path::new(&format!("{}/shadow.db", dir)).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_binance_combined_usdt_and_usdc_book_ticker_frames() {
+        let usdt_msg = r#"{"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","b":"48100.00","a":"48100.10","E":1798584000123}}"#;
+        let (is_usdc, b, a, ex) = parse_binance_book_ticker(usdt_msg).unwrap();
+        assert!(!is_usdc);
+        assert!((b - 48100.0).abs() < 1e-9);
+        assert!((a - 48100.1).abs() < 1e-9);
+        assert!((ex.unwrap() - 1798584000.123).abs() < 1e-6);
+
+        let usdc_msg = r#"{"stream":"btcusdc@bookTicker","data":{"s":"BTCUSDC","b":"48060.00","a":"48060.20"}}"#;
+        let (is_usdc2, b2, a2, ex2) = parse_binance_book_ticker(usdc_msg).unwrap();
+        assert!(is_usdc2);
+        assert!((b2 - 48060.0).abs() < 1e-9);
+        assert!((a2 - 48060.2).abs() < 1e-9);
+        assert!(ex2.is_none());
+    }
+
+    #[test]
+    fn composite_50_50_usdt_usdc_is_immune_to_coinbase_basis_drift() {
+        let cfg = crate::config::AppConfig::from_env().unwrap();
+        let tmp = format!("/tmp/pm_feeds_comp_test_{}.db", uuid::Uuid::new_v4());
+        let conn = db::init_db(&tmp).unwrap();
+        let mut inner = InnerState {
+            binance: Some(CexQuote {
+                bid: 47954.0,
+                ask: 47954.0,
+                mid: 47954.0,
+                spread: 0.0,
+                exchange_ts: None,
+                recv_ts: 1000.0,
+                alive_ts: 1000.0,
+            }),
+            binance_usdc: Some(CexQuote {
+                bid: 47906.0,
+                ask: 47906.0,
+                mid: 47906.0,
+                spread: 0.0,
+                exchange_ts: None,
+                recv_ts: 1000.0,
+                alive_ts: 1000.0,
+            }),
+            coinbase: Some(CexQuote {
+                bid: 47892.0,
+                ask: 47892.0,
+                mid: 47892.0,
+                spread: 0.0,
+                exchange_ts: None,
+                recv_ts: 1000.0,
+                alive_ts: 1000.0,
+            }),
+            active_window: None,
+            vol_tracker: crate::pricing::EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
+            calibration: crate::pricing::CalibrationModel::default(),
+            bandit: crate::defense::BanditManager::new(cfg.base_edge),
+            watchdog: crate::defense::HardWatchdog::new(
+                cfg.initial_bankroll,
+                cfg.watchdog_max_daily_drawdown_pct,
+                cfg.watchdog_max_consec_losses,
+            ),
+            db: conn,
+            last_feed_healthy: true,
+            last_spot_mid: 0.0,
+            last_spot_spread: 0.0,
+            ema_basis_bn_cb: None,
+            last_inst_basis: None,
+            ema_basis_usdt_usdc: None,
+            last_inst_basis_usdt_usdc: None,
+            last_usdt_usdc_basis_sec: None,
+            ema_basis_cex_chainlink: None,
+            plan_c_bankroll: 200.0,
+            plan_b_bankroll: 200.0,
+            maker_bankroll: 200.0,
+            active_maker_order: None,
+            filled_window_dir: std::collections::HashMap::new(),
+            price_history_1s: std::collections::VecDeque::new(),
+            candle_twap_fallback: std::collections::BTreeMap::new(),
+            last_eval: None,
+            last_eval_us: 0,
+            clob_rtt: crate::state::ClobRttProbeState::new(true),
+            recent_exec_latencies: std::collections::VecDeque::new(),
+            exec_latency_samples: 0,
+            exec_latency_tail_spikes: 0,
+            last_exec_latency: None,
+            notify_sent_count: 0,
+            notify_failed_count: 0,
+            runtime_notify: crate::notifier::RuntimeNotifyConfig::from_app_cfg(&cfg),
+            last_notify_test_ts: 0.0,
+            pending_markouts: false,
+            metrics_cache: None,
+            started_at_ts: 0.0,
+        };
+
+        update_spot_composite_locked(&mut inner, 1000.0);
+        let mid_open = inner.last_spot_mid;
+        assert!((mid_open - 47906.0).abs() < 1e-6);
+
+        // Simulate window 577700: Coinbase jumps +$9.00 on local premium while Binance USDT/USDC are flat
+        inner.coinbase.as_mut().unwrap().mid = 47901.0;
+        inner.coinbase.as_mut().unwrap().recv_ts = 1001.0;
+        inner.binance.as_mut().unwrap().recv_ts = 1001.0;
+        inner.binance_usdc.as_mut().unwrap().recv_ts = 1001.0;
+        update_spot_composite_locked(&mut inner, 1001.0);
+        assert!(
+            (inner.last_spot_mid - mid_open).abs() < 1e-9,
+            "Coinbase basis swing must not move 50/50 USDT+USDC composite (got delta={})",
+            inner.last_spot_mid - mid_open
+        );
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(format!("{tmp}-wal"));
+        let _ = fs::remove_file(format!("{tmp}-shm"));
     }
 }

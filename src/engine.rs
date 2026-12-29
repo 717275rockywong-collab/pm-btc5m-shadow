@@ -10,7 +10,9 @@ use crate::simulator::{
     sample_execution_latency, walk_asks_for_fill_guarded, BookLevel, ExecutionLatencyBreakdown,
     FillOutcome, OrderAction,
 };
-use crate::state::{ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder};
+use crate::state::{
+    ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder, CHAINLINK_TWAP_LAG_SECS,
+};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -258,6 +260,7 @@ fn execute_virtual_fill_locked(
     // at best_ask_at_sig so an upward ask spike cannot inflate p_true to rubber-stamp a chase.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
         let rem_s = (close_ts - fill_ts).max(0.5);
+        let eff_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
         let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
         let drift = inner.basis_drift_usd();
@@ -266,7 +269,7 @@ fn execute_virtual_fill_locked(
             sig.strike_k,
             tw_now,
             sigma_now,
-            rem_s,
+            eff_rem_s,
             cfg.oracle_noise_usd,
             cfg.oracle_noise_bps,
             drift,
@@ -1118,18 +1121,20 @@ fn step_maker_shadow_locked(
                         ctx.spot_mid - ord.spot_s_at_sig
                     };
                     let ts_sec = ctx.ts.floor() as i64;
+                    let adv_3s = inner.recent_adverse_spot_move(ord.direction, ts_sec, 3, ctx.spot_mid);
                     let adv_5s = inner.recent_adverse_spot_move(ord.direction, ts_sec, 5, ctx.spot_mid);
                     let spot_cancel_thresh = (ord.sigma_ewma
                         * ctx.spot_mid.max(1.0)
                         * 3.0_f64.sqrt()
-                        * 1.2)
-                        .max(ctx.spot_mid.max(1.0) * 0.00010);
+                        * 0.85)
+                        .max(ctx.spot_mid.max(1.0) * 0.00008);
                     let must_cancel = ctx.time_remaining_s <= 15.0
                         || !ctx.gates_ok
-                        || side_q.p_true < ord.limit_price + 0.025
-                        || ask_drop > (cfg.max_ask_drop_2s * 0.75).min(0.03)
+                        || side_q.p_true < ord.limit_price + 0.035
+                        || ask_drop > (cfg.max_ask_drop_2s * 0.50).min(0.02)
                         || adverse_spot_move > spot_cancel_thresh
-                        || adv_5s > spot_cancel_thresh;
+                        || adv_3s > spot_cancel_thresh
+                        || adv_5s > spot_cancel_thresh * 1.15;
                     if must_cancel {
                         let cancel_bd = sample_execution_latency(
                             cfg,
@@ -1346,13 +1351,14 @@ fn evaluate_once(
             None
         };
 
-        // Exact v6 same-coordinate Student-t TWAP60 fair probability
+        // Exact same-coordinate Student-t TWAP60 fair probability aligned to +5s Chainlink lag
+        let eff_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_scaled(
             spot_mid,
             strike_k,
             tw_so_far_raw,
             sigma,
-            time_remaining_s,
+            eff_time_remaining_s,
             cfg.oracle_noise_usd,
             cfg.oracle_noise_bps,
             basis_drift,
@@ -1857,6 +1863,7 @@ mod tests {
         let conn = db::init_db(&tmp).unwrap();
         let mut inner = InnerState {
             binance: None,
+            binance_usdc: None,
             coinbase: None,
             active_window: Some(ActiveWindow {
                 window_id: "btc-updown-5m-test".to_string(),
@@ -1884,6 +1891,9 @@ mod tests {
             last_spot_spread: 0.1,
             ema_basis_bn_cb: Some(40.0),
             last_inst_basis: Some(40.0),
+            ema_basis_usdt_usdc: Some(35.0),
+            last_inst_basis_usdt_usdc: Some(35.0),
+            last_usdt_usdc_basis_sec: Some(1240),
             ema_basis_cex_chainlink: Some(0.0),
             plan_c_bankroll: 200.0,
             plan_b_bankroll: 200.0,
@@ -2008,6 +2018,10 @@ mod tests {
         assert!((e_pre - cfg.pre_twap_min_edge).abs() < 1e-12);
         assert!(e_pre > e_twap + 0.01);
         assert_eq!(cfg.student_t_scale_mode, "iqr");
-        assert!(cfg.maker_price_min >= 0.68);
+        assert!(cfg.window_max_secs <= 60.0);
+        assert!(cfg.oracle_noise_bps <= 0.6);
+        assert!(cfg.maker_max_secs <= 40.0);
+        assert!(cfg.maker_price_min >= 0.72);
+        assert!(cfg.maker_min_p_true >= 0.76);
     }
 }
