@@ -57,6 +57,46 @@ pub fn is_healthy_two_sided_book(mid: Option<f64>, spread: Option<f64>) -> bool 
     )
 }
 
+/// Volatility-scaled pre-entry CEX spot reversal guard: blocks catching falling knives when
+/// BTC spot just moved sharply against `dir` over the last 5s or 15s right before entry.
+pub fn cex_reversal_breach(
+    adverse_5s: f64,
+    adverse_15s: f64,
+    spot: f64,
+    sigma: f64,
+) -> Option<(&'static str, f64, f64)> {
+    let s = spot.max(1.0);
+    let sig = sigma.max(1e-7);
+    let lim_5s = (1.15 * sig * s * 5.0_f64.sqrt()).max(s * 0.00012);
+    if adverse_5s > lim_5s {
+        return Some(("5s", adverse_5s, lim_5s));
+    }
+    let lim_15s = (1.25 * sig * s * 15.0_f64.sqrt()).max(s * 0.00022);
+    if adverse_15s > lim_15s {
+        return Some(("15s", adverse_15s, lim_15s));
+    }
+    None
+}
+
+/// Time- and price-tiered minimum net EV threshold:
+/// - Inside closing TWAP60 lock-in (`T <= 60s`): uses `base_edge` (e.g. 2.0%)
+/// - Before TWAP60 begins (`T > 60s`): requires stricter `pre_twap_min_edge` (e.g. 3.5%) so
+///   marginal pre-TWAP noise never locks out the genuine 16-60s lock-in window.
+pub fn effective_min_edge_for_signal(best_ask: f64, time_remaining_s: f64, cfg: &AppConfig) -> f64 {
+    let roi_min_edge = best_ask * cfg.min_roi_pct;
+    let time_base = if time_remaining_s > 60.0 {
+        cfg.pre_twap_min_edge
+    } else {
+        cfg.base_edge
+    };
+    let price_base = if best_ask < 0.65 {
+        cfg.value_min_edge
+    } else {
+        time_base
+    };
+    price_base.max(time_base).max(roi_min_edge)
+}
+
 fn book_mid_and_spread(bids: &[BookLevel], asks: &[BookLevel]) -> (Option<f64>, Option<f64>) {
     match (bids.first(), asks.first()) {
         (Some(b), Some(a)) if a.price >= b.price => {
@@ -1077,6 +1117,8 @@ fn step_maker_shadow_locked(
                     } else {
                         ctx.spot_mid - ord.spot_s_at_sig
                     };
+                    let ts_sec = ctx.ts.floor() as i64;
+                    let adv_5s = inner.recent_adverse_spot_move(ord.direction, ts_sec, 5, ctx.spot_mid);
                     let spot_cancel_thresh = (ord.sigma_ewma
                         * ctx.spot_mid.max(1.0)
                         * 3.0_f64.sqrt()
@@ -1086,7 +1128,8 @@ fn step_maker_shadow_locked(
                         || !ctx.gates_ok
                         || side_q.p_true < ord.limit_price + 0.025
                         || ask_drop > (cfg.max_ask_drop_2s * 0.75).min(0.03)
-                        || adverse_spot_move > spot_cancel_thresh;
+                        || adverse_spot_move > spot_cancel_thresh
+                        || adv_5s > spot_cancel_thresh;
                     if must_cancel {
                         let cancel_bd = sample_execution_latency(
                             cfg,
@@ -1104,8 +1147,7 @@ fn step_maker_shadow_locked(
     }
 
     // 2. Place a new resting Post-Only Maker bid only in final maker_max_secs (<=50s),
-    // with deep discount (>=5.5c) and strong favorite confidence (>=68%) to prevent one-sided
-    // fill-through adverse selection.
+    // with honest unbiased discount and $0.68-$0.78 floor/cap to prevent coin-flip fill-throughs.
     if inner.active_maker_order.is_some()
         || !ctx.in_window
         || !ctx.gates_ok
@@ -1126,6 +1168,7 @@ fn step_maker_shadow_locked(
         return;
     }
 
+    let ts_sec = ctx.ts.floor() as i64;
     for side in [&ctx.up, &ctx.dn] {
         let (Some(best_bid), Some(best_ask)) = (side.best_bid, side.best_ask) else {
             continue;
@@ -1145,6 +1188,11 @@ fn step_maker_shadow_locked(
         if drop_2s > (cfg.max_ask_drop_2s * 0.75).min(0.03) {
             continue;
         }
+        let adv_5s = inner.recent_adverse_spot_move(side.dir, ts_sec, 5, ctx.spot_mid);
+        let adv_15s = inner.recent_adverse_spot_move(side.dir, ts_sec, 15, ctx.spot_mid);
+        if cex_reversal_breach(adv_5s, adv_15s, ctx.spot_mid, ctx.sigma).is_some() {
+            continue;
+        }
         if !is_healthy_two_sided_book(side.mid, side.spread) {
             continue;
         }
@@ -1156,8 +1204,9 @@ fn step_maker_shadow_locked(
         // Strict Post-Only bid: tick-aligned floor at min(best_bid, p_true - maker_min_margin)
         let raw_bid = (side.p_true - cfg.maker_min_margin).min(best_bid);
         let limit_price = (raw_bid * 100.0).floor() / 100.0;
+        let maker_floor_px = cfg.maker_price_min.max(cfg.price_min);
         let maker_cap_px = cfg.maker_price_max.min(cfg.price_max);
-        if limit_price < cfg.price_min
+        if limit_price < maker_floor_px
             || limit_price > maker_cap_px
             || limit_price >= best_ask - 1e-6
         {
@@ -1438,6 +1487,20 @@ fn evaluate_once(
                         continue;
                     }
 
+                    // Anti-falling-knife #1b: reject entries when BTC spot just reversed sharply against dir (5s / 15s)
+                    let ts_sec = ts.floor() as i64;
+                    let adv_5s = inner.recent_adverse_spot_move(dir, ts_sec, 5, spot_mid);
+                    let adv_15s = inner.recent_adverse_spot_move(dir, ts_sec, 15, spot_mid);
+                    if let Some((win_lbl, mv, lim)) =
+                        cex_reversal_breach(adv_5s, adv_15s, spot_mid, sigma)
+                    {
+                        status_reason = format!(
+                            "{}_CEX_REVERSAL_{}_SKIP (-${:.1} > ${:.1})",
+                            dir, win_lbl, mv, lim
+                        );
+                        continue;
+                    }
+
                     // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books so
                     // market-prior shrinkage and divergence guards are never bypassed (fixes 1798346700).
                     if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
@@ -1467,14 +1530,8 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // Edge-to-risk ROI gate + tiered minimum edge (higher edge required both < $0.65 and >= $0.80)
-                    let roi_min_edge = best_ask * cfg.min_roi_pct;
-                    let band_base_edge = (if best_ask < 0.65 {
-                        cfg.value_min_edge
-                    } else {
-                        cfg.base_edge
-                    })
-                    .max(roi_min_edge);
+                    // Time- and price-tiered honest edge: 2.0% in TWAP60 lock-in (T<=60s), 3.5% in pre-TWAP (60-75s)
+                    let band_base_edge = effective_min_edge_for_signal(best_ask, time_remaining_s, cfg);
 
                     let fee = dynamic_taker_fee(best_ask);
                     let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
@@ -1926,5 +1983,31 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{tmp}-wal"));
         let _ = std::fs::remove_file(format!("{tmp}-shm"));
+    }
+
+    #[test]
+    fn cex_reversal_guard_blocks_5s_and_15s_falling_knives_but_passes_steady_moves() {
+        let spot = 48900.0;
+        let sigma = 0.00006; // realistic 60s sigma on BTC
+        // Normal tiny pullback (-$3 over 5s, -$5 over 15s) -> passes cleanly
+        assert!(cex_reversal_breach(3.0, 5.0, spot, sigma).is_none());
+        // Sharp 5s crash like window 537200 (-$15.8) or 516500 (-$8.2) -> blocked on 5s guard
+        let b5 = cex_reversal_breach(8.2, 11.8, spot, sigma).expect("expected 5s breach");
+        assert_eq!(b5.0, "5s");
+        // Sustained 15s reversal (-$4 over 5s, -$16 over 15s) -> blocked on 15s guard
+        let b15 = cex_reversal_breach(4.0, 16.0, spot, sigma).expect("expected 15s breach");
+        assert_eq!(b15.0, "15s");
+    }
+
+    #[test]
+    fn tiered_edge_prioritizes_twap60_lockin_over_pre_twap_noise() {
+        let cfg = AppConfig::from_env().unwrap();
+        let e_twap = effective_min_edge_for_signal(0.75, 45.0, &cfg);
+        let e_pre = effective_min_edge_for_signal(0.75, 70.0, &cfg);
+        assert!((e_twap - cfg.base_edge).abs() < 1e-12);
+        assert!((e_pre - cfg.pre_twap_min_edge).abs() < 1e-12);
+        assert!(e_pre > e_twap + 0.01);
+        assert_eq!(cfg.student_t_scale_mode, "iqr");
+        assert!(cfg.maker_price_min >= 0.68);
     }
 }

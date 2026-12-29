@@ -26,6 +26,7 @@ pub struct AppConfig {
     pub oracle_noise_bps: f64,            // Single-endpoint drift bps when official priceToBeat is locked
     pub oracle_noise_bps_unanchored: f64, // Fallback bps before official priceToBeat arrives
     pub base_edge: f64,
+    pub pre_twap_min_edge: f64,           // Stricter edge when T > 60s (before closing TWAP60 starts)
     pub value_min_edge: f64,              // Higher required edge in mid-price band (< $0.65)
     pub min_roi_pct: f64,                 // Minimum edge-to-cost ROI = EV / best_ask
     pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.30, 1.0]
@@ -48,6 +49,7 @@ pub struct AppConfig {
     pub maker_min_margin: f64,            // Minimum passive discount below p_true to quote a Maker bid
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
     pub maker_min_p_true: f64,            // Minimum favorite confidence required for one-sided Maker bids
+    pub maker_price_min: f64,             // Min passive bid price (blocks $0.65 coin-flip fill-throughs)
     pub maker_price_max: f64,             // Max passive bid price (blocks 13:1 negative-skew $0.90+ bids)
     pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20 on BTC 5m)
 
@@ -127,14 +129,14 @@ impl AppConfig {
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
-            // Clean v6 core: proven Late-Window [16, 90]s (T <= 15s hard no-entry preserved)
+            // Late-Window [16, 75]s: trims the noisiest 75-90s pre-TWAP zone while preserving 16-60s TWAP60 lock-in
             window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 90.0),
-            // Verified high-edge favorite band [$0.65, $0.85] — cuts <$0.65 oracle-noise coin-flip bleed & >$0.85 negative skew
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 75.0),
+            // Verified high-edge favorite band [$0.65, $0.85]
             price_min: env_parse("PRICE_MIN", 0.65),
             price_max: env_parse("PRICE_MAX", 0.85),
 
-            // Clean v6 core pricing: same-coord CEX TWAP60 + short-term sigma + variance-matched Student-t df=5.0
+            // Unbiased multi-horizon 1s/15s/60s sigma + IQR-matched Student-t df=5.0 (eliminates 0.66x Epps & +3.5% Var-t inflation)
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000035),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
@@ -142,18 +144,21 @@ impl AppConfig {
                 .ok()
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "variance" || s == "iqr")
-                .unwrap_or_else(|| "variance".to_string()),
+                .unwrap_or_else(|| "iqr".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // v6 proven oracle cushions ($4.5 / 2.0 bps)
+            // Proven oracle cushions ($4.5 / 2.0 bps)
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 4.5),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 2.0),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 2.0),
-            base_edge: env_parse("BASE_EDGE", 0.03),
+            // Time-tiered honest edge: 2.0% net EV inside T<=60s TWAP60 lock-in; 3.5% in pre-TWAP (60s, 75s]
+            base_edge: env_parse("BASE_EDGE", 0.020),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.035),
             value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            // v6 had no ROI gate (0.0 disables it)
+            // Disabled by default (tiered edge + unbiased sigma govern entry quality)
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.55),
-            // Anti-falling-knife & relaxed anti-chase (+5c) microstructure guards
+            // Balanced 70/30 shrinkage for honest unbiased IQR-t + multi-horizon sigma
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.70),
+            // Anti-falling-knife & anti-chase (+5c) microstructure guards
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
@@ -173,11 +178,12 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.008),
 
-            // Conservative parallel Maker shadow quoting (capped <=$0.76 + 6.5c margin to cut Winner's Curse fill-throughs)
-            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.065),
+            // Hardened parallel Maker shadow quoting ($0.68-$0.78 floor/cap + 4.5c honest discount on unbiased p_true)
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.045),
             maker_max_secs: env_parse("MAKER_MAX_SECS", 50.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.68),
-            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.76),
+            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.68),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.78),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike
@@ -261,8 +267,11 @@ impl AppConfig {
         {
             bail!("ORACLE_NOISE_BPS_UNANCHORED must be in [ORACLE_NOISE_BPS, 20.0]");
         }
-        if !(0.02..=0.06).contains(&self.base_edge) {
-            bail!("BASE_EDGE must be in [0.02, 0.06]");
+        if !(0.015..=0.06).contains(&self.base_edge) {
+            bail!("BASE_EDGE must be in [0.015, 0.06]");
+        }
+        if !(self.base_edge..=0.12).contains(&self.pre_twap_min_edge) {
+            bail!("PRE_TWAP_MIN_EDGE must be in [BASE_EDGE, 0.12]");
         }
         if !(self.base_edge..=0.12).contains(&self.value_min_edge) {
             bail!("VALUE_MIN_EDGE must be in [BASE_EDGE, 0.12]");
@@ -317,6 +326,9 @@ impl AppConfig {
         }
         if !(0.50..=0.95).contains(&self.maker_min_p_true) {
             bail!("MAKER_MIN_P_TRUE must be in [0.50, 0.95]");
+        }
+        if self.maker_price_min < self.price_min || self.maker_price_min >= self.maker_price_max {
+            bail!("MAKER_PRICE_MIN must be in [PRICE_MIN, MAKER_PRICE_MAX)");
         }
         if self.maker_price_max < self.price_min || self.maker_price_max > self.price_max {
             bail!("MAKER_PRICE_MAX must be within [PRICE_MIN, PRICE_MAX]");

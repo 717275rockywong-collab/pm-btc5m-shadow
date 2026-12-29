@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-v6opt";
+pub const STRATEGY_VERSION: &str = "plan-c-v8-mhvol";
 /// v6-clean same-coordinate CEX TWAP60: [end_sec - 59, end_sec] (0s lag, exact v6 formula)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 0;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -354,6 +354,41 @@ impl InnerState {
         }
     }
 
+    /// Net adverse BTC spot move (USD >= 0) against `dir` over the last `lookback_secs`.
+    /// For "UP": `max(0, spot(t - lookback) - spot_now)`; for "DOWN": `max(0, spot_now - spot(t - lookback))`.
+    pub fn recent_adverse_spot_move(
+        &self,
+        dir: &str,
+        now_sec: i64,
+        lookback_secs: i64,
+        spot_now: f64,
+    ) -> f64 {
+        if spot_now <= 0.0 || lookback_secs <= 0 {
+            return 0.0;
+        }
+        let target = now_sec - lookback_secs;
+        let min_sec = target - 5;
+        let mut ref_px: Option<f64> = None;
+        for &(ts, px) in self.price_history_1s.iter().rev() {
+            if ts > target {
+                continue;
+            }
+            if ts < min_sec {
+                break;
+            }
+            ref_px = Some(px);
+            break;
+        }
+        let Some(past) = ref_px else {
+            return 0.0;
+        };
+        if dir == "UP" {
+            (past - spot_now).max(0.0)
+        } else {
+            (spot_now - past).max(0.0)
+        }
+    }
+
     /// Trailing 60s TWAP aligned to Chainlink's empirically verified 5s lag:
     /// average of [end_sec - 64, end_sec - 5] (reduces MAE vs official priceToBeat from $2.17 to $1.34).
     /// Returns `(twap_opt, is_exact)` where `is_exact` is true only when backed by >= 25 real 1s ticks.
@@ -546,8 +581,9 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v8-v6opt (epoch={}, same-coord v6 pricing [t-59..t] + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, base_edge={:.3}, alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker_px<={:.2}",
+                "Shadow engine v9-mhvol (epoch={}, multi-horizon 1s/15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]",
                 cfg.ledger_epoch,
+                cfg.student_t_scale_mode,
                 cfg.sign_latency_min_ms,
                 cfg.sign_latency_max_ms,
                 cfg.clob_rtt_probe_enabled,
@@ -563,11 +599,13 @@ impl AppState {
                 cfg.price_max,
                 cfg.high_price_max_secs,
                 cfg.base_edge,
+                cfg.pre_twap_min_edge,
                 cfg.market_prior_alpha,
                 cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
+                cfg.maker_price_min,
                 cfg.maker_price_max,
             ),
             None,
@@ -824,6 +862,14 @@ mod tests {
         assert_eq!(snap_live.probe.status, "LIVE");
         let snap_stale = inner.execution_latency_snapshot(1100.0);
         assert_eq!(snap_stale.probe.status, "FALLBACK");
+
+        // Pre-entry 5s / 15s CEX spot reversal detection
+        inner.record_price_1s(1001, 50000.0);
+        inner.record_price_1s(1005, 49985.0);
+        let adv_up_5s = inner.recent_adverse_spot_move("UP", 1005, 5, 49985.0);
+        let adv_dn_5s = inner.recent_adverse_spot_move("DOWN", 1005, 5, 49985.0);
+        assert!((adv_up_5s - 15.0).abs() < 1e-6, "expected $15 drop against UP, got {adv_up_5s}");
+        assert!(adv_dn_5s.abs() < 1e-6, "drop should be favorable (0 adverse) for DOWN, got {adv_dn_5s}");
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{tmp}-wal"));

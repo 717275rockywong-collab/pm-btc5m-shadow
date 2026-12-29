@@ -57,9 +57,12 @@ pub struct EwmaVolTracker {
     last_bar_price: Option<f64>,
     last_minute_bucket: Option<i64>,
     last_minute_price: Option<f64>,
-    ret_sq_1s: VecDeque<f64>, // rolling 600s (10m) of 1s log-return^2
-    var_1m: VecDeque<f64>,    // rolling 240 bars (4h) of 1m per-second variance
-    history: VecDeque<f64>,   // rolling short-term sigma history for quantile regime [0, 1]
+    prices_1s: VecDeque<(i64, f64)>, // rolling 660s (11m) of 1s prices for 15s/60s multi-horizon variance
+    ret_sq_1s: VecDeque<f64>,        // rolling 600s (10m) of 1s log-return^2
+    ret_sq_15s: VecDeque<f64>,       // rolling 600s (10m) of 15s overlapping log-return^2 / dt
+    ret_sq_60s: VecDeque<f64>,       // rolling 600s (10m) of 60s overlapping log-return^2 / dt
+    var_1m: VecDeque<f64>,           // rolling 240 bars (4h) of 1m per-second variance
+    history: VecDeque<f64>,          // rolling short-term sigma history for quantile regime [0, 1]
     max_history: usize,
     pub updates: usize,
 }
@@ -77,7 +80,10 @@ impl EwmaVolTracker {
             last_bar_price: None,
             last_minute_bucket: None,
             last_minute_price: None,
+            prices_1s: VecDeque::with_capacity(680),
             ret_sq_1s: VecDeque::with_capacity(600),
+            ret_sq_15s: VecDeque::with_capacity(600),
+            ret_sq_60s: VecDeque::with_capacity(600),
             var_1m: VecDeque::with_capacity(240),
             history: VecDeque::with_capacity(900),
             max_history: 900,
@@ -117,7 +123,7 @@ impl EwmaVolTracker {
             }
             self.history.push_back(sig);
         }
-        // Set initial EWMA & 10m realized proxy from last 10 minutes
+        // Set initial EWMA & 10m multi-horizon realized proxy from last 10 minutes (already 60s bars)
         let recent_start = vars_per_sec.len().saturating_sub(10);
         let recent = &vars_per_sec[recent_start..];
         let avg_recent = (recent.iter().sum::<f64>() / recent.len() as f64).max(floor_var);
@@ -128,12 +134,36 @@ impl EwmaVolTracker {
                 self.ret_sq_1s.pop_front();
             }
             self.ret_sq_1s.push_back(avg_recent);
+            if self.ret_sq_15s.len() >= 600 {
+                self.ret_sq_15s.pop_front();
+            }
+            self.ret_sq_15s.push_back(avg_recent);
+            if self.ret_sq_60s.len() >= 600 {
+                self.ret_sq_60s.pop_front();
+            }
+            self.ret_sq_60s.push_back(avg_recent);
         }
         self.updates = self.updates.max(recent.len());
     }
 
+    fn lookup_lagged_price(&self, target_sec: i64, max_staleness: i64) -> Option<(i64, f64)> {
+        let min_sec = target_sec - max_staleness;
+        for &(ts, px) in self.prices_1s.iter().rev() {
+            if ts > target_sec {
+                continue;
+            }
+            if ts < min_sec {
+                break;
+            }
+            return Some((ts, px));
+        }
+        None
+    }
+
     /// Updates once per 1-second bucket with basis-neutral USD composite spot price,
-    /// and updates the rolling 1-minute HAR-RV variance buffer on every minute rollover.
+    /// maintaining 1s, 15s, and 60s multi-horizon realized variance so Epps non-synchronous
+    /// composite smoothing (0.70/0.30 BN/CB lag) and 1s->60s micro-autocorrelation never
+    /// systematically underestimate true TWAP60 volatility.
     /// IMPORTANT: Never overwrite `last_bar_price` within the same second, otherwise
     /// only the tiny millisecond gap across the second boundary gets measured.
     pub fn update_1s(&mut self, price: f64, sec: i64) {
@@ -177,25 +207,74 @@ impl EwmaVolTracker {
             }
             self.ret_sq_1s.push_back(var_per_sec);
 
+            if let Some((t15, p15)) = self.lookup_lagged_price(sec - 15, 15) {
+                let dt15 = (sec - t15) as f64;
+                if dt15 >= 10.0 && p15 > 0.0 {
+                    let r15 = (price / p15).ln();
+                    if self.ret_sq_15s.len() >= 600 {
+                        self.ret_sq_15s.pop_front();
+                    }
+                    self.ret_sq_15s.push_back((r15 * r15) / dt15);
+                }
+            }
+
+            if let Some((t60, p60)) = self.lookup_lagged_price(sec - 60, 30) {
+                let dt60 = (sec - t60) as f64;
+                if dt60 >= 45.0 && p60 > 0.0 {
+                    let r60 = (price / p60).ln();
+                    if self.ret_sq_60s.len() >= 600 {
+                        self.ret_sq_60s.pop_front();
+                    }
+                    self.ret_sq_60s.push_back((r60 * r60) / dt60);
+                }
+            }
+
+            self.prices_1s.push_back((sec, price));
+            while let Some(&(oldest_s, _)) = self.prices_1s.front() {
+                if sec - oldest_s > 660 {
+                    self.prices_1s.pop_front();
+                } else {
+                    break;
+                }
+            }
+
             let sig = self.short_term_sigma();
             if self.history.len() >= self.max_history {
                 self.history.pop_front();
             }
             self.history.push_back(sig);
             self.updates += 1;
+        } else {
+            self.prices_1s.push_back((sec, price));
         }
         self.last_bar_sec = Some(sec);
         self.last_bar_price = Some(price);
     }
 
-    pub fn baseline_10m_sigma(&self) -> f64 {
-        let floor_var = self.sigma_min * self.sigma_min;
-        let realized_var = if self.ret_sq_1s.len() >= 20 {
+    /// Multi-horizon 10m realized variance per second: `max(v_1s, v_15s, v_60s)`.
+    /// Eliminates Epps 1s variance shrinkage from the 70/30 BN/CB composite (0.66x -> ~1.00x).
+    pub fn realized_10m_multi_horizon_var(&self) -> f64 {
+        let v1 = if self.ret_sq_1s.len() >= 20 {
             self.ret_sq_1s.iter().sum::<f64>() / self.ret_sq_1s.len() as f64
         } else {
             self.ewma_var
         };
-        realized_var.max(floor_var).sqrt()
+        let v15 = if self.ret_sq_15s.len() >= 15 {
+            self.ret_sq_15s.iter().sum::<f64>() / self.ret_sq_15s.len() as f64
+        } else {
+            0.0
+        };
+        let v60 = if self.ret_sq_60s.len() >= 15 {
+            self.ret_sq_60s.iter().sum::<f64>() / self.ret_sq_60s.len() as f64
+        } else {
+            0.0
+        };
+        v1.max(v15).max(v60)
+    }
+
+    pub fn baseline_10m_sigma(&self) -> f64 {
+        let floor_var = self.sigma_min * self.sigma_min;
+        self.realized_10m_multi_horizon_var().max(floor_var).sqrt()
     }
 
     pub fn baseline_60m_var(&self) -> Option<f64> {
@@ -220,31 +299,23 @@ impl EwmaVolTracker {
         self.fast_ewma_var.max(floor_var).sqrt()
     }
 
-    /// Short-term 10m+EWMA sigma used for regime quantile classification (`LOW`/`MID`/`HIGH`).
+    /// Multi-horizon 10m+EWMA sigma (Epps-corrected via 15s/60s variance floor).
     pub fn short_term_sigma(&self) -> f64 {
         let floor_var = self.sigma_min * self.sigma_min;
-        let realized_var = if self.ret_sq_1s.len() >= 20 {
-            self.ret_sq_1s.iter().sum::<f64>() / self.ret_sq_1s.len() as f64
-        } else {
-            self.ewma_var
-        };
-        let blended = 0.30 * self.ewma_var + 0.70 * realized_var;
+        let mh_var = self.realized_10m_multi_horizon_var();
+        let blended = (0.30 * self.ewma_var + 0.70 * mh_var).max(mh_var);
         blended.max(self.fast_ewma_var).max(floor_var).sqrt()
     }
 
     /// HAR-RV mean-reverting forecast sigma with asymmetric defensive floors:
-    /// Blends 35% short-term (10m/EWMA) + 45% 60m + 20% 4h variance so calm 10-minute
+    /// Blends 35% short-term (multi-horizon 10m) + 45% 60m + 20% 4h variance so calm 10-minute
     /// pockets (`LOW_MIDLATE`) are lifted toward 60m/4h realized vol, while `.max(short_var)`
     /// and `.max(fast_ewma_var)` ensure sleepy 60m/4h baselines NEVER drag sigma downward
     /// during active `MID`/`HIGH` breakouts.
     pub fn current_sigma(&self) -> f64 {
         let floor_var = self.sigma_min * self.sigma_min;
-        let realized_10m = if self.ret_sq_1s.len() >= 20 {
-            self.ret_sq_1s.iter().sum::<f64>() / self.ret_sq_1s.len() as f64
-        } else {
-            self.ewma_var
-        };
-        let short_var = 0.30 * self.ewma_var + 0.70 * realized_10m;
+        let mh_var = self.realized_10m_multi_horizon_var();
+        let short_var = (0.30 * self.ewma_var + 0.70 * mh_var).max(mh_var);
         let har_var = match (self.baseline_60m_var(), self.baseline_4h_var()) {
             (Some(v60), Some(v4h)) => 0.35 * short_var + 0.45 * v60 + 0.20 * v4h,
             (Some(v60), None) => 0.45 * short_var + 0.55 * v60,
@@ -846,5 +917,41 @@ mod tests {
         let expected_std_30 = (0.00006_f64.powi(2) * t_eff_30 + 0.0002_f64.powi(2)).sqrt();
         let expected_d2_30 = ((50012.0_f64 / 50000.0).ln() - 0.5 * 0.00006_f64.powi(2) * t_eff_30) / expected_std_30;
         assert!((d2_30 - expected_d2_30).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multi_horizon_vol_corrects_epps_composite_lag_and_autocorrelation() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000035);
+        // Simulate a 70/30 BN/CB lagged composite over 300s with realistic 15s-30s micro-trends
+        // (+$2/s for 15s, -$2/s for 15s) where 1s variance severely underestimates 15s/60s variance.
+        let mut bn_prices = Vec::with_capacity(301);
+        let mut px = 50000.0_f64;
+        bn_prices.push(px);
+        for t in 1..=300 {
+            let dir = if ((t - 1) / 15) % 2 == 0 { 1.0 } else { -1.0 };
+            px += dir * 2.0;
+            bn_prices.push(px);
+        }
+        for t in 0..=300 {
+            let bn = bn_prices[t];
+            let cb_lag = if t > 0 { bn_prices[t - 1] } else { bn };
+            let comp = 0.70 * bn + 0.30 * cb_lag;
+            vt.update_1s(comp, 10_000 + t as i64);
+        }
+
+        // Pure 1s variance of $2/s step on $50k is (2/50000)^2 = 1.6e-9 (sigma_1s ~ 4.0e-5),
+        // crushed further by 0.70/0.30 lag; true 15s trend move is $30 over 15s -> var/s = (30/50000)^2/15 = 2.4e-8 (sigma ~ 1.55e-4)
+        let v1 = vt.ret_sq_1s.iter().sum::<f64>() / vt.ret_sq_1s.len() as f64;
+        let mh = vt.realized_10m_multi_horizon_var();
+        let sig = vt.short_term_sigma();
+        assert!(
+            mh > v1 * 3.0,
+            "multi-horizon variance ({mh:.3e}) must exceed 1s variance ({v1:.3e}) by >3x under Epps/trend regime"
+        );
+        assert!(
+            sig > v1.sqrt() * 1.7,
+            "short_term_sigma ({sig:.6}) must capture 15s/60s volatility instead of 1s Epps floor ({:.6})",
+            v1.sqrt()
+        );
     }
 }
