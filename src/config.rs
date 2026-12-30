@@ -49,7 +49,7 @@ pub struct AppConfig {
     pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [< $0.70)
     pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [>= $0.80]
 
-    // Post-Only Maker Shadow Ledger parameters (v10: two-sided wide-spread Perp-guarded MM)
+    // Post-Only Maker Shadow Ledger parameters (v10.1: fixed-share, FV-guarded, two-sided wide-spread MM)
     pub maker_min_margin: f64,            // Minimum passive discount below p_true (one-sided legacy mode)
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
     pub maker_min_p_true: f64,            // Minimum confidence required for one-sided Maker bids
@@ -58,6 +58,9 @@ pub struct AppConfig {
     pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20)
     pub maker_min_spread: f64,            // Minimum L2 spread required to quote Maker (default $0.03)
     pub maker_two_sided: bool,            // true = inventory-balanced UP+DOWN complete-set MM
+    pub maker_lot_shares: f64,            // Fixed share size per Maker quote (prevents 5x low-price delta skew)
+    pub maker_min_fv_edge: f64,           // Require limit_price <= p_true - maker_min_fv_edge on two-sided quotes
+    pub maker_fill_cooldown_secs: f64,    // Minimum post-fill cooldown per window:direction to prevent bursts
 
     // Binance Futures Perp leading-indicator guard (ETHUSDT + BTCUSDT)
     pub perp_guard_enabled: bool,
@@ -197,7 +200,7 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.008),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.006),
 
-            // Two-sided wide-spread (>=3c) Perp-guarded Post-Only Maker shadow ledger
+            // Two-sided wide-spread (>=3c) fixed-share FV-guarded Perp-guarded Post-Only Maker shadow ledger
             maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
             maker_max_secs: env_parse("MAKER_MAX_SECS", 260.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.55),
@@ -206,6 +209,9 @@ impl AppConfig {
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
             maker_min_spread: env_parse("MAKER_MIN_SPREAD", 0.03),
             maker_two_sided: env_parse("MAKER_TWO_SIDED", true),
+            maker_lot_shares: env_parse("MAKER_LOT_SHARES", 3.0),
+            maker_min_fv_edge: env_parse("MAKER_MIN_FV_EDGE", 0.02),
+            maker_fill_cooldown_secs: env_parse("MAKER_FILL_COOLDOWN_SECS", 3.0),
 
             // Binance Futures Perp lead/cancel guard (empirically saved +0.54c to +1.26c/sh in 6/6 tests)
             perp_guard_enabled: env_parse("PERP_GUARD_ENABLED", true),
@@ -369,6 +375,15 @@ impl AppConfig {
         }
         if !(0.01..=0.10).contains(&self.maker_min_spread) {
             bail!("MAKER_MIN_SPREAD must be in [0.01, 0.10]");
+        }
+        if !(0.5..=100.0).contains(&self.maker_lot_shares) {
+            bail!("MAKER_LOT_SHARES must be in [0.5, 100.0]");
+        }
+        if !(0.0..=0.20).contains(&self.maker_min_fv_edge) {
+            bail!("MAKER_MIN_FV_EDGE must be in [0.0, 0.20]");
+        }
+        if !(0.0..=60.0).contains(&self.maker_fill_cooldown_secs) {
+            bail!("MAKER_FILL_COOLDOWN_SECS must be in [0.0, 60.0]");
         }
         if !(0.10..=10.0).contains(&self.perp_cancel_bps_asset) {
             bail!("PERP_CANCEL_BPS_ASSET must be in [0.10, 10.0]");

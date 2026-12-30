@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v10-perp (asset={} fee={:.2}% epoch={} READ-ONLY) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | div<={:.2} | perp_guard={} | maker_2s={} sp>={:.2} | port={}",
+        "Starting pm-btc5m-shadow v10.1-eqsh (asset={} fee={:.2}% epoch={} READ-ONLY) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | div<={:.2} | perp_guard={} | maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s | port={}",
         cfg.asset_upper(),
         cfg.taker_fee_rate * 100.0,
         cfg.ledger_epoch,
@@ -38,6 +38,9 @@ async fn main() -> Result<()> {
         cfg.perp_guard_enabled,
         cfg.maker_two_sided,
         cfg.maker_min_spread,
+        cfg.maker_lot_shares,
+        cfg.maker_min_fv_edge,
+        cfg.maker_fill_cooldown_secs,
         cfg.port
     );
 

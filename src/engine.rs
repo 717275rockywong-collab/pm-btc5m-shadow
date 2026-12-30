@@ -1058,11 +1058,16 @@ fn advance_two_sided_maker_slot(
         }
         // Strict fill-through queue model (even during in-flight cancel -> realistic cancel-race!)
         if maker_bid_filled_through(ord.limit_price, side_q.best_bid, side_q.best_ask) {
-            let shares = ord.target_notional_usd / ord.limit_price;
+            let shares = if ord.target_shares > 0.0 {
+                ord.target_shares
+            } else {
+                ord.target_notional_usd / ord.limit_price
+            };
+            let gross_notional = ord.limit_price * shares;
             let rebate_ps =
                 maker_rebate_per_share_with_rate(ord.limit_price, win_fee_rate, win_rebate_rate);
             let total_rebate = rebate_ps * shares;
-            let net_notional = (ord.target_notional_usd - total_rebate).max(0.01);
+            let net_notional = (gross_notional - total_rebate).max(0.01);
             let spread_est = side_q.spread.unwrap_or(cfg.maker_min_spread);
             let ev_after = spread_est * 0.5 + rebate_ps;
             let depth_json = serde_json::to_string(if slot_is_up {
@@ -1139,14 +1144,22 @@ fn advance_two_sided_maker_slot(
             let inv_entry = inner
                 .maker_window_inv
                 .entry(ord.window_id.clone())
-                .or_insert(0);
-            *inv_entry += if slot_is_up { 1 } else { -1 };
+                .or_insert(0.0);
+            *inv_entry += if slot_is_up { shares } else { -shares };
             let new_inv = *inv_entry;
+            last_attempt_ts.insert(
+                format!("maker2s:{}:{}", ord.window_id, ord.direction),
+                (ctx.ts, ctx.win.close_ts),
+            );
+            last_attempt_ts.insert(
+                format!("maker2s_fill:{}:{}", ord.window_id, ord.direction),
+                (ctx.ts, ctx.win.close_ts),
+            );
             inner.metrics_cache = None;
             let lb = &ord.latency_breakdown;
             info!(
-                "[MAKER 2S FILL] {} {} inv={} limit={:.2} shares={:.2} rebate=${:.4} sp={:.2} post={}ms (src={})",
-                ord.window_id, ord.direction, new_inv, ord.limit_price, shares, total_rebate, spread_est, ord.latency_ms, lb.rtt_source
+                "[MAKER 2S FILL] {} {} inv={:+.1}sh limit={:.2} shares={:.2} p_true={:.3} rebate=${:.4} sp={:.2} post={}ms (src={})",
+                ord.window_id, ord.direction, new_inv, ord.limit_price, shares, side_q.p_true, total_rebate, spread_est, ord.latency_ms, lb.rtt_source
             );
             return;
         }
@@ -1168,6 +1181,8 @@ fn advance_two_sided_maker_slot(
                 (0.0, 0.0)
             };
             let perp_bad = a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc;
+            let fv_cancel_edge = (cfg.maker_min_fv_edge * 0.25).max(0.005);
+            let fv_bad = cfg.maker_min_fv_edge > 0.0 && side_q.p_true < ord.limit_price + fv_cancel_edge;
             let bid_drifted = side_q
                 .best_bid
                 .map(|b| b > ord.limit_price + 0.025 || b < ord.limit_price - 0.005)
@@ -1175,6 +1190,7 @@ fn advance_two_sided_maker_slot(
             let must_cancel = ctx.time_remaining_s <= 25.0
                 || !ctx.gates_ok
                 || perp_bad
+                || fv_bad
                 || sp < cfg.maker_min_spread - 0.005
                 || bid_drifted;
             if must_cancel {
@@ -1192,14 +1208,21 @@ fn advance_two_sided_maker_slot(
         return;
     }
 
-    // Place a new resting Post-Only bid when wide spread (>= maker_min_spread) & Perp quiet
-    const MAX_NET_LOTS: i32 = 2;
+    // Place a new resting Post-Only bid when wide spread (>= maker_min_spread), Perp quiet & FV edge >= maker_min_fv_edge
     let in_maker_win = ctx.time_remaining_s > 25.0 && ctx.time_remaining_s <= cfg.maker_max_secs;
     if !in_maker_win || !ctx.gates_ok {
         return;
     }
-    let inv = *inner.maker_window_inv.get(&ctx.win.window_id).unwrap_or(&0);
-    if (slot_is_up && inv >= MAX_NET_LOTS) || (!slot_is_up && inv <= -MAX_NET_LOTS) {
+    // Uniform fixed-share lot across ALL prices [maker_price_min, maker_price_max] so low-price legs
+    // never accidentally accumulate 5x more shares than high-price legs (capped evenly by bankroll * 2%).
+    let max_shares_by_cap = (inner.maker_bankroll * 0.02) / cfg.maker_price_max.max(0.05);
+    let lot_shares = cfg.maker_lot_shares.min(max_shares_by_cap);
+    if lot_shares < 0.5 {
+        return;
+    }
+    let max_net_shares = lot_shares * 2.0 - 1e-6;
+    let inv = *inner.maker_window_inv.get(&ctx.win.window_id).unwrap_or(&0.0);
+    if (slot_is_up && inv >= max_net_shares) || (!slot_is_up && inv <= -max_net_shares) {
         return;
     }
     let (Some(best_bid), Some(best_ask), Some(mid), Some(sp)) =
@@ -1214,6 +1237,14 @@ fn advance_two_sided_maker_slot(
         return;
     }
     let dir_key = format!("maker2s:{}:{}", ctx.win.window_id, side_q.dir);
+    let fill_key = format!("maker2s_fill:{}:{}", ctx.win.window_id, side_q.dir);
+    let fill_cooled = last_attempt_ts
+        .get(&fill_key)
+        .map(|&(prev_ts, _)| (ctx.ts - prev_ts) >= cfg.maker_fill_cooldown_secs)
+        .unwrap_or(true);
+    if !fill_cooled {
+        return;
+    }
     let cooled = last_attempt_ts
         .get(&dir_key)
         .map(|&(prev_ts, _)| (ctx.ts - prev_ts) >= 0.5)
@@ -1227,14 +1258,22 @@ fn advance_two_sided_maker_slot(
             return;
         }
     }
-    // Inventory skew: lower bid by 1c per same-side lot held so opposite leg fills to lock complete set < $1.00
-    let same_inv = if slot_is_up { inv.max(0) } else { (-inv).max(0) };
-    let raw_px = best_bid - (same_inv as f64) * 0.01;
+    // Inventory skew in share-normalized lots: lower bid by 1c per same-side lot held so opposite leg locks complete set
+    let same_lots = if slot_is_up {
+        (inv / lot_shares).max(0.0)
+    } else {
+        (-inv / lot_shares).max(0.0)
+    };
+    let raw_px = best_bid - same_lots.round() * 0.01;
     let limit_price = (raw_px * 100.0).floor() / 100.0;
     if limit_price < cfg.maker_price_min
         || limit_price > cfg.maker_price_max
         || limit_price >= best_ask - 1e-6
     {
+        return;
+    }
+    // Fair-value adverse-selection guard: never rest bids above (p_true - maker_min_fv_edge)
+    if limit_price > side_q.p_true - cfg.maker_min_fv_edge + 1e-9 {
         return;
     }
     let (_, _, bucket_id) = classify_bucket(ctx.vol_q, ctx.time_remaining_s);
@@ -1251,8 +1290,7 @@ fn advance_two_sided_maker_slot(
         .map(|b| b.state.as_str().to_string())
         .unwrap_or_else(|| "ALLOW".to_string());
 
-    // Fixed conservative risk cap per lot (0.8% of maker_bankroll, matching Plan C $1.60 lot on $200)
-    let notional = (inner.maker_bankroll * cfg.max_exposure_pct.min(0.01)).max(0.50);
+    let notional = lot_shares * limit_price;
     let lat_bd = sample_execution_latency(
         cfg,
         OrderAction::NewOrder,
@@ -1282,8 +1320,9 @@ fn advance_two_sided_maker_slot(
             p_fair: side_q.p_fair,
             p_true: side_q.p_true,
             limit_price,
+            target_shares: lot_shares,
             target_notional_usd: notional,
-            kelly_fraction: cfg.max_exposure_pct.min(0.01),
+            kelly_fraction: notional / inner.maker_bankroll.max(1.0),
             w_k_at_sig: w_k,
             latency_ms: lat_ms,
             latency_breakdown: lat_bd,
@@ -1292,8 +1331,8 @@ fn advance_two_sided_maker_slot(
 }
 
 /// Manages the parallel read-only Post-Only Maker shadow ledger (`maker`):
-/// - v10 default (`maker_two_sided=true`): two-sided wide-spread (`>=3c`) inventory-balanced MM
-///   with Binance `ETHUSDT+BTCUSDT` Perp fast-cancel guard and strict fill-through queue model.
+/// - v10.1 default (`maker_two_sided=true`): two-sided wide-spread (`>=3c`) fixed-share FV-guarded MM
+///   with post-fill cooldown, Binance `ETHUSDT+BTCUSDT` Perp fast-cancel guard, and strict fill-through queue model.
 /// - Legacy fallback (`maker_two_sided=false`): one-sided confidence-discounted resting bid.
 fn step_maker_shadow_locked(
     inner: &mut InnerState,
@@ -1346,11 +1385,15 @@ fn step_maker_shadow_locked(
         } else {
             let side_q = if ord.direction == "UP" { &ctx.up } else { &ctx.dn };
             if maker_bid_filled_through(ord.limit_price, side_q.best_bid, side_q.best_ask) {
-                let shares = ord.target_notional_usd / ord.limit_price;
+                let shares = if ord.target_shares > 0.0 {
+                    ord.target_shares
+                } else {
+                    ord.target_notional_usd / ord.limit_price
+                };
                 let rebate_ps =
                     maker_rebate_per_share_with_rate(ord.limit_price, win_fee_rate, win_rebate_rate);
                 let total_rebate = rebate_ps * shares;
-                let net_notional = (ord.target_notional_usd - total_rebate).max(0.01);
+                let net_notional = (ord.limit_price * shares - total_rebate).max(0.01);
                 let ev_after = side_q.p_true - ord.limit_price + rebate_ps;
                 let depth_json = serde_json::to_string(if ord.direction == "UP" {
                     &ctx.win.up_bids
@@ -1925,7 +1968,7 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v10-perp (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_2s={} sp>={:.2}, Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator v10.1-eqsh (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
@@ -1933,6 +1976,9 @@ pub async fn run_shadow_orchestrator(state: AppState) {
         state.cfg.perp_guard_enabled,
         state.cfg.maker_two_sided,
         state.cfg.maker_min_spread,
+        state.cfg.maker_lot_shares,
+        state.cfg.maker_min_fv_edge,
+        state.cfg.maker_fill_cooldown_secs,
         state.cfg.window_min_secs,
         state.cfg.window_max_secs
     );
@@ -2263,8 +2309,8 @@ mod tests {
             gates_ok: true,
             up: MakerSideQuote {
                 dir: "UP",
-                p_fair: 0.50,
-                p_true: 0.50,
+                p_fair: 0.52,
+                p_true: 0.52,
                 best_bid: Some(0.49),
                 best_ask: Some(0.49 + sp),
                 mid: Some(0.49 + sp * 0.5),
@@ -2272,8 +2318,8 @@ mod tests {
             },
             dn: MakerSideQuote {
                 dir: "DOWN",
-                p_fair: 0.50,
-                p_true: 0.50,
+                p_fair: 0.52,
+                p_true: 0.52,
                 best_bid: Some(0.49),
                 best_ask: Some(0.49 + sp),
                 mid: Some(0.49 + sp * 0.5),
@@ -2298,6 +2344,99 @@ mod tests {
         step_maker_shadow_locked(&mut inner, &cfg, &ctx_cx, &mut attempts);
         assert!(inner.active_maker_up.as_ref().unwrap().cancel_effective_ts.is_some());
         assert!(inner.active_maker_dn.as_ref().unwrap().cancel_effective_ts.is_none());
+
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v10_1_maker_equal_shares_cooldown_and_fv_guard() {
+        let cfg = AppConfig::from_env().unwrap();
+        assert!((cfg.maker_lot_shares - 3.0).abs() < 1e-12);
+        assert!((cfg.maker_min_fv_edge - 0.02).abs() < 1e-12);
+        assert!((cfg.maker_fill_cooldown_secs - 3.0).abs() < 1e-12);
+
+        let dir = format!("/tmp/pm_v10_1_eqsh_test_{}", Uuid::new_v4());
+        let mut tcfg = cfg.clone();
+        tcfg.data_dir = dir.clone();
+        tcfg.calibration_file = format!("{dir}/calibration.json");
+        let (state, _rx) = AppState::new(tcfg).unwrap();
+        let mut inner = state.inner.lock().unwrap();
+
+        let win = ActiveWindow {
+            window_id: "eth-updown-5m-eqsh".to_string(),
+            open_ts: 900.0,
+            close_ts: 1200.0,
+            taker_fee_rate: 0.01,
+            maker_rebate_rate: 0.20,
+            strike_k: Some(1541.5),
+            strike_k_is_exact: true,
+            ..Default::default()
+        };
+        let mut attempts = HashMap::new();
+        let mk = |ts: f64, up_b: f64, up_pt: f64, dn_b: f64, dn_pt: f64| MakerStepCtx {
+            win: &win,
+            ts,
+            time_remaining_s: 180.0,
+            spot_mid: 1541.5,
+            spot_spread: 0.05,
+            strike_k: 1541.5,
+            sigma: 0.00005,
+            vol_q: 0.5,
+            d2: 0.0,
+            gates_ok: true,
+            up: MakerSideQuote {
+                dir: "UP",
+                p_fair: up_pt,
+                p_true: up_pt,
+                best_bid: Some(up_b),
+                best_ask: Some(up_b + 0.03),
+                mid: Some(up_b + 0.015),
+                spread: Some(0.03),
+            },
+            dn: MakerSideQuote {
+                dir: "DOWN",
+                p_fair: dn_pt,
+                p_true: dn_pt,
+                best_bid: Some(dn_b),
+                best_ask: Some(dn_b + 0.03),
+                mid: Some(dn_b + 0.015),
+                spread: Some(0.03),
+            },
+        };
+
+        // 1. Equal-share sizing: UP @ 0.82 and DN @ 0.16 both quote identical 3.0 shares
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(1020.0, 0.82, 0.85, 0.16, 0.19), &mut attempts);
+        let up_ord = inner.active_maker_up.as_ref().unwrap();
+        let dn_ord = inner.active_maker_dn.as_ref().unwrap();
+        assert!((up_ord.target_shares - 3.0).abs() < 1e-9);
+        assert!((dn_ord.target_shares - 3.0).abs() < 1e-9);
+        assert!((up_ord.target_notional_usd - 2.46).abs() < 1e-9);
+        assert!((dn_ord.target_notional_usd - 0.48).abs() < 1e-9);
+
+        // Fill both sides via strict fill-through -> net share inventory cancels back to 0.0!
+        let af = up_ord.active_from_ts.max(dn_ord.active_from_ts) + 0.05;
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af, 0.81, 0.85, 0.15, 0.19), &mut attempts);
+        assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
+        let inv_after = *inner.maker_window_inv.get("eth-updown-5m-eqsh").unwrap();
+        assert!(inv_after.abs() < 1e-9, "expected net 0.0 shares, got {inv_after}");
+
+        // 2. Post-fill cooldown blocks rapid re-quote at +1.5s, allows at +3.1s
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 1.5, 0.50, 0.54, 0.46, 0.50), &mut attempts);
+        assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
+
+        // 3. Fair-value cap refuses UP @ 0.50 when p_true=0.51 (1c < 2c), accepts DN @ 0.46 when p_true=0.485 (2.5c >= 2c)
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 3.1, 0.50, 0.51, 0.46, 0.485), &mut attempts);
+        assert!(inner.active_maker_up.is_none(), "expected UP refused with only 1c FV edge");
+        assert!(inner.active_maker_dn.is_some(), "expected DN quoted with 2.5c FV edge");
+
+        // Fair-value fast-cancel triggers when DN p_true drops below limit(0.46) + 0.005 = 0.465
+        let af_dn = inner.active_maker_dn.as_ref().unwrap().active_from_ts + 0.05;
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af_dn, 0.50, 0.51, 0.46, 0.462), &mut attempts);
+        assert!(
+            inner.active_maker_dn.as_ref().unwrap().cancel_effective_ts.is_some(),
+            "expected DN resting bid canceled when p_true fell below limit + 0.005"
+        );
 
         drop(inner);
         let _ = std::fs::remove_dir_all(&dir);

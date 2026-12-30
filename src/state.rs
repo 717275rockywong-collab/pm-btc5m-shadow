@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v10-perp";
+pub const STRATEGY_VERSION: &str = "plan-c-v10.1-eqsh";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -65,6 +65,7 @@ pub struct PendingMakerOrder {
     pub p_fair: f64,
     pub p_true: f64,
     pub limit_price: f64,
+    pub target_shares: f64,
     pub target_notional_usd: f64,
     pub kelly_fraction: f64,
     pub w_k_at_sig: f64,
@@ -259,8 +260,8 @@ pub struct InnerState {
     /// Two-sided wide-spread Post-Only Maker slots (v10 complete-set MM)
     pub active_maker_up: Option<PendingMakerOrder>,
     pub active_maker_dn: Option<PendingMakerOrder>,
-    /// Per-window net filled lots for two-sided Maker (+ = long UP, - = long DN)
-    pub maker_window_inv: HashMap<String, i32>,
+    /// Per-window net filled shares for two-sided Maker (+ = long UP, - = long DN)
+    pub maker_window_inv: HashMap<String, f64>,
     /// Rolling trailing 5s millisecond Binance Futures Perp mid-price history
     pub perp_asset_hist: VecDeque<(f64, f64)>,
     pub perp_btc_hist: VecDeque<(f64, f64)>,
