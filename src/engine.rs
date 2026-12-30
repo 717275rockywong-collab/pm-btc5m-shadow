@@ -1181,7 +1181,7 @@ fn advance_two_sided_maker_slot(
                 (0.0, 0.0)
             };
             let perp_bad = a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc;
-            let fv_cancel_edge = (cfg.maker_min_fv_edge * 0.25).max(0.005);
+            let fv_cancel_edge = (cfg.maker_min_fv_edge * 0.50).max(0.005);
             let fv_bad = cfg.maker_min_fv_edge > 0.0 && side_q.p_true < ord.limit_price + fv_cancel_edge;
             let bid_drifted = side_q
                 .best_bid
@@ -1968,7 +1968,7 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v10.1-eqsh (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator v10.2-fv4c (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
@@ -2309,8 +2309,8 @@ mod tests {
             gates_ok: true,
             up: MakerSideQuote {
                 dir: "UP",
-                p_fair: 0.52,
-                p_true: 0.52,
+                p_fair: 0.54,
+                p_true: 0.54,
                 best_bid: Some(0.49),
                 best_ask: Some(0.49 + sp),
                 mid: Some(0.49 + sp * 0.5),
@@ -2318,8 +2318,8 @@ mod tests {
             },
             dn: MakerSideQuote {
                 dir: "DOWN",
-                p_fair: 0.52,
-                p_true: 0.52,
+                p_fair: 0.54,
+                p_true: 0.54,
                 best_bid: Some(0.49),
                 best_ask: Some(0.49 + sp),
                 mid: Some(0.49 + sp * 0.5),
@@ -2353,7 +2353,7 @@ mod tests {
     fn v10_1_maker_equal_shares_cooldown_and_fv_guard() {
         let cfg = AppConfig::from_env().unwrap();
         assert!((cfg.maker_lot_shares - 3.0).abs() < 1e-12);
-        assert!((cfg.maker_min_fv_edge - 0.02).abs() < 1e-12);
+        assert!((cfg.maker_min_fv_edge - 0.04).abs() < 1e-12);
         assert!((cfg.maker_fill_cooldown_secs - 3.0).abs() < 1e-12);
 
         let dir = format!("/tmp/pm_v10_1_eqsh_test_{}", Uuid::new_v4());
@@ -2405,8 +2405,8 @@ mod tests {
             },
         };
 
-        // 1. Equal-share sizing: UP @ 0.82 and DN @ 0.16 both quote identical 3.0 shares
-        step_maker_shadow_locked(&mut inner, &cfg, &mk(1020.0, 0.82, 0.85, 0.16, 0.19), &mut attempts);
+        // 1. Equal-share sizing: UP @ 0.82 (fv=4c) and DN @ 0.16 (fv=4c) both quote identical 3.0 shares
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(1020.0, 0.82, 0.86, 0.16, 0.20), &mut attempts);
         let up_ord = inner.active_maker_up.as_ref().unwrap();
         let dn_ord = inner.active_maker_dn.as_ref().unwrap();
         assert!((up_ord.target_shares - 3.0).abs() < 1e-9);
@@ -2416,26 +2416,26 @@ mod tests {
 
         // Fill both sides via strict fill-through -> net share inventory cancels back to 0.0!
         let af = up_ord.active_from_ts.max(dn_ord.active_from_ts) + 0.05;
-        step_maker_shadow_locked(&mut inner, &cfg, &mk(af, 0.81, 0.85, 0.15, 0.19), &mut attempts);
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af, 0.81, 0.86, 0.15, 0.20), &mut attempts);
         assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
         let inv_after = *inner.maker_window_inv.get("eth-updown-5m-eqsh").unwrap();
         assert!(inv_after.abs() < 1e-9, "expected net 0.0 shares, got {inv_after}");
 
         // 2. Post-fill cooldown blocks rapid re-quote at +1.5s, allows at +3.1s
-        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 1.5, 0.50, 0.54, 0.46, 0.50), &mut attempts);
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 1.5, 0.50, 0.56, 0.46, 0.52), &mut attempts);
         assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
 
-        // 3. Fair-value cap refuses UP @ 0.50 when p_true=0.51 (1c < 2c), accepts DN @ 0.46 when p_true=0.485 (2.5c >= 2c)
-        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 3.1, 0.50, 0.51, 0.46, 0.485), &mut attempts);
-        assert!(inner.active_maker_up.is_none(), "expected UP refused with only 1c FV edge");
-        assert!(inner.active_maker_dn.is_some(), "expected DN quoted with 2.5c FV edge");
+        // 3. Fair-value cap refuses UP @ 0.50 when p_true=0.53 (3c < 4c), accepts DN @ 0.46 when p_true=0.505 (4.5c >= 4c)
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af + 3.1, 0.50, 0.53, 0.46, 0.505), &mut attempts);
+        assert!(inner.active_maker_up.is_none(), "expected UP refused with only 3c FV edge");
+        assert!(inner.active_maker_dn.is_some(), "expected DN quoted with 4.5c FV edge");
 
-        // Fair-value fast-cancel triggers when DN p_true drops below limit(0.46) + 0.005 = 0.465
+        // Fair-value fast-cancel triggers when DN p_true drops below limit(0.46) + 0.02 = 0.48
         let af_dn = inner.active_maker_dn.as_ref().unwrap().active_from_ts + 0.05;
-        step_maker_shadow_locked(&mut inner, &cfg, &mk(af_dn, 0.50, 0.51, 0.46, 0.462), &mut attempts);
+        step_maker_shadow_locked(&mut inner, &cfg, &mk(af_dn, 0.50, 0.53, 0.46, 0.478), &mut attempts);
         assert!(
             inner.active_maker_dn.as_ref().unwrap().cancel_effective_ts.is_some(),
-            "expected DN resting bid canceled when p_true fell below limit + 0.005"
+            "expected DN resting bid canceled when p_true fell below limit + 0.02"
         );
 
         drop(inner);

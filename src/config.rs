@@ -210,7 +210,7 @@ impl AppConfig {
             maker_min_spread: env_parse("MAKER_MIN_SPREAD", 0.03),
             maker_two_sided: env_parse("MAKER_TWO_SIDED", true),
             maker_lot_shares: env_parse("MAKER_LOT_SHARES", 3.0),
-            maker_min_fv_edge: env_parse("MAKER_MIN_FV_EDGE", 0.02),
+            maker_min_fv_edge: env_parse("MAKER_MIN_FV_EDGE", 0.04),
             maker_fill_cooldown_secs: env_parse("MAKER_FILL_COOLDOWN_SECS", 3.0),
 
             // Binance Futures Perp lead/cancel guard (empirically saved +0.54c to +1.26c/sh in 6/6 tests)
