@@ -3,12 +3,12 @@ use crate::db;
 use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
 use crate::notifier::{NotifyMessage, NotifyPriority};
 use crate::pricing::{
-    apply_market_prior_shrinkage, dynamic_taker_fee, kelly_stake_usd, maker_rebate_per_share,
-    net_ev, twap60_fair_prob_scaled,
+    apply_market_prior_shrinkage, dynamic_taker_fee_with_rate, kelly_stake_usd,
+    maker_rebate_per_share_with_rate, net_ev, twap60_fair_prob_scaled,
 };
 use crate::simulator::{
-    sample_execution_latency, walk_asks_for_fill_guarded, BookLevel, ExecutionLatencyBreakdown,
-    FillOutcome, OrderAction,
+    sample_execution_latency, walk_asks_for_fill_guarded_with_fee, BookLevel,
+    ExecutionLatencyBreakdown, FillOutcome, OrderAction,
 };
 use crate::state::{
     ActiveWindow, AppState, EvalTelemetry, InnerState, PendingMakerOrder, CHAINLINK_TWAP_LAG_SECS,
@@ -24,7 +24,7 @@ fn now_sec() -> f64 {
 }
 
 /// Risk-parity exposure cap: protects against 6:1 negative-skew bombs on high-price (>= $0.80)
-/// contracts while preserving healthy sizing in the high-ROI [$0.55, $0.79] core/value bands.
+/// contracts while preserving healthy sizing in the core/value bands.
 pub fn risk_parity_cap(price: f64, cfg: &AppConfig) -> f64 {
     if price >= 0.80 {
         cfg.max_high_price_exposure_pct
@@ -60,7 +60,7 @@ pub fn is_healthy_two_sided_book(mid: Option<f64>, spread: Option<f64>) -> bool 
 }
 
 /// Volatility-scaled pre-entry CEX spot reversal guard: blocks catching falling knives when
-/// BTC spot just moved sharply against `dir` over the last 5s or 15s right before entry.
+/// CEX spot just moved sharply against `dir` over the last 5s or 15s right before entry.
 pub fn cex_reversal_breach(
     adverse_5s: f64,
     adverse_15s: f64,
@@ -81,9 +81,8 @@ pub fn cex_reversal_breach(
 }
 
 /// Time- and price-tiered minimum net EV threshold:
-/// - Inside closing TWAP60 lock-in (`T <= 60s`): uses `base_edge` (e.g. 2.0%)
-/// - Before TWAP60 begins (`T > 60s`): requires stricter `pre_twap_min_edge` (e.g. 3.5%) so
-///   marginal pre-TWAP noise never locks out the genuine 16-60s lock-in window.
+/// - Inside closing TWAP60 lock-in (`T <= 60s`): uses `base_edge`
+/// - Before TWAP60 begins (`T > 60s`): uses `pre_twap_min_edge`
 pub fn effective_min_edge_for_signal(best_ask: f64, time_remaining_s: f64, cfg: &AppConfig) -> f64 {
     let roi_min_edge = best_ask * cfg.min_roi_pct;
     let time_base = if time_remaining_s > 60.0 {
@@ -127,6 +126,7 @@ struct PendingSignal {
     p_fair: f64,
     p_true: f64,
     best_ask_at_sig: f64,
+    taker_fee_rate: f64,
     est_slippage: f64,
     min_edge_used: f64,
     ev_at_sig: f64,
@@ -349,9 +349,25 @@ fn execute_virtual_fill_locked(
             )),
         }
     } else {
-        walk_asks_for_fill_guarded(
+        // Re-clamp notional to post-latency risk_parity_cap if ask slipped up into a stricter tier
+        let eff_target_notional = if let Some(top_ask) = latest_asks.first() {
+            let cur_bankroll = match sig.ledger_type {
+                "plan_c" => inner.plan_c_bankroll,
+                "plan_b" => inner.plan_b_bankroll,
+                _ => cfg.initial_bankroll,
+            };
+            let post_cap_usd = cur_bankroll * risk_parity_cap(top_ask.price, cfg);
+            if sig.ledger_type == "plan_c" || sig.ledger_type == "plan_b" {
+                sig.target_notional_usd.min(post_cap_usd)
+            } else {
+                sig.target_notional_usd
+            }
+        } else {
+            sig.target_notional_usd
+        };
+        walk_asks_for_fill_guarded_with_fee(
             &latest_asks,
-            sig.target_notional_usd,
+            eff_target_notional,
             sig.best_ask_at_sig,
             p_true_at_fill,
             price_min,
@@ -359,6 +375,7 @@ fn execute_virtual_fill_locked(
             min_fill_edge,
             cfg.max_adverse_fill_drop,
             cfg.max_adverse_fill_slippage,
+            sig.taker_fee_rate,
         )
     };
 
@@ -1001,10 +1018,21 @@ fn step_maker_shadow_locked(
             inner.active_maker_order = Some(ord);
         } else {
             let side_q = if ord.direction == "UP" { &ctx.up } else { &ctx.dn };
+            let win_fee_rate = if ctx.win.taker_fee_rate > 0.0 {
+                ctx.win.taker_fee_rate
+            } else {
+                cfg.taker_fee_rate
+            };
+            let win_rebate_rate = if ctx.win.maker_rebate_rate > 0.0 {
+                ctx.win.maker_rebate_rate
+            } else {
+                cfg.maker_rebate_rate
+            };
             // Check realistic fill-through FIRST (even while a cancel is in-flight -> realistic cancel-race)
             if maker_bid_filled_through(ord.limit_price, side_q.best_bid, side_q.best_ask) {
                 let shares = ord.target_notional_usd / ord.limit_price;
-                let rebate_ps = maker_rebate_per_share(ord.limit_price, cfg.maker_rebate_rate);
+                let rebate_ps =
+                    maker_rebate_per_share_with_rate(ord.limit_price, win_fee_rate, win_rebate_rate);
                 let total_rebate = rebate_ps * shares;
                 let net_notional = (ord.target_notional_usd - total_rebate).max(0.01);
                 let ev_after = side_q.p_true - ord.limit_price + rebate_ps;
@@ -1151,8 +1179,7 @@ fn step_maker_shadow_locked(
         }
     }
 
-    // 2. Place a new resting Post-Only Maker bid only in final maker_max_secs (<=50s),
-    // with honest unbiased discount and $0.68-$0.78 floor/cap to prevent coin-flip fill-throughs.
+    // 2. Place a new resting Post-Only Maker bid inside maker_max_secs
     if inner.active_maker_order.is_some()
         || !ctx.in_window
         || !ctx.gates_ok
@@ -1172,6 +1199,17 @@ fn step_maker_shadow_locked(
     if bucket.state == BucketState::SOFT_BAN {
         return;
     }
+
+    let win_fee_rate = if ctx.win.taker_fee_rate > 0.0 {
+        ctx.win.taker_fee_rate
+    } else {
+        cfg.taker_fee_rate
+    };
+    let win_rebate_rate = if ctx.win.maker_rebate_rate > 0.0 {
+        ctx.win.maker_rebate_rate
+    } else {
+        cfg.maker_rebate_rate
+    };
 
     let ts_sec = ctx.ts.floor() as i64;
     for side in [&ctx.up, &ctx.dn] {
@@ -1220,7 +1258,8 @@ fn step_maker_shadow_locked(
         if limit_price >= 0.82 && ctx.time_remaining_s > cfg.high_price_max_secs {
             continue;
         }
-        let rebate_ps = maker_rebate_per_share(limit_price, cfg.maker_rebate_rate);
+        let rebate_ps =
+            maker_rebate_per_share_with_rate(limit_price, win_fee_rate, win_rebate_rate);
         let ev_maker = side.p_true - limit_price + rebate_ps;
         if (side.p_true - limit_price) < cfg.maker_min_margin
             || (ev_maker / limit_price) < cfg.min_roi_pct
@@ -1389,12 +1428,17 @@ fn evaluate_once(
             cfg.market_prior_alpha,
         );
 
+        let win_fee_rate = if win.taker_fee_rate > 0.0 {
+            win.taker_fee_rate
+        } else {
+            cfg.taker_fee_rate
+        };
         let up_ev = up_best_ask.map(|ask| {
-            let fee = dynamic_taker_fee(ask);
+            let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
             net_ev(p_true_up, ask, fee, cfg.est_slippage_base)
         });
         let dn_ev = dn_best_ask.map(|ask| {
-            let fee = dynamic_taker_fee(ask);
+            let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
             net_ev(p_true_dn, ask, fee, cfg.est_slippage_base)
         });
 
@@ -1402,7 +1446,7 @@ fn evaluate_once(
             "NO_ENTRY_FINAL_15S".to_string()
         } else if time_remaining_s > cfg.window_max_secs {
             format!(
-                "WAITING_LATE_WINDOW ({:.0}s > {:.0}s)",
+                "WAITING_ENTRY_WINDOW ({:.0}s > {:.0}s)",
                 time_remaining_s, cfg.window_max_secs
             )
         } else if time_remaining_s < cfg.window_min_secs {
@@ -1493,7 +1537,7 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // Anti-falling-knife #1b: reject entries when BTC spot just reversed sharply against dir (5s / 15s)
+                    // Anti-falling-knife #1b: reject entries when CEX spot just reversed sharply against dir (5s / 15s)
                     let ts_sec = ts.floor() as i64;
                     let adv_5s = inner.recent_adverse_spot_move(dir, ts_sec, 5, spot_mid);
                     let adv_15s = inner.recent_adverse_spot_move(dir, ts_sec, 15, spot_mid);
@@ -1501,7 +1545,7 @@ fn evaluate_once(
                         cex_reversal_breach(adv_5s, adv_15s, spot_mid, sigma)
                     {
                         status_reason = format!(
-                            "{}_CEX_REVERSAL_{}_SKIP (-${:.1} > ${:.1})",
+                            "{}_CEX_REVERSAL_{}_SKIP (-${:.2} > ${:.2})",
                             dir, win_lbl, mv, lim
                         );
                         continue;
@@ -1536,10 +1580,10 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // Time- and price-tiered honest edge: 2.0% in TWAP60 lock-in (T<=60s), 3.5% in pre-TWAP (60-75s)
+                    // Time- and price-tiered honest edge
                     let band_base_edge = effective_min_edge_for_signal(best_ask, time_remaining_s, cfg);
 
-                    let fee = dynamic_taker_fee(best_ask);
+                    let fee = dynamic_taker_fee_with_rate(best_ask, win_fee_rate);
                     let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
                     if ev <= band_base_edge {
                         status_reason = format!(
@@ -1602,6 +1646,7 @@ fn evaluate_once(
                                 p_fair,
                                 p_true,
                                 best_ask_at_sig: best_ask,
+                                taker_fee_rate: win_fee_rate,
                                 est_slippage: cfg.est_slippage_base,
                                 min_edge_used: band_base_edge,
                                 ev_at_sig: ev,
@@ -1647,6 +1692,7 @@ fn evaluate_once(
                             p_fair,
                             p_true,
                             best_ask_at_sig: best_ask,
+                            taker_fee_rate: win_fee_rate,
                             est_slippage: cfg.est_slippage_base,
                             min_edge_used: min_edge_k,
                             ev_at_sig: ev,
@@ -1767,8 +1813,12 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v8 (epoch={}, verified-edge, event-driven 25ms coalesce, Late-Window {:.0}–{:.0}s) started",
-        state.cfg.ledger_epoch, state.cfg.window_min_secs, state.cfg.window_max_secs
+        "Shadow orchestrator v9 (asset={} fee={:.2}% epoch={}, event-driven 25ms coalesce, Window {:.0}–{:.0}s) started",
+        state.cfg.asset_upper(),
+        state.cfg.taker_fee_rate * 100.0,
+        state.cfg.ledger_epoch,
+        state.cfg.window_min_secs,
+        state.cfg.window_max_secs
     );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
     let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();
@@ -1866,9 +1916,11 @@ mod tests {
             binance_usdc: None,
             coinbase: None,
             active_window: Some(ActiveWindow {
-                window_id: "btc-updown-5m-test".to_string(),
+                window_id: "eth-updown-5m-test".to_string(),
                 open_ts: 1000.0,
                 close_ts: 1300.0,
+                taker_fee_rate: 0.01,
+                maker_rebate_rate: 0.20,
                 strike_k: Some(50000.0),
                 strike_k_is_exact: true,
                 official_strike_k: Some(50000.0),
@@ -1921,7 +1973,7 @@ mod tests {
         let make_sig = |uid: &str, ledger: &'static str| PendingSignal {
             trade_uid: uid.to_string(),
             ledger_type: ledger,
-            window_id: "btc-updown-5m-test".to_string(),
+            window_id: "eth-updown-5m-test".to_string(),
             direction: "UP",
             bucket_id: "MID_MIDLATE".to_string(),
             bucket_state_at_sig: "ALLOW".to_string(),
@@ -1936,6 +1988,7 @@ mod tests {
             p_fair: 0.86,
             p_true: 0.81,
             best_ask_at_sig: 0.75,
+            taker_fee_rate: 0.01,
             est_slippage: 0.004,
             min_edge_used: 0.03,
             ev_at_sig: 0.047,
@@ -1961,11 +2014,12 @@ mod tests {
         execute_virtual_fill_locked(&mut inner, &cfg, &sig_b, fill_ts);
         execute_virtual_fill_locked(&mut inner, &cfg, &sig_c, fill_ts);
 
-        let rows: Vec<(String, String, Option<f64>, Option<f64>)> = inner
+        type BatchRow = (String, String, Option<f64>, Option<f64>, Option<f64>);
+        let rows: Vec<BatchRow> = inner
             .db
-            .prepare("SELECT ledger_type, fill_status, fill_price_vwap, fill_ts FROM paper_trades ORDER BY ledger_type")
+            .prepare("SELECT ledger_type, fill_status, fill_price_vwap, fill_ts, notional_usd FROM paper_trades ORDER BY ledger_type")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
@@ -1974,6 +2028,9 @@ mod tests {
         assert_eq!(rows[1].1, "FILLED");
         assert_eq!(rows[0].2, rows[1].2);
         assert_eq!(rows[0].3, rows[1].3);
+        // Post-latency risk_parity_cap re-clamps target $2.00 down to bankroll * max_exposure_pct ($1.60 + tiny 1% fee)
+        assert!(rows[0].4.unwrap() <= 1.65);
+        assert!(rows[1].4.unwrap() <= 1.65);
 
         // Wide book (>12c spread) rejects fill cleanly as WIDE_OR_ONE_SIDED_BOOK
         inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.45, size: 100.0 }];
@@ -2010,18 +2067,26 @@ mod tests {
     }
 
     #[test]
-    fn tiered_edge_prioritizes_twap60_lockin_over_pre_twap_noise() {
-        let cfg = AppConfig::from_env().unwrap();
-        let e_twap = effective_min_edge_for_signal(0.75, 45.0, &cfg);
-        let e_pre = effective_min_edge_for_signal(0.75, 70.0, &cfg);
-        assert!((e_twap - cfg.base_edge).abs() < 1e-12);
-        assert!((e_pre - cfg.pre_twap_min_edge).abs() < 1e-12);
-        assert!(e_pre > e_twap + 0.01);
+    fn v9_eth5m_defaults_and_tiered_edge_behavior() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        assert_eq!(cfg.market_asset, "eth");
+        assert!((cfg.taker_fee_rate - 0.01).abs() < 1e-12);
+        assert_eq!(cfg.slug_prefix(), "eth-updown-5m");
+        assert_eq!(cfg.coinbase_product(), "ETH-USD");
         assert_eq!(cfg.student_t_scale_mode, "iqr");
-        assert!(cfg.window_max_secs <= 60.0);
-        assert!(cfg.oracle_noise_bps <= 0.6);
-        assert!(cfg.maker_max_secs <= 40.0);
-        assert!(cfg.maker_price_min >= 0.72);
-        assert!(cfg.maker_min_p_true >= 0.76);
+        assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
+        assert!((cfg.window_max_secs - 200.0).abs() < 1e-9);
+        assert!((cfg.price_min - 0.30).abs() < 1e-9);
+        assert!((cfg.price_max - 0.75).abs() < 1e-9);
+        assert!((cfg.market_prior_alpha - 0.45).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.040).abs() < 1e-9);
+
+        // Verify tiered edge function still enforces pre_twap_min_edge when configured > base_edge
+        cfg.base_edge = 0.025;
+        cfg.pre_twap_min_edge = 0.050;
+        let e_twap = effective_min_edge_for_signal(0.70, 45.0, &cfg);
+        let e_pre = effective_min_edge_for_signal(0.70, 70.0, &cfg);
+        assert!((e_twap - 0.025).abs() < 1e-12);
+        assert!((e_pre - 0.050).abs() < 1e-12);
     }
 }

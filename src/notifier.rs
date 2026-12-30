@@ -272,13 +272,13 @@ pub fn build_discord_payload(msg: &NotifyMessage) -> serde_json::Value {
     });
     if msg.priority == NotifyPriority::High {
         serde_json::json!({
-            "username": "BTC 5m Shadow Engine",
+            "username": "PM 5m Shadow Engine",
             "content": "🚨 **高優先級警報**",
             "embeds": [embed],
         })
     } else {
         serde_json::json!({
-            "username": "BTC 5m Shadow Engine",
+            "username": "PM 5m Shadow Engine",
             "embeds": [embed],
         })
     }
@@ -410,7 +410,7 @@ fn build_periodic_summary(state: &AppState) -> NotifyMessage {
     };
 
     NotifyMessage {
-        title: format!("📊 BTC 5m 戰報 ({hkt_now} HKT)"),
+        title: format!("📊 {} 5m 戰報 ({hkt_now} HKT)", state.cfg.asset_upper()),
         body: format!(
             "紀元: `{epoch}`\n方案 C: **{pnl_sign}${:.2}** | 本金 `${:.2}`\n進度: **{}/100 筆** | 勝率 `{:.1}%` (預測 `{:.1}%`)\n回撤: `${:.2}` / `$8.00` | 閘門: **{gates_passed}/{gates_total} PASS**\nMaker 對照: `{mk_sign}${:.2}` ({} 筆)\nCLOB RTT: `{rtt_str}` | 模擬延遲: `{lat_txt}` | `{}` | WD `{wd_txt}`",
             plan_c.net_pnl,
@@ -568,7 +568,11 @@ pub async fn run_notifier(state: AppState, mut rx: mpsc::Receiver<NotifyMessage>
             let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
             let pnl_sign = if pc.net_pnl >= 0.0 { "+" } else { "" };
             NotifyMessage {
-                title: format!("🚀 BTC 5m 影子引擎已啟動 ({})", state.cfg.ledger_epoch),
+                title: format!(
+                    "🚀 {} 5m 影子引擎已啟動 ({})",
+                    state.cfg.asset_upper(),
+                    state.cfg.ledger_epoch
+                ),
                 body: format!(
                     "本金: `${:.2}` (累計 `{pnl_sign}${:.2}`) | 進度: **{}/100 筆**\n價位帶: `${:.2}-${:.2}` | 定時戰報: 每 `{}` 分鐘\n通知通道連線正常。",
                     pc.bankroll,
@@ -781,7 +785,9 @@ mod tests {
         assert!(test_msg.body.contains("進度"));
 
         let summary_msg = build_periodic_summary(&state);
-        assert!(summary_msg.title.contains("BTC 5m 戰報"));
+        assert!(summary_msg
+            .title
+            .contains(&format!("{} 5m 戰報", state.cfg.asset_upper())));
         assert!(summary_msg.body.contains("方案 C"));
 
         // Confirm state.inner lock is completely released afterward

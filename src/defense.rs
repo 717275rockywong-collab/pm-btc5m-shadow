@@ -41,7 +41,8 @@ pub struct BucketSnapshot {
     pub adverse_count: u64,
 }
 
-/// Maps volatility quantile [0, 1] and time remaining [16, 90] to one of 6 Contextual Bandit buckets.
+/// Maps volatility quantile [0, 1] and time remaining [26, 200] to one of 6 Contextual Bandit buckets:
+/// LATE (T <= 60s closing TWAP60 lock-in) vs MIDLATE (T > 60s pre-TWAP).
 pub fn classify_bucket(vol_quantile: f64, time_remaining_s: f64) -> (&'static str, &'static str, String) {
     let vol_regime = if vol_quantile < 0.52 {
         "LOW"
@@ -50,7 +51,7 @@ pub fn classify_bucket(vol_quantile: f64, time_remaining_s: f64) -> (&'static st
     } else {
         "HIGH"
     };
-    let time_regime = if time_remaining_s <= 45.0 {
+    let time_regime = if time_remaining_s <= 60.0 {
         "LATE"
     } else {
         "MIDLATE"

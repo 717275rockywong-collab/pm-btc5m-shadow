@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v8-twap5";
-/// Empirically verified Chainlink btc-usd-twap-60s lag vs Binance 1s spot (+5s: RMSE $4.51 -> $1.22 over 93 windows)
+pub const STRATEGY_VERSION: &str = "plan-c-v9-eth5m";
+/// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
 pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
@@ -80,6 +80,10 @@ pub struct ActiveWindow {
     pub down_token_id: String,
     pub open_ts: f64,
     pub close_ts: f64,
+    /// Live Gamma feeSchedule.rate for this market (ETH 5m = 0.01, BTC 5m = 0.05)
+    pub taker_fee_rate: f64,
+    /// Live Gamma feeSchedule.rebateRate for this market (verified 0.20)
+    pub maker_rebate_rate: f64,
     pub strike_k: Option<f64>,
     pub strike_k_is_exact: bool,
     /// Official 12-decimal Chainlink priceToBeat from Gamma eventMetadata once published
@@ -589,7 +593,10 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine v10-twap5 (epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + unbiased 15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
+                "Shadow engine {} (asset={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + unbiased 15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
+                STRATEGY_VERSION,
+                cfg.asset_upper(),
+                cfg.taker_fee_rate * 100.0,
                 cfg.ledger_epoch,
                 CHAINLINK_TWAP_LAG_SECS,
                 cfg.student_t_scale_mode,

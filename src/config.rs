@@ -10,24 +10,28 @@ pub struct AppConfig {
     pub data_dir: String,
     pub calibration_file: String,
 
-    // Late-Window & price bounds
+    // Target Polymarket 5m crypto asset ("eth" = 1% fee, verified 4/4-quarter OOS edge; "btc" = 5% fee)
+    pub market_asset: String,
+    pub taker_fee_rate: f64, // Default 0.01 for ETH 5m, 0.05 for BTC 5m (live-overridden by Gamma feeSchedule.rate)
+
+    // Entry window & price bounds
     pub window_min_secs: f64,
     pub window_max_secs: f64,
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v8 + defensive HAR-RV + IQR-t + 5s lag alignment + anti-knife/anti-chase)
+    // Math pricing (TWAP60 v9 + unbiased 15s/60s sigma + IQR-t + 5s lag alignment + anti-knife/anti-chase)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
-    pub student_t_scale_mode: String,     // "variance" (v6 core, default) or "iqr" (v7/v8)
-    pub har_rv_floor: bool,               // true = v8 max(HAR, short, fast); false = v6 short-term sigma
+    pub student_t_scale_mode: String,     // "variance" (v6 core) or "iqr" (v7-v9, default)
+    pub har_rv_floor: bool,               // true = max(HAR, short, fast); false = unbiased 15s/60s sigma
     pub oracle_noise_usd: f64,
-    pub oracle_noise_bps: f64,            // Single-endpoint drift bps when official priceToBeat is locked
+    pub oracle_noise_bps: f64,            // Proportional oracle noise bps (0.8bps verified on ETH 5m)
     pub oracle_noise_bps_unanchored: f64, // Fallback bps before official priceToBeat arrives
     pub base_edge: f64,
-    pub pre_twap_min_edge: f64,           // Stricter edge when T > 60s (before closing TWAP60 starts)
-    pub value_min_edge: f64,              // Higher required edge in mid-price band (< $0.65)
+    pub pre_twap_min_edge: f64,           // Minimum net EV when T > 60s
+    pub value_min_edge: f64,              // Minimum net EV in lower-price band (< $0.65)
     pub min_roi_pct: f64,                 // Minimum edge-to-cost ROI = EV / best_ask
     pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.30, 1.0]
     pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
@@ -42,16 +46,16 @@ pub struct AppConfig {
     pub est_slippage_base: f64,
     pub kelly_multiplier: f64,
     pub max_exposure_pct: f64,            // Risk-parity cap for core band [$0.70, $0.80)
-    pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [$0.55, $0.70)
-    pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [$0.80, $0.94]
+    pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [< $0.70)
+    pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [>= $0.80]
 
-    // Post-Only Maker Shadow Ledger parameters (hardened against one-sided adverse selection)
+    // Post-Only Maker Shadow Ledger parameters
     pub maker_min_margin: f64,            // Minimum passive discount below p_true to quote a Maker bid
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
-    pub maker_min_p_true: f64,            // Minimum favorite confidence required for one-sided Maker bids
-    pub maker_price_min: f64,             // Min passive bid price (blocks $0.65 coin-flip fill-throughs)
-    pub maker_price_max: f64,             // Max passive bid price (blocks 13:1 negative-skew $0.90+ bids)
-    pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20 on BTC 5m)
+    pub maker_min_p_true: f64,            // Minimum confidence required for one-sided Maker bids
+    pub maker_price_min: f64,             // Min passive bid price
+    pub maker_price_max: f64,             // Max passive bid price
+    pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20)
 
     // Virtual Fill Simulator 3-stage realistic latency (strictly READ-ONLY: zero real keys/orders)
     pub latency_min_ms: u64,
@@ -121,6 +125,15 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "v6-opt-20261228".to_string());
 
+        let market_asset = env::var("MARKET_ASSET")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "eth" || s == "btc")
+            .unwrap_or_else(|| "eth".to_string());
+        let default_fee_rate = if market_asset == "btc" { 0.05 } else { 0.01 };
+        let default_oracle_usd = if market_asset == "btc" { 2.2 } else { 0.08 };
+        let default_oracle_bps = if market_asset == "btc" { 0.5 } else { 0.8 };
+
         let cfg = Self {
             port: env_parse("PORT", 8080),
             initial_bankroll: env_parse("SHADOW_INITIAL_BANKROLL", 200.0),
@@ -129,12 +142,15 @@ impl AppConfig {
             calibration_file: env::var("CALIBRATION_FILE")
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
-            // Strict TWAP60 lock-in [16, 60]s: eliminates pre-TWAP (60-90s) Winner's Curse & window lockouts
-            window_min_secs: env_parse("WINDOW_MIN_SECS", 16.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 60.0),
-            // Verified high-edge favorite band [$0.65, $0.85]
-            price_min: env_parse("PRICE_MIN", 0.65),
-            price_max: env_parse("PRICE_MAX", 0.85),
+            market_asset,
+            taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
+
+            // v9-eth5m verified 4/4-quarter OOS plateau [26, 200]s: excludes T<=25s PolyBolt HFT kill-zone
+            window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 200.0),
+            // Clean symmetric ~1:1 mid-band [$0.30, $0.75] (eliminates negative-skew >=$0.80 blowups)
+            price_min: env_parse("PRICE_MIN", 0.30),
+            price_max: env_parse("PRICE_MAX", 0.75),
 
             // Unbiased 15s/60s multi-horizon sigma + IQR-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
@@ -146,44 +162,40 @@ impl AppConfig {
                 .filter(|s| s == "variance" || s == "iqr")
                 .unwrap_or_else(|| "iqr".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Calibrated ~2x RMSE cushion for 50/50 BN USDT+USDC + +5s Chainlink lag (verified RMSE=$1.22)
-            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", 2.2),
-            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", 0.5),
-            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", 0.5),
-            // Honest net EV floor inside T<=60s TWAP60 lock-in (2.5% after fee & slippage); 5.0% guard if >60s enabled
-            base_edge: env_parse("BASE_EDGE", 0.025),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.050),
-            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.045),
-            // Disabled by default (tiered edge + unbiased sigma govern entry quality)
+            // Calibrated ~2x RMSE cushion: ETH $0.08 / 0.8bps (verified RMSE=$0.0395, 98.3% dir acc); BTC $2.2 / 0.5bps
+            oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
+            oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
+            oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
+            // Clean uniform 4.0% net EV floor across [26, 200]s & [$0.30, $0.75] (575w ETH 5m: 60.5% WR, +26.4%/tr, 4/4 Q+)
+            base_edge: env_parse("BASE_EDGE", 0.040),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.040),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.040),
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
-            // Balanced 60/40 shrinkage respecting informed Polymarket book against Winner's Curse
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.60),
+            // Balanced 45/55 Bayesian shrinkage (ETH 5m Brier blend beats market at n=12,968)
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.45),
             // Anti-falling-knife & anti-chase (+4c) microstructure guards
-            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
+            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.25),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
             max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.04),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
-            // Same-coordinate CEX TWAP60 pricing never blocks on Gamma official priceToBeat
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            // Require >=20s of aligned Chainlink TWAP lock-in before entering >=$0.82 negative-skew contracts
             high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 45.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // Balanced risk-parity caps aligned with <$8 (4%) Launch Gate & 3.5% Daily Watchdog:
-            // 1.25% ($2.50) core [$0.70, $0.80), 1.0% ($2.00) [$0.65, $0.70), 0.8% ($1.60) [$0.80, $0.85]
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.0125),
-            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.01),
-            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.008),
+            // Tight risk-parity caps aligned with <$8 (4%) Launch Gate (4.5u DD * $1.60 = $7.20 < $8.00)
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.008),
+            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.008),
+            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.006),
 
-            // Hardened parallel Maker shadow quoting (late lock-in <=40s, $0.72-$0.80, p>=0.76, 5c discount)
-            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.050),
-            maker_max_secs: env_parse("MAKER_MAX_SECS", 40.0),
-            maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.76),
-            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.72),
-            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.80),
+            // Parallel Maker shadow quoting aligned with ETH 5m mid-band
+            maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
+            maker_max_secs: env_parse("MAKER_MAX_SECS", 180.0),
+            maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.55),
+            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.30),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.75),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
 
             // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike
@@ -234,12 +246,18 @@ impl AppConfig {
         if self.initial_bankroll <= 0.0 {
             bail!("SHADOW_INITIAL_BANKROLL must be positive");
         }
+        if self.market_asset != "eth" && self.market_asset != "btc" {
+            bail!("MARKET_ASSET must be 'eth' or 'btc'");
+        }
+        if !(0.0..=0.10).contains(&self.taker_fee_rate) {
+            bail!("TAKER_FEE_RATE must be in [0.0, 0.10]");
+        }
         if self.window_min_secs <= 15.0 {
             bail!("WINDOW_MIN_SECS must be > 15s (hard no-entry zone T <= 15s)");
         }
-        if self.window_max_secs > 120.0 || self.window_max_secs < self.window_min_secs {
+        if self.window_max_secs > 270.0 || self.window_max_secs < self.window_min_secs {
             bail!(
-                "Invalid late-window bounds: [{}, {}]",
+                "Invalid entry-window bounds: [{}, {}]",
                 self.window_min_secs,
                 self.window_max_secs
             );
@@ -308,8 +326,8 @@ impl AppConfig {
         if !(0.125..=0.25).contains(&self.kelly_multiplier) {
             bail!("KELLY_MULTIPLIER must be in [0.125, 0.25] (1/8 to 1/4 Kelly)");
         }
-        if !(0.01..=0.05).contains(&self.max_exposure_pct) {
-            bail!("MAX_EXPOSURE_PCT must be in [0.01, 0.05] (1% to 5% hard cap)");
+        if !(0.005..=0.05).contains(&self.max_exposure_pct) {
+            bail!("MAX_EXPOSURE_PCT must be in [0.005, 0.05] (0.5% to 5% hard cap)");
         }
         if !(0.005..=self.max_exposure_pct).contains(&self.max_value_exposure_pct) {
             bail!("MAX_VALUE_EXPOSURE_PCT must be in [0.005, MAX_EXPOSURE_PCT]");
@@ -405,6 +423,38 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+
+    pub fn asset_upper(&self) -> &'static str {
+        if self.market_asset == "btc" {
+            "BTC"
+        } else {
+            "ETH"
+        }
+    }
+
+    pub fn slug_prefix(&self) -> &'static str {
+        if self.market_asset == "btc" {
+            "btc-updown-5m"
+        } else {
+            "eth-updown-5m"
+        }
+    }
+
+    pub fn binance_streams(&self) -> &'static str {
+        if self.market_asset == "btc" {
+            "btcusdt@bookTicker/btcusdc@bookTicker"
+        } else {
+            "ethusdt@bookTicker/ethusdc@bookTicker"
+        }
+    }
+
+    pub fn coinbase_product(&self) -> &'static str {
+        if self.market_asset == "btc" {
+            "BTC-USD"
+        } else {
+            "ETH-USD"
+        }
     }
 
     /// Resolved Student-t scale factor for the configured mode (`variance` = 1.291 @ df=5, `iqr` = 1.077).

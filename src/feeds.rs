@@ -115,8 +115,12 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
         .build()
         .expect("reqwest client");
 
-    let url = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60";
-    match client.get(url).send().await {
+    let product = state.cfg.coinbase_product();
+    let url = format!(
+        "https://api.exchange.coinbase.com/products/{}/candles?granularity=60",
+        product
+    );
+    match client.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             if let Ok(rows) = resp.json::<Vec<Vec<f64>>>().await {
                 // Coinbase returns [time, low, high, open, close, volume] newest first
@@ -144,8 +148,9 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
                     }
                 }
                 info!(
-                    "Seeded {} Coinbase 1m BTC-USD candles | sigma={:.6} | vol_q={:.2}",
+                    "Seeded {} Coinbase 1m {} candles | sigma={:.6} | vol_q={:.2}",
                     closes.len(),
+                    product,
                     inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
                     inner.vol_tracker.current_quantile()
                 );
@@ -160,16 +165,16 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
     }
 }
 
-/// Parses either a Binance combined-stream bookTicker frame (`{"stream":"btcusdc@bookTicker","data":{...}}`)
+/// Parses either a Binance combined-stream bookTicker frame (`{"stream":"ethusdc@bookTicker","data":{...}}`)
 /// or a single-stream bookTicker frame (`{"b":...,"a":...}`).
 /// Returns `(is_usdc, bid, ask, exchange_ts_sec)`.
 fn parse_binance_book_ticker(txt: &str) -> Option<(bool, f64, f64, Option<f64>)> {
     let v = serde_json::from_str::<Value>(txt).ok()?;
     let (is_usdc, payload) = if let Some(stream) = v["stream"].as_str() {
-        (stream.to_ascii_lowercase().starts_with("btcusdc"), &v["data"])
+        (stream.to_ascii_lowercase().contains("usdc@"), &v["data"])
     } else {
         let sym = v["s"].as_str().unwrap_or("");
-        (sym.eq_ignore_ascii_case("BTCUSDC"), &v)
+        (sym.to_ascii_uppercase().ends_with("USDC"), &v)
     };
     let bid = payload["b"].as_str().and_then(|s| s.parse::<f64>().ok())?;
     let ask = payload["a"].as_str().and_then(|s| s.parse::<f64>().ok())?;
@@ -183,15 +188,20 @@ fn parse_binance_book_ticker(txt: &str) -> Option<(bool, f64, f64, Option<f64>)>
     Some((is_usdc, bid, ask, exchange_ts))
 }
 
-/// Read-only Binance combined BTCUSDT + BTCUSDC bookTicker WebSocket feed
+/// Read-only Binance combined USDT + USDC bookTicker WebSocket feed for configured `MARKET_ASSET`
 /// (TCP_NODELAY + read timeout + single-lock update).
 pub async fn run_binance_feed(state: AppState) {
-    let url = "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/btcusdc@bookTicker";
+    let streams = state.cfg.binance_streams();
+    let asset = state.cfg.asset_upper();
+    let url = format!("wss://data-stream.binance.vision/stream?streams={}", streams);
     loop {
-        info!("Connecting read-only Binance combined WS (BTCUSDT+BTCUSDC, TCP_NODELAY): {}", url);
-        match connect_async_with_config(url, None, true).await {
+        info!(
+            "Connecting read-only Binance combined WS ({}USDT+{}USDC, TCP_NODELAY): {}",
+            asset, asset, url
+        );
+        match connect_async_with_config(&url, None, true).await {
             Ok((mut ws, _)) => {
-                info!("Binance combined WS (BTCUSDT+BTCUSDC) connected");
+                info!("Binance combined WS ({}USDT+{}USDC) connected", asset, asset);
                 loop {
                     let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
                     let msg = match next_msg {
@@ -247,8 +257,9 @@ pub async fn run_binance_feed(state: AppState) {
     }
 }
 
-/// Read-only Coinbase BTC-USD ticker + heartbeat WebSocket feed (TCP_NODELAY + read timeout + bounded heartbeat).
+/// Read-only Coinbase ticker + heartbeat WebSocket feed (TCP_NODELAY + read timeout + bounded heartbeat).
 pub async fn run_coinbase_feed(state: AppState) {
+    let product = state.cfg.coinbase_product();
     let url = "wss://ws-feed.exchange.coinbase.com";
     loop {
         info!("Connecting read-only Coinbase WS (TCP_NODELAY): {}", url);
@@ -256,13 +267,13 @@ pub async fn run_coinbase_feed(state: AppState) {
             Ok((mut ws, _)) => {
                 let sub = serde_json::json!({
                     "type": "subscribe",
-                    "product_ids": ["BTC-USD"],
+                    "product_ids": [product],
                     "channels": ["ticker", "heartbeat"]
                 });
                 if let Err(e) = ws.send(Message::Text(sub.to_string())).await {
                     warn!("Coinbase subscribe error: {}", e);
                 } else {
-                    info!("Coinbase WS connected & subscribed BTC-USD (ticker+heartbeat)");
+                    info!("Coinbase WS connected & subscribed {} (ticker+heartbeat)", product);
                     loop {
                         let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
                         let msg = match next_msg {
@@ -411,33 +422,38 @@ fn lock_official_strike_locked(
     (raw_off_opt, stored_offset)
 }
 
-/// Discovers active Polymarket BTC 5m market via Gamma /events API (capturing official Chainlink
-/// `eventMetadata.priceToBeat` as soon as published ~85s after open) and polls UP/DOWN CLOB L2
+/// Discovers active Polymarket 5m crypto market via Gamma /events API (capturing official Chainlink
+/// `eventMetadata.priceToBeat` and live `feeSchedule`) and polls UP/DOWN CLOB L2
 /// books as fallback when the real-time CLOB WebSocket is not fresh.
 pub async fn run_polymarket_poller(state: AppState) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
-        .user_agent("pm-btc5m-shadow/0.7")
+        .user_agent("pm-btc5m-shadow/0.9")
         .build()
         .expect("reqwest client");
 
+    let slug_prefix = state.cfg.slug_prefix();
     let mut cached_slug = String::new();
     let mut cached_cond = String::new();
     let mut cached_up = String::new();
     let mut cached_dn = String::new();
+    let mut cached_fee_rate = state.cfg.taker_fee_rate;
+    let mut cached_rebate_rate = state.cfg.maker_rebate_rate;
     let mut cached_official_ptb: Option<f64> = None;
     let mut last_ptb_poll_ts = 0.0_f64;
 
     loop {
         let now = now_sec();
         let bucket_start = (now as i64 / 300) * 300;
-        let slug = format!("btc-updown-5m-{}", bucket_start);
+        let slug = format!("{}-{}", slug_prefix, bucket_start);
 
         if cached_slug != slug || cached_up.is_empty() || cached_dn.is_empty() {
             cached_official_ptb = None;
             last_ptb_poll_ts = 0.0;
+            cached_fee_rate = state.cfg.taker_fee_rate;
+            cached_rebate_rate = state.cfg.maker_rebate_rate;
             let gamma_url = format!("https://gamma-api.polymarket.com/events?slug={}", slug);
             if let Ok(resp) = client.get(&gamma_url).send().await {
                 if let Ok(events) = resp.json::<Vec<Value>>().await {
@@ -450,14 +466,26 @@ pub async fn run_polymarket_poller(state: AppState) {
                             let tokens_raw = mkt["clobTokenIds"].as_str().unwrap_or("[]");
                             let token_ids: Vec<String> =
                                 serde_json::from_str(tokens_raw).unwrap_or_default();
+                            if let Some(r) = mkt["feeSchedule"]["rate"]
+                                .as_f64()
+                                .filter(|v| v.is_finite() && (0.0..=0.20).contains(v))
+                            {
+                                cached_fee_rate = r;
+                            }
+                            if let Some(rr) = mkt["feeSchedule"]["rebateRate"]
+                                .as_f64()
+                                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                            {
+                                cached_rebate_rate = rr;
+                            }
                             if token_ids.len() >= 2 {
                                 cached_slug = slug.clone();
                                 cached_cond = cond_id;
                                 cached_up = token_ids[0].clone();
                                 cached_dn = token_ids[1].clone();
                                 info!(
-                                    "Discovered active window: {} (official_ptb={:?})",
-                                    cached_slug, cached_official_ptb
+                                    "Discovered active window: {} (fee_rate={:.3}, rebate={:.2}, official_ptb={:?})",
+                                    cached_slug, cached_fee_rate, cached_rebate_rate, cached_official_ptb
                                 );
                             }
                         }
@@ -641,6 +669,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                         down_token_id: cached_dn.clone(),
                         open_ts: bucket_start as f64,
                         close_ts: (bucket_start + 300) as f64,
+                        taker_fee_rate: cached_fee_rate,
+                        maker_rebate_rate: cached_rebate_rate,
                         strike_k,
                         strike_k_is_exact,
                         official_strike_k,
@@ -1467,6 +1497,18 @@ mod tests {
         assert!((b2 - 48060.0).abs() < 1e-9);
         assert!((a2 - 48060.2).abs() < 1e-9);
         assert!(ex2.is_none());
+
+        let eth_usdt = r#"{"stream":"ethusdt@bookTicker","data":{"s":"ETHUSDT","b":"1538.10","a":"1538.15"}}"#;
+        let (is_usdc3, b3, a3, _) = parse_binance_book_ticker(eth_usdt).unwrap();
+        assert!(!is_usdc3);
+        assert!((b3 - 1538.10).abs() < 1e-9);
+        assert!((a3 - 1538.15).abs() < 1e-9);
+
+        let eth_usdc = r#"{"stream":"ethusdc@bookTicker","data":{"s":"ETHUSDC","b":"1537.50","a":"1537.55"}}"#;
+        let (is_usdc4, b4, a4, _) = parse_binance_book_ticker(eth_usdc).unwrap();
+        assert!(is_usdc4);
+        assert!((b4 - 1537.50).abs() < 1e-9);
+        assert!((a4 - 1537.55).abs() < 1e-9);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::pricing::{dynamic_taker_fee, net_ev};
+use crate::pricing::{dynamic_taker_fee_with_rate, net_ev};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -175,14 +175,9 @@ pub fn sample_latency_ms(min_ms: u64, max_ms: u64) -> u64 {
     rng.gen_range(min_ms..=max_ms)
 }
 
-/// Walks the latest Polymarket L2 ask book to fill target USD notional.
-/// Enforces:
-/// - Must have sufficient ask liquidity
-/// - VWAP must remain within [price_min, price_max]
-/// - Anti-falling-knife: rejects fills where ask crashed > max_adverse_drop below best_ask_at_sig
-/// - Anti-chase: rejects fills where ask jumped > max_adverse_slippage above best_ask_at_sig
-/// - Post-fill EV must remain > 0 and >= min_fill_edge
+/// Walks the latest Polymarket L2 ask book to fill target USD notional (legacy BTC 5m 0.05 fee wrapper).
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn walk_asks_for_fill_guarded(
     asks: &[BookLevel],
     target_notional_usd: f64,
@@ -193,6 +188,41 @@ pub fn walk_asks_for_fill_guarded(
     min_fill_edge: f64,
     max_adverse_drop: f64,
     max_adverse_slippage: f64,
+) -> FillOutcome {
+    walk_asks_for_fill_guarded_with_fee(
+        asks,
+        target_notional_usd,
+        best_ask_at_sig,
+        p_true,
+        price_min,
+        price_max,
+        min_fill_edge,
+        max_adverse_drop,
+        max_adverse_slippage,
+        0.05,
+    )
+}
+
+/// Walks the latest Polymarket L2 ask book to fill target USD notional with explicit market fee_rate
+/// (ETH/SOL/XRP 5m = 0.01; BTC 5m/15m = 0.05).
+/// Enforces:
+/// - Must have sufficient ask liquidity
+/// - VWAP must remain within [price_min, price_max]
+/// - Anti-falling-knife: rejects fills where ask crashed > max_adverse_drop below best_ask_at_sig
+/// - Anti-chase: rejects fills where ask jumped > max_adverse_slippage above best_ask_at_sig
+/// - Post-fill EV must remain > 0 and >= min_fill_edge
+#[allow(clippy::too_many_arguments)]
+pub fn walk_asks_for_fill_guarded_with_fee(
+    asks: &[BookLevel],
+    target_notional_usd: f64,
+    best_ask_at_sig: f64,
+    p_true: f64,
+    price_min: f64,
+    price_max: f64,
+    min_fill_edge: f64,
+    max_adverse_drop: f64,
+    max_adverse_slippage: f64,
+    fee_rate: f64,
 ) -> FillOutcome {
     if asks.is_empty() || target_notional_usd <= 0.0 {
         return FillOutcome {
@@ -245,7 +275,7 @@ pub fn walk_asks_for_fill_guarded(
 
     let vwap = filled_cost_ex_fee / filled_shares;
     let realized_slippage = vwap - best_ask_at_sig;
-    let fee_per_share = dynamic_taker_fee(vwap);
+    let fee_per_share = dynamic_taker_fee_with_rate(vwap, fee_rate);
     let ev_after = net_ev(p_true, vwap, fee_per_share, 0.0);
 
     // Anti-falling-knife guard #1: never fill below configured price_min band

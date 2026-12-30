@@ -14,6 +14,8 @@ use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Serialize)]
 struct ActiveConfigSummary {
+    market_asset: String,
+    taker_fee_rate: f64,
     window_min_secs: f64,
     window_max_secs: f64,
     price_min: f64,
@@ -63,6 +65,8 @@ struct ActiveConfigSummary {
 impl ActiveConfigSummary {
     fn from_cfg(cfg: &crate::config::AppConfig) -> Self {
         Self {
+            market_asset: cfg.market_asset.clone(),
+            taker_fee_rate: cfg.taker_fee_rate,
             window_min_secs: cfg.window_min_secs,
             window_max_secs: cfg.window_max_secs,
             price_min: cfg.price_min,
@@ -250,7 +254,7 @@ async fn paper_html_handler() -> Html<&'static str> {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>BTC 5m Shadow Paper Trading (/paper)</title>
+<title>Polymarket 5m Shadow Paper Trading (/paper)</title>
 <style>
   body { margin:0; padding:24px; background:#0B0D13; color:#fff; font-family:-apple-system,BlinkMacSystemFont,"Inter","Noto Sans TC",sans-serif; }
   .wrap { max-width:1160px; margin:0 auto; display:grid; gap:16px; }
@@ -271,7 +275,7 @@ async fn paper_html_handler() -> Html<&'static str> {
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
-      <h1 style="font-size:22px;">Polymarket BTC 5m 純影子紙上交易（方案 C v8 — 驗證優勢修復版）</h1>
+      <h1 id="title" style="font-size:22px;">Polymarket 5m 純影子紙上交易（方案 C v9）</h1>
       <div class="muted" id="sub">載入中...</div>
     </div>
     <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>
@@ -298,11 +302,14 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
+  const asset = ((d.active_config && d.active_config.market_asset) || 'eth').toUpperCase();
+  const feePct = (((d.active_config && d.active_config.taker_fee_rate) ?? 0.01) * 100).toFixed(1);
+  document.getElementById('title').textContent = `Polymarket ${asset} 5m 純影子紙上交易（${d.strategy_version || 'v9'} · Fee ${feePct}%）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
   document.getElementById('sub').textContent =
-    `BTC USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | HAR-σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | CLOB RTT ${rttTxt} | 模擬延遲 ${simLatTxt} | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'}`;
+    `${asset} USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | CLOB RTT ${rttTxt} | 模擬延遲 ${simLatTxt} | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED' : 'OK'}`;
   if(d.last_eval){
     const e = d.last_eval;
     const kTag = e.official_strike_locked ? '✓官方Chainlink' : '本地代理';

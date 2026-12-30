@@ -550,17 +550,29 @@ pub fn apply_market_prior_shrinkage(
     }
 }
 
-/// Dynamic Polymarket Taker Fee (verified 2026 schedule for BTC 5m/15m):
-/// Fee = 0.05 * P_mkt * (1 - P_mkt)
-pub fn dynamic_taker_fee(price: f64) -> f64 {
+/// Dynamic Polymarket Taker Fee with explicit market fee rate:
+/// Fee = fee_rate * P_mkt * (1 - P_mkt) (ETH/SOL/XRP 5m = 0.01; BTC 5m/15m = 0.05).
+pub fn dynamic_taker_fee_with_rate(price: f64, fee_rate: f64) -> f64 {
     let p = price.clamp(0.0, 1.0);
-    0.05 * p * (1.0 - p)
+    fee_rate.clamp(0.0, 0.20) * p * (1.0 - p)
 }
 
-/// Polymarket Post-Only Maker Rebate per share (verified Gamma feeSchedule: rebateRate = 0.20):
-/// Makers pay 0% taker fee and earn rebate_rate * dynamic_taker_fee(price).
+/// Dynamic Polymarket Taker Fee (legacy BTC 5m 0.05 schedule wrapper).
+#[allow(dead_code)]
+pub fn dynamic_taker_fee(price: f64) -> f64 {
+    dynamic_taker_fee_with_rate(price, 0.05)
+}
+
+/// Polymarket Post-Only Maker Rebate per share with explicit market fee rate:
+/// Makers pay 0% taker fee and earn rebate_rate * dynamic_taker_fee_with_rate(price, fee_rate).
+pub fn maker_rebate_per_share_with_rate(price: f64, fee_rate: f64, rebate_rate: f64) -> f64 {
+    dynamic_taker_fee_with_rate(price, fee_rate) * rebate_rate.clamp(0.0, 1.0)
+}
+
+/// Polymarket Post-Only Maker Rebate per share (legacy BTC 5m 0.05 wrapper).
+#[allow(dead_code)]
 pub fn maker_rebate_per_share(price: f64, rebate_rate: f64) -> f64 {
-    dynamic_taker_fee(price) * rebate_rate.clamp(0.0, 1.0)
+    maker_rebate_per_share_with_rate(price, 0.05, rebate_rate)
 }
 
 /// Net expected value per share.
