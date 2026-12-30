@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v9-eth5m";
+pub const STRATEGY_VERSION: &str = "plan-c-v10-perp";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -256,6 +256,15 @@ pub struct InnerState {
     pub plan_b_bankroll: f64,
     pub maker_bankroll: f64,
     pub active_maker_order: Option<PendingMakerOrder>,
+    /// Two-sided wide-spread Post-Only Maker slots (v10 complete-set MM)
+    pub active_maker_up: Option<PendingMakerOrder>,
+    pub active_maker_dn: Option<PendingMakerOrder>,
+    /// Per-window net filled lots for two-sided Maker (+ = long UP, - = long DN)
+    pub maker_window_inv: HashMap<String, i32>,
+    /// Rolling trailing 5s millisecond Binance Futures Perp mid-price history
+    pub perp_asset_hist: VecDeque<(f64, f64)>,
+    pub perp_btc_hist: VecDeque<(f64, f64)>,
+    pub perp_last_recv_ts: f64,
     /// Tracks settled/filled or in-flight direction per "ledger:window_id" to forbid opposing hedges
     pub filled_window_dir: HashMap<String, String>,
     /// 1-second sampled basis-neutral BTC/USD history (unix_sec, price)
@@ -396,6 +405,68 @@ impl InnerState {
         } else {
             (spot_now - past).max(0.0)
         }
+    }
+
+    /// Records a millisecond Binance Futures Perp mid-price tick (trimmed to trailing 5s, capped at 600).
+    pub fn record_perp_tick(&mut self, is_btc: bool, ts: f64, mid: f64) {
+        if !mid.is_finite() || mid <= 0.0 {
+            return;
+        }
+        self.perp_last_recv_ts = ts;
+        let q = if is_btc {
+            &mut self.perp_btc_hist
+        } else {
+            &mut self.perp_asset_hist
+        };
+        if let Some((last_ts, last_mid)) = q.back_mut() {
+            if (ts - *last_ts) < 0.015 {
+                *last_ts = ts;
+                *last_mid = mid;
+                return;
+            }
+        }
+        q.push_back((ts, mid));
+        while let Some(&(t0, _)) = q.front() {
+            if ts - t0 > 5.0 || q.len() > 600 {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Net adverse Binance Futures Perp move in basis points (>= 0) against `dir` over trailing `win_s`.
+    /// Returns `(asset_adv_bps, btc_adv_bps)`; stale feeds (> 2.0s) gracefully return 0.0.
+    pub fn perp_adverse_move_bps(&self, dir: &str, now_ts: f64, win_s: f64) -> (f64, f64) {
+        let calc = |q: &VecDeque<(f64, f64)>| -> f64 {
+            let Some(&(t_now, p_now)) = q.back() else {
+                return 0.0;
+            };
+            if now_ts - t_now > 2.0 || p_now <= 0.0 {
+                return 0.0;
+            }
+            let target = t_now - win_s;
+            let mut ref_p: Option<f64> = None;
+            for &(t, p) in q.iter().rev() {
+                if t <= target {
+                    ref_p = Some(p);
+                    break;
+                }
+            }
+            let Some(p_old) = ref_p.or_else(|| q.front().filter(|&&(t, _)| t_now - t >= win_s * 0.6).map(|x| x.1)) else {
+                return 0.0;
+            };
+            if p_old <= 0.0 {
+                return 0.0;
+            }
+            let ret_bps = (p_now - p_old) / p_old * 10_000.0;
+            if dir == "UP" {
+                (-ret_bps).max(0.0)
+            } else {
+                ret_bps.max(0.0)
+            }
+        };
+        (calc(&self.perp_asset_hist), calc(&self.perp_btc_hist))
     }
 
     /// Trailing 60s TWAP aligned to Chainlink's empirically verified 5s lag:
@@ -662,6 +733,12 @@ impl AppState {
                     plan_b_bankroll,
                     maker_bankroll,
                     active_maker_order: None,
+                    active_maker_up: None,
+                    active_maker_dn: None,
+                    maker_window_inv: HashMap::new(),
+                    perp_asset_hist: VecDeque::with_capacity(600),
+                    perp_btc_hist: VecDeque::with_capacity(600),
+                    perp_last_recv_ts: 0.0,
                     filled_window_dir,
                     price_history_1s: VecDeque::with_capacity(1200),
                     candle_twap_fallback: BTreeMap::new(),
@@ -843,6 +920,12 @@ mod tests {
             plan_b_bankroll: cfg.initial_bankroll,
             maker_bankroll: cfg.initial_bankroll,
             active_maker_order: None,
+            active_maker_up: None,
+            active_maker_dn: None,
+            maker_window_inv: HashMap::new(),
+            perp_asset_hist: VecDeque::new(),
+            perp_btc_hist: VecDeque::new(),
+            perp_last_recv_ts: 0.0,
             filled_window_dir: HashMap::new(),
             price_history_1s: VecDeque::new(),
             candle_twap_fallback: BTreeMap::new(),

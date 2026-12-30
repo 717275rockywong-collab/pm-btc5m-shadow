@@ -49,13 +49,20 @@ pub struct AppConfig {
     pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [< $0.70)
     pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [>= $0.80]
 
-    // Post-Only Maker Shadow Ledger parameters
-    pub maker_min_margin: f64,            // Minimum passive discount below p_true to quote a Maker bid
+    // Post-Only Maker Shadow Ledger parameters (v10: two-sided wide-spread Perp-guarded MM)
+    pub maker_min_margin: f64,            // Minimum passive discount below p_true (one-sided legacy mode)
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
     pub maker_min_p_true: f64,            // Minimum confidence required for one-sided Maker bids
     pub maker_price_min: f64,             // Min passive bid price
     pub maker_price_max: f64,             // Max passive bid price
     pub maker_rebate_rate: f64,           // Polymarket maker fee rebate share (verified 0.20)
+    pub maker_min_spread: f64,            // Minimum L2 spread required to quote Maker (default $0.03)
+    pub maker_two_sided: bool,            // true = inventory-balanced UP+DOWN complete-set MM
+
+    // Binance Futures Perp leading-indicator guard (ETHUSDT + BTCUSDT)
+    pub perp_guard_enabled: bool,
+    pub perp_cancel_bps_asset: f64,       // Cancel/block threshold in bps for ETH/BTC perp
+    pub perp_cancel_bps_btc: f64,         // Cross-asset BTCUSDT perp lead cancel/block threshold in bps
 
     // Virtual Fill Simulator 3-stage realistic latency (strictly READ-ONLY: zero real keys/orders)
     pub latency_min_ms: u64,
@@ -173,8 +180,8 @@ impl AppConfig {
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
             // Balanced 45/55 Bayesian shrinkage (ETH 5m Brier blend beats market at n=12,968)
             market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.45),
-            // Anti-falling-knife & anti-chase (+4c) microstructure guards
-            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.25),
+            // Anti-falling-knife & anti-chase (+4c) microstructure guards (max_div=0.15 drops losing |p-mid|>=0.18 slice)
+            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
             max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.04),
@@ -190,13 +197,20 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.008),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.006),
 
-            // Parallel Maker shadow quoting aligned with ETH 5m mid-band
+            // Two-sided wide-spread (>=3c) Perp-guarded Post-Only Maker shadow ledger
             maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
-            maker_max_secs: env_parse("MAKER_MAX_SECS", 180.0),
+            maker_max_secs: env_parse("MAKER_MAX_SECS", 260.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.55),
-            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.30),
-            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.75),
+            maker_price_min: env_parse("MAKER_PRICE_MIN", 0.15),
+            maker_price_max: env_parse("MAKER_PRICE_MAX", 0.85),
             maker_rebate_rate: env_parse("MAKER_REBATE_RATE", 0.20),
+            maker_min_spread: env_parse("MAKER_MIN_SPREAD", 0.03),
+            maker_two_sided: env_parse("MAKER_TWO_SIDED", true),
+
+            // Binance Futures Perp lead/cancel guard (empirically saved +0.54c to +1.26c/sh in 6/6 tests)
+            perp_guard_enabled: env_parse("PERP_GUARD_ENABLED", true),
+            perp_cancel_bps_asset: env_parse("PERP_CANCEL_BPS_ASSET", 0.40),
+            perp_cancel_bps_btc: env_parse("PERP_CANCEL_BPS_BTC", 0.35),
 
             // 3-stage realistic execution latency: EIP-712 sign + live CLOB RTT submit + queue + 10% tail spike
             latency_min_ms: env_parse("LATENCY_MIN_MS", 150),
@@ -338,21 +352,29 @@ impl AppConfig {
         if !(0.005..=0.20).contains(&self.maker_min_margin) {
             bail!("MAKER_MIN_MARGIN must be in [0.005, 0.20]");
         }
-        if self.maker_max_secs < self.window_min_secs || self.maker_max_secs > self.window_max_secs
-        {
-            bail!("MAKER_MAX_SECS must be within [WINDOW_MIN_SECS, WINDOW_MAX_SECS]");
+        if self.maker_max_secs < self.window_min_secs || self.maker_max_secs > 285.0 {
+            bail!("MAKER_MAX_SECS must be within [WINDOW_MIN_SECS, 285.0]");
         }
         if !(0.50..=0.95).contains(&self.maker_min_p_true) {
             bail!("MAKER_MIN_P_TRUE must be in [0.50, 0.95]");
         }
-        if self.maker_price_min < self.price_min || self.maker_price_min >= self.maker_price_max {
-            bail!("MAKER_PRICE_MIN must be in [PRICE_MIN, MAKER_PRICE_MAX)");
+        if self.maker_price_min < 0.05 || self.maker_price_min >= self.maker_price_max {
+            bail!("MAKER_PRICE_MIN must be in [0.05, MAKER_PRICE_MAX)");
         }
-        if self.maker_price_max < self.price_min || self.maker_price_max > self.price_max {
-            bail!("MAKER_PRICE_MAX must be within [PRICE_MIN, PRICE_MAX]");
+        if self.maker_price_max > 0.95 {
+            bail!("MAKER_PRICE_MAX must be <= 0.95");
         }
         if !(0.0..=0.50).contains(&self.maker_rebate_rate) {
             bail!("MAKER_REBATE_RATE must be in [0.0, 0.50]");
+        }
+        if !(0.01..=0.10).contains(&self.maker_min_spread) {
+            bail!("MAKER_MIN_SPREAD must be in [0.01, 0.10]");
+        }
+        if !(0.10..=10.0).contains(&self.perp_cancel_bps_asset) {
+            bail!("PERP_CANCEL_BPS_ASSET must be in [0.10, 10.0]");
+        }
+        if !(0.10..=10.0).contains(&self.perp_cancel_bps_btc) {
+            bail!("PERP_CANCEL_BPS_BTC must be in [0.10, 10.0]");
         }
         if self.latency_min_ms < 100
             || self.latency_max_ms > 2000

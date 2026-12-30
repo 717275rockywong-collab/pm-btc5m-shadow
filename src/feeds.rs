@@ -257,6 +257,79 @@ pub async fn run_binance_feed(state: AppState) {
     }
 }
 
+/// Read-only Binance Futures Perp combined bookTicker WS feed (`ETHUSDT` + `BTCUSDT`).
+/// Empirically leads Spot & Polymarket CLOB by 1-3s (5-6x tick frequency). Used strictly as a
+/// leading adverse-selection entry block and fast Maker cancel trigger — never alters feed_health.
+pub async fn run_binance_perp_feed(state: AppState) {
+    let streams = if state.cfg.market_asset == "btc" {
+        "btcusdt@bookTicker"
+    } else {
+        "ethusdt@bookTicker/btcusdt@bookTicker"
+    };
+    let url = format!("wss://fstream.binance.com/stream?streams={}", streams);
+    loop {
+        info!("Connecting read-only Binance Futures Perp WS (TCP_NODELAY): {}", url);
+        match connect_async_with_config(&url, None, true).await {
+            Ok((mut ws, _)) => {
+                info!("Binance Futures Perp WS connected ({})", streams);
+                loop {
+                    let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
+                    let msg = match next_msg {
+                        Ok(Some(m)) => m,
+                        Ok(None) => break,
+                        Err(_) => {
+                            warn!("Binance Futures Perp WS read timeout (15s); reconnecting");
+                            break;
+                        }
+                    };
+                    match msg {
+                        Ok(Message::Text(txt)) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                let (stream_s, data) = if let Some(st) = v["stream"].as_str() {
+                                    (st, &v["data"])
+                                } else {
+                                    (v["s"].as_str().unwrap_or(""), &v)
+                                };
+                                let is_btc = stream_s.to_ascii_lowercase().starts_with("btc");
+                                let bid = data["b"].as_str().and_then(|s| s.parse::<f64>().ok());
+                                let ask = data["a"].as_str().and_then(|s| s.parse::<f64>().ok());
+                                if let (Some(b), Some(a)) = (bid, ask) {
+                                    if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
+                                        let recv = now_sec();
+                                        let mid = (b + a) * 0.5;
+                                        let wake = {
+                                            let mut inner = state.inner.lock().unwrap();
+                                            inner.record_perp_tick(is_btc, recv, mid);
+                                            let (u_a, u_b) = inner.perp_adverse_move_bps("UP", recv, 0.45);
+                                            let (d_a, d_b) = inner.perp_adverse_move_bps("DOWN", recv, 0.45);
+                                            u_a >= 0.25 || d_a >= 0.25 || u_b >= 0.22 || d_b >= 0.22
+                                        };
+                                        if wake {
+                                            state.eval_notify.notify_one();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Message::Ping(p)) => {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        Err(e) => {
+                            warn!("Binance Futures Perp WS read error: {}", e);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Binance Futures Perp WS connect failed: {}", e);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
 /// Read-only Coinbase ticker + heartbeat WebSocket feed (TCP_NODELAY + read timeout + bounded heartbeat).
 pub async fn run_coinbase_feed(state: AppState) {
     let product = state.cfg.coinbase_product();
@@ -1567,6 +1640,12 @@ mod tests {
             plan_b_bankroll: 200.0,
             maker_bankroll: 200.0,
             active_maker_order: None,
+            active_maker_up: None,
+            active_maker_dn: None,
+            maker_window_inv: std::collections::HashMap::new(),
+            perp_asset_hist: std::collections::VecDeque::new(),
+            perp_btc_hist: std::collections::VecDeque::new(),
+            perp_last_recv_ts: 0.0,
             filled_window_dir: std::collections::HashMap::new(),
             price_history_1s: std::collections::VecDeque::new(),
             candle_twap_fallback: std::collections::BTreeMap::new(),

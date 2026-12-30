@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v9 (asset={} fee={:.2}% epoch={} READ-ONLY) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | oracle=${:.2}/{:.1}bps | alpha={:.2} | edge={:.1}% | latency=[{},{}]ms | kelly={:.2} | cap={:.2}%/{:.2}% | port={}",
+        "Starting pm-btc5m-shadow v10-perp (asset={} fee={:.2}% epoch={} READ-ONLY) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | div<={:.2} | perp_guard={} | maker_2s={} sp>={:.2} | port={}",
         cfg.asset_upper(),
         cfg.taker_fee_rate * 100.0,
         cfg.ledger_epoch,
@@ -34,15 +34,10 @@ async fn main() -> Result<()> {
         cfg.window_max_secs,
         cfg.price_min,
         cfg.price_max,
-        cfg.oracle_noise_usd,
-        cfg.oracle_noise_bps,
-        cfg.market_prior_alpha,
-        cfg.base_edge * 100.0,
-        cfg.latency_min_ms,
-        cfg.latency_max_ms,
-        cfg.kelly_multiplier,
-        cfg.max_exposure_pct * 100.0,
-        cfg.max_value_exposure_pct * 100.0,
+        cfg.max_model_market_divergence,
+        cfg.perp_guard_enabled,
+        cfg.maker_two_sided,
+        cfg.maker_min_spread,
         cfg.port
     );
 
@@ -51,8 +46,9 @@ async fn main() -> Result<()> {
     // Seed volatility regimes and recent TWAP60 proxy before/alongside live feeds
     feeds::seed_candles_from_coinbase(state.clone()).await;
 
-    // Spawn read-only market data feeds, CLOB WS, read-only CLOB RTT probe, official settlement poller, recorder, notifier, and Plan B/C orchestrator
+    // Spawn read-only market data feeds, Binance Futures Perp lead/cancel feed, CLOB WS, CLOB RTT probe, settlement poller, recorder, notifier, and orchestrator
     tokio::spawn(feeds::run_binance_feed(state.clone()));
+    tokio::spawn(feeds::run_binance_perp_feed(state.clone()));
     tokio::spawn(feeds::run_coinbase_feed(state.clone()));
     tokio::spawn(feeds::run_polymarket_poller(state.clone()));
     tokio::spawn(feeds::run_polymarket_ws(state.clone()));
