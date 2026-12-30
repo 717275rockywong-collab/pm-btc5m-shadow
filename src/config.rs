@@ -123,7 +123,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v6-opt-20261228".to_string());
+            .unwrap_or_else(|| "v9-eth5m-20261230".to_string());
 
         let market_asset = env::var("MARKET_ASSET")
             .ok()
