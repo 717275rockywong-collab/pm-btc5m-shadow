@@ -737,7 +737,7 @@ impl AppState {
                 let age = ((now_ts - q.recv_ts) * 1000.0) as i64;
                 let lag_ok = q
                     .exchange_ts
-                    .map(|ex| ((now_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
+                    .map(|ex| ((q.recv_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
                     .unwrap_or(true);
                 (age <= timeout_ms && lag_ok, age)
             }
@@ -749,10 +749,10 @@ impl AppState {
                 let alive_age = ((now_ts - q.alive_ts) * 1000.0) as i64;
                 let lag_ok = q
                     .exchange_ts
-                    .map(|ex| ((now_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
+                    .map(|ex| ((q.recv_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
                     .unwrap_or(true);
-                // Allow quiet-market heartbeat to bridge up to 30s without a ticker print, never forever
-                (alive_age <= timeout_ms && quote_age <= 30_000 && lag_ok, quote_age)
+                // Allow quiet-market heartbeat to bridge up to 60s without a ticker print, never forever
+                (alive_age <= timeout_ms && quote_age <= 60_000 && lag_ok, quote_age)
             }
             None => (false, -1),
         };
@@ -903,5 +903,63 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(format!("{tmp}-wal"));
         let _ = std::fs::remove_file(format!("{tmp}-shm"));
+    }
+
+    #[test]
+    fn coinbase_quiet_heartbeat_bridge_does_not_trip_clock_lag() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        let dir = format!("/tmp/pm_state_hb_test_{}", uuid::Uuid::new_v4());
+        cfg.data_dir = dir.clone();
+        cfg.calibration_file = format!("{dir}/calibration.json");
+        let (state, _rx) = AppState::new(cfg).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.binance = Some(CexQuote {
+                bid: 1545.0,
+                ask: 1545.1,
+                mid: 1545.05,
+                spread: 0.1,
+                exchange_ts: Some(now - 0.05),
+                recv_ts: now - 0.02,
+                alive_ts: now - 0.02,
+            });
+            // Quiet Coinbase ETH-USD: last ticker 12s ago (accurate clock), fresh heartbeat 0.5s ago
+            inner.coinbase = Some(CexQuote {
+                bid: 1544.0,
+                ask: 1544.2,
+                mid: 1544.1,
+                spread: 0.2,
+                exchange_ts: Some(now - 12.1),
+                recv_ts: now - 12.0,
+                alive_ts: now - 0.5,
+            });
+            inner.active_window = Some(ActiveWindow {
+                window_id: "eth-updown-5m-test".to_string(),
+                last_book_ts: now - 0.1,
+                ..Default::default()
+            });
+        }
+        let h = state.feed_health();
+        assert!(h.coinbase_ok && h.all_healthy, "quiet heartbeat should stay healthy: {h:?}");
+
+        // Stale heartbeat (>5s) must fail closed
+        state.inner.lock().unwrap().coinbase.as_mut().unwrap().alive_ts = now - 6.0;
+        let h_stale = state.feed_health();
+        assert!(!h_stale.coinbase_ok && !h_stale.all_healthy);
+
+        // Fresh heartbeat + genuine 10s transport/clock skew (recv_ts - exchange_ts = 10s) must fail closed
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let cb = inner.coinbase.as_mut().unwrap();
+            cb.alive_ts = now - 0.2;
+            cb.recv_ts = now - 1.0;
+            cb.exchange_ts = Some(now - 11.0);
+        }
+        let h_skew = state.feed_health();
+        assert!(!h_skew.coinbase_ok && !h_skew.all_healthy);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
