@@ -30,6 +30,10 @@ pub struct LedgerMetrics {
     pub avg_pred_prob_pct: f64,
     pub calibration_error_pct: f64,
     pub binned_ece_pct: f64,
+    pub brier_model: Option<f64>,
+    pub brier_market: Option<f64>,
+    pub brier_edge: Option<f64>,
+    pub t_stat: Option<f64>,
     pub adverse_selection_count: u64,
     pub adverse_selection_rate_pct: f64,
 }
@@ -49,6 +53,13 @@ pub struct RecentTradeRow {
     pub attribution: Option<String>,
     pub signal_ts: f64,
     pub latency_ms: f64,
+    pub skip_reason: Option<String>,
+    pub best_ask_at_sig: Option<f64>,
+    pub p_true_at_fill: Option<f64>,
+    pub realized_slippage: Option<f64>,
+    pub taker_fee: Option<f64>,
+    pub shares: Option<f64>,
+    pub notional_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,7 +410,7 @@ pub fn compute_ledger_metrics(
     };
 
     let mut stmt = conn.prepare(
-        "SELECT fill_status, won, p_true, net_pnl, attribution, skip_reason FROM paper_trades WHERE ledger_type = ?1 ORDER BY id ASC",
+        "SELECT fill_status, won, p_true, net_pnl, attribution, skip_reason, fill_price_vwap FROM paper_trades WHERE ledger_type = ?1 ORDER BY id ASC",
     )?;
     let rows = stmt.query_map(params![ledger_type], |r| {
         Ok((
@@ -409,6 +420,7 @@ pub fn compute_ledger_metrics(
             r.get::<_, Option<f64>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<f64>>(6)?,
         ))
     })?;
 
@@ -416,27 +428,42 @@ pub fn compute_ledger_metrics(
     let mut running = initial_bankroll;
     let mut wins = 0u64;
     let mut sum_pred = 0.0;
+    let mut brier_model_sum = 0.0;
+    let mut brier_market_sum = 0.0;
+    let mut brier_market_n = 0u64;
+    let mut pnl_vals: Vec<f64> = Vec::new();
     let mut bin_counts = [0u64; 10];
     let mut bin_pred_sum = [0.0f64; 10];
     let mut bin_win_sum = [0.0f64; 10];
 
     for row in rows {
-        let (status, won, p_true, net_pnl, attribution, skip_reason) = row?;
+        let (status, won, p_true, net_pnl, attribution, skip_reason, fill_price_vwap) = row?;
         m.total_signals += 1;
 
         if status == "FILLED" {
             m.filled_trades += 1;
             if let Some(w) = won {
                 m.settled_trades += 1;
-                if w == 1 {
+                let y = if w == 1 {
                     wins += 1;
-                }
+                    1.0
+                } else {
+                    0.0
+                };
                 sum_pred += p_true;
+                brier_model_sum += (p_true - y).powi(2);
+                if let Some(px) = fill_price_vwap {
+                    if px.is_finite() && px > 0.0 && px < 1.0 {
+                        brier_market_sum += (px - y).powi(2);
+                        brier_market_n += 1;
+                    }
+                }
                 let idx = ((p_true.clamp(0.0, 0.999999) * 10.0).floor() as usize).min(9);
                 bin_counts[idx] += 1;
                 bin_pred_sum[idx] += p_true;
-                bin_win_sum[idx] += if w == 1 { 1.0 } else { 0.0 };
+                bin_win_sum[idx] += y;
                 let pnl = net_pnl.unwrap_or(0.0);
+                pnl_vals.push(pnl);
                 running += pnl;
                 if running > peak {
                     peak = running;
@@ -479,6 +506,25 @@ pub fn compute_ledger_metrics(
             }
         }
         m.binned_ece_pct = ece * 100.0;
+        let brier_m = brier_model_sum / n;
+        m.brier_model = Some(brier_m);
+        if brier_market_n > 0 {
+            let brier_mk = brier_market_sum / brier_market_n as f64;
+            m.brier_market = Some(brier_mk);
+            m.brier_edge = Some(brier_m - brier_mk);
+        }
+        if pnl_vals.len() >= 2 {
+            let mean = pnl_vals.iter().sum::<f64>() / pnl_vals.len() as f64;
+            let var = pnl_vals
+                .iter()
+                .map(|x| (x - mean).powi(2))
+                .sum::<f64>()
+                / (pnl_vals.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            if sd > 1e-12 {
+                m.t_stat = Some(mean / (sd / (pnl_vals.len() as f64).sqrt()));
+            }
+        }
         m.adverse_selection_rate_pct = (m.adverse_selection_count as f64 / n) * 100.0;
     }
 
@@ -519,10 +565,12 @@ pub fn build_launch_gates(plan_c: &LedgerMetrics, initial_bankroll: f64) -> Vec<
     ]
 }
 
-pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms FROM paper_trades WHERE ledger_type IN ('plan_c', 'plan_b', 'probe') ORDER BY id DESC LIMIT ?1",
-    )?;
+fn query_recent_trades_sql(
+    conn: &Connection,
+    sql: &str,
+    limit: usize,
+) -> Result<Vec<RecentTradeRow>> {
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![limit as i64], |r| {
         Ok(RecentTradeRow {
             trade_uid: r.get(0)?,
@@ -538,6 +586,13 @@ pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeR
             attribution: r.get(10)?,
             signal_ts: r.get(11)?,
             latency_ms: r.get(12)?,
+            skip_reason: r.get(13)?,
+            best_ask_at_sig: r.get(14)?,
+            p_true_at_fill: r.get(15)?,
+            realized_slippage: r.get(16)?,
+            taker_fee: r.get(17)?,
+            shares: r.get(18)?,
+            notional_usd: r.get(19)?,
         })
     })?;
     let mut out = Vec::new();
@@ -547,32 +602,20 @@ pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeR
     Ok(out)
 }
 
+pub fn recent_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
+    query_recent_trades_sql(
+        conn,
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms, skip_reason, best_ask_at_sig, p_true_at_fill, realized_slippage, taker_fee, shares, notional_usd FROM paper_trades WHERE ledger_type IN ('plan_c', 'plan_b', 'probe') ORDER BY id DESC LIMIT ?1",
+        limit,
+    )
+}
+
 pub fn recent_maker_trades(conn: &Connection, limit: usize) -> Result<Vec<RecentTradeRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms FROM paper_trades WHERE ledger_type = 'maker' ORDER BY id DESC LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![limit as i64], |r| {
-        Ok(RecentTradeRow {
-            trade_uid: r.get(0)?,
-            ledger_type: r.get(1)?,
-            window_id: r.get(2)?,
-            direction: r.get(3)?,
-            bucket_id: r.get(4)?,
-            fill_status: r.get(5)?,
-            fill_price_vwap: r.get(6)?,
-            p_true: r.get(7)?,
-            ev_at_sig: r.get(8)?,
-            net_pnl: r.get(9)?,
-            attribution: r.get(10)?,
-            signal_ts: r.get(11)?,
-            latency_ms: r.get(12)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    query_recent_trades_sql(
+        conn,
+        "SELECT trade_uid, ledger_type, window_id, direction, bucket_id, fill_status, fill_price_vwap, p_true, ev_at_sig, net_pnl, attribution, signal_ts, latency_ms, skip_reason, best_ask_at_sig, p_true_at_fill, realized_slippage, taker_fee, shares, notional_usd FROM paper_trades WHERE ledger_type = 'maker' ORDER BY id DESC LIMIT ?1",
+        limit,
+    )
 }
 
 pub fn recent_events(conn: &Connection, limit: usize) -> Result<Vec<SystemEventRow>> {
@@ -724,7 +767,59 @@ mod tests {
         let m = compute_ledger_metrics(&conn2, "plan_c", 200.0).unwrap();
         assert!(m.calibration_error_pct < 1e-6);
         assert!((m.binned_ece_pct - 70.0).abs() < 1e-6);
+        // Model Brier = (0.7^2 + 0.7^2) / 2 = 0.49; fill_price_vwap NULL -> None
+        assert!((m.brier_model.unwrap() - 0.49).abs() < 1e-9);
+        assert!(m.brier_market.is_none());
+        assert!(m.t_stat.unwrap().abs() < 1e-9);
         drop(conn2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn brier_tstat_and_recent_trade_audit_fields_work() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pm_shadow_obs_test_{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_str = dir.join("shadow.db").to_string_lossy().to_string();
+        let conn = init_db(&db_str).unwrap();
+
+        conn.execute(
+            r#"INSERT INTO paper_trades (
+                trade_uid, ledger_type, window_id, direction, bucket_id, bucket_state_at_sig,
+                signal_ts, time_remaining_s, spot_s_at_sig, cex_spread_at_sig, strike_k,
+                sigma_ewma, vol_quantile, d2, p_fair, p_true, p_true_at_fill, best_ask_at_sig,
+                est_slippage, min_edge_used, ev_at_sig, kelly_fraction, w_k_at_sig, latency_ms,
+                fill_status, fill_price_vwap, realized_slippage, taker_fee, shares, notional_usd,
+                won, net_pnl, skip_reason, created_at
+            ) VALUES
+            ('obs-1','plan_c','w1','UP','LOW_LATE','ALLOW',1,30,1500,0.1,1500,0.0001,0.5,0,0.7,0.7,0.68,0.50,0.004,0.04,0.05,0.01,1,180,'FILLED',0.50,0.0,0.01,3.2,1.61,1,1.59,NULL,1),
+            ('obs-2','plan_c','w2','UP','LOW_LATE','ALLOW',2,30,1500,0.1,1500,0.0001,0.5,0,0.6,0.6,0.59,0.55,0.004,0.04,0.04,0.01,1,190,'FILLED',0.55,0.0,0.01,2.9,1.60,1,1.30,NULL,2),
+            ('obs-3','plan_c','w3','DOWN','LOW_LATE','ALLOW',3,30,1500,0.1,1500,0.0001,0.5,0,0.5,0.5,0.48,0.45,0.004,0.04,0.04,0.01,1,200,'MISSED_SLIPPAGE',0.49,0.04,0.0,0.0,0.0,NULL,NULL,'SLIPPAGE_EXCEEDED',3)"#,
+            [],
+        )
+        .unwrap();
+
+        let m = compute_ledger_metrics(&conn, "plan_c", 200.0).unwrap();
+        // Model Brier = ((0.7-1)^2 + (0.6-1)^2)/2 = (0.09+0.16)/2 = 0.125
+        // Market Brier = ((0.5-1)^2 + (0.55-1)^2)/2 = (0.25+0.2025)/2 = 0.22625
+        assert!((m.brier_model.unwrap() - 0.125).abs() < 1e-9);
+        assert!((m.brier_market.unwrap() - 0.22625).abs() < 1e-9);
+        assert!((m.brier_edge.unwrap() - (0.125 - 0.22625)).abs() < 1e-9);
+        assert!(m.t_stat.unwrap() > 5.0);
+
+        let rows = recent_trades(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        // DESC order: obs-3 first
+        assert_eq!(rows[0].skip_reason.as_deref(), Some("SLIPPAGE_EXCEEDED"));
+        assert!((rows[0].realized_slippage.unwrap() - 0.04).abs() < 1e-9);
+        assert!((rows[1].best_ask_at_sig.unwrap() - 0.55).abs() < 1e-9);
+        assert!((rows[1].p_true_at_fill.unwrap() - 0.59).abs() < 1e-9);
+        assert!((rows[1].shares.unwrap() - 2.9).abs() < 1e-9);
+        assert!((rows[1].notional_usd.unwrap() - 1.60).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

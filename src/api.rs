@@ -185,17 +185,32 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct PaperQuery {
+    trades_limit: Option<usize>,
+    maker_limit: Option<usize>,
+    events_limit: Option<usize>,
+}
+
+async fn paper_json_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<PaperQuery>,
+) -> impl IntoResponse {
     let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     let feed_health = state.feed_health();
     let notifications = state.notification_telemetry();
     let active_config = ActiveConfigSummary::from_cfg(&state.cfg);
     let initial = state.cfg.initial_bankroll;
 
+    let trades_limit = query.trades_limit.unwrap_or(500).clamp(1, 2000);
+    let maker_limit = query.maker_limit.unwrap_or(200).clamp(1, 2000);
+    let events_limit = query.events_limit.unwrap_or(60).clamp(1, 500);
+    let is_default_limits = trades_limit == 500 && maker_limit == 200 && events_limit == 60;
+
     let payload = {
         let mut inner = state.inner.lock().unwrap();
         let cached = match &inner.metrics_cache {
-            Some(c) if (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
+            Some(c) if is_default_limits && (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
             _ => {
                 let fresh = CachedApiMetrics {
                     cached_at_ts: now_ts,
@@ -203,11 +218,13 @@ async fn paper_json_handler(State(state): State<AppState>) -> impl IntoResponse 
                     plan_b: compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default(),
                     probe: compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default(),
                     maker: compute_ledger_metrics(&inner.db, "maker", initial).unwrap_or_default(),
-                    trades: recent_trades(&inner.db, 500).unwrap_or_default(),
-                    maker_trades: recent_maker_trades(&inner.db, 200).unwrap_or_default(),
-                    events: recent_events(&inner.db, 60).unwrap_or_default(),
+                    trades: recent_trades(&inner.db, trades_limit).unwrap_or_default(),
+                    maker_trades: recent_maker_trades(&inner.db, maker_limit).unwrap_or_default(),
+                    events: recent_events(&inner.db, events_limit).unwrap_or_default(),
                 };
-                inner.metrics_cache = Some(fresh.clone());
+                if is_default_limits {
+                    inner.metrics_cache = Some(fresh.clone());
+                }
                 fresh
             }
         };
@@ -289,7 +306,7 @@ async fn paper_html_handler() -> Html<&'static str> {
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <div>
-      <h1 id="title" style="font-size:22px;">Polymarket 5m 純影子紙上交易（方案 C v9）</h1>
+      <h1 id="title" style="font-size:22px;">Polymarket 5m 純影子紙上交易（方案 C）</h1>
       <div class="muted" id="sub">載入中...</div>
     </div>
     <span id="mode" class="badge pass">SHADOW_READ_ONLY</span>
@@ -297,7 +314,7 @@ async fn paper_html_handler() -> Html<&'static str> {
   <div class="card" id="evalbox" style="font-size:13px;"></div>
   <div class="grid4" id="gates"></div>
   <div class="card">
-    <h2 style="font-size:15px;">方案 B（純公式對照）vs 方案 C（主帳本）vs Maker（Post-Only 掛單對照）</h2>
+    <h2 style="font-size:15px;">方案 B（純公式對照）vs 方案 C（主帳本）vs Maker（Post-Only 歷史／對照）</h2>
     <table>
       <thead><tr><th>指標</th><th>方案 B (Taker 對照)</th><th>方案 C (Taker 主帳本)</th><th>Maker (Post-Only)</th></tr></thead>
       <tbody id="compare"></tbody>
@@ -313,12 +330,14 @@ async fn paper_html_handler() -> Html<&'static str> {
 </div>
 <script>
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtOpt = (v, digits=4, signed=false) => v == null ? '--' : `${signed && v >= 0 ? '+' : ''}${Number(v).toFixed(digits)}`;
 async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
   const asset = ((d.active_config && d.active_config.market_asset) || 'eth').toUpperCase();
   const feePct = (((d.active_config && d.active_config.taker_fee_rate) ?? 0.01) * 100).toFixed(1);
-  document.getElementById('title').textContent = `Polymarket ${asset} 5m 純影子紙上交易（${d.strategy_version || 'v9'} · Fee ${feePct}%）`;
+  const makerState = d.active_config && d.active_config.maker_enabled === false ? ' · Maker 已停用' : '';
+  document.getElementById('title').textContent = `Polymarket ${asset} 5m 純影子紙上交易（${d.strategy_version || 'v10'} · Fee ${feePct}%${makerState}）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
@@ -333,13 +352,15 @@ async function refresh(){
   document.getElementById('gates').innerHTML = d.gates.map(g =>
     `<div class="card"><div class="muted">${esc(g.label)}</div><div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;"><strong style="font-size:20px;">${esc(g.current_display)}</strong><span class="badge ${g.passed?'pass':'fail'}">${g.passed?'PASS':'FAIL'}</span></div></div>`
   ).join('');
-  const m = d.maker || {filled_trades:0,skip_rate_pct:0,actual_win_rate_pct:0,avg_pred_prob_pct:0,calibration_error_pct:0,binned_ece_pct:0,adverse_selection_rate_pct:0,blocked_by_bandit:0,net_pnl:0,max_drawdown_usd:0};
+  const m = d.maker || {filled_trades:0,skip_rate_pct:0,actual_win_rate_pct:0,avg_pred_prob_pct:0,calibration_error_pct:0,binned_ece_pct:0,brier_model:null,brier_market:null,brier_edge:null,t_stat:null,adverse_selection_rate_pct:0,blocked_by_bandit:0,net_pnl:0,max_drawdown_usd:0};
   const rows = [
     ['總成交筆數', d.plan_b.filled_trades, d.plan_c.filled_trades, m.filled_trades],
     ['跳過/未成交率', d.plan_b.skip_rate_pct.toFixed(1)+'%', d.plan_c.skip_rate_pct.toFixed(1)+'%', m.skip_rate_pct.toFixed(1)+'%'],
     ['實際勝率 / 預測勝率', `${d.plan_b.actual_win_rate_pct.toFixed(1)}% / ${d.plan_b.avg_pred_prob_pct.toFixed(1)}%`, `${d.plan_c.actual_win_rate_pct.toFixed(1)}% / ${d.plan_c.avg_pred_prob_pct.toFixed(1)}%`, `${m.actual_win_rate_pct.toFixed(1)}% / ${m.avg_pred_prob_pct.toFixed(1)}%`],
     ['平均校準偏差', d.plan_b.calibration_error_pct.toFixed(2)+'%', d.plan_c.calibration_error_pct.toFixed(2)+'%', m.calibration_error_pct.toFixed(2)+'%'],
     ['分箱 ECE (10-bin)', (d.plan_b.binned_ece_pct??0).toFixed(2)+'%', (d.plan_c.binned_ece_pct??0).toFixed(2)+'%', (m.binned_ece_pct??0).toFixed(2)+'%'],
+    ['Brier (模型/盤口/差)', `${fmtOpt(d.plan_b.brier_model)} / ${fmtOpt(d.plan_b.brier_market)} (${fmtOpt(d.plan_b.brier_edge,4,true)})`, `${fmtOpt(d.plan_c.brier_model)} / ${fmtOpt(d.plan_c.brier_market)} (${fmtOpt(d.plan_c.brier_edge,4,true)})`, `${fmtOpt(m.brier_model)} / ${fmtOpt(m.brier_market)} (${fmtOpt(m.brier_edge,4,true)})`],
+    ['顯著性 t-stat', fmtOpt(d.plan_b.t_stat,2,true), fmtOpt(d.plan_c.t_stat,2,true), fmtOpt(m.t_stat,2,true)],
     ['逆向選擇中招率', d.plan_b.adverse_selection_rate_pct.toFixed(1)+'%', d.plan_c.adverse_selection_rate_pct.toFixed(1)+'%', m.adverse_selection_rate_pct.toFixed(1)+'%'],
     ['攔截劣勢訊號', d.plan_b.blocked_by_bandit, d.plan_c.blocked_by_bandit, m.blocked_by_bandit],
     ['累計淨利 (USD)', '$'+d.plan_b.net_pnl.toFixed(2), '$'+d.plan_c.net_pnl.toFixed(2), '$'+m.net_pnl.toFixed(2)],

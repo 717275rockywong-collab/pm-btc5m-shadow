@@ -1981,7 +1981,7 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v10.4-taker (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_enabled={} maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator v10.5-obs (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_enabled={} maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
