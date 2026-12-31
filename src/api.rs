@@ -69,6 +69,14 @@ struct ActiveConfigSummary {
     watchdog_max_daily_drawdown_pct: f64,
     watchdog_max_consec_losses: u32,
     watchdog_consec_cooldown_mins: u64,
+    live_trading_enabled: bool,
+    live_require_gates: bool,
+    live_allow_minsize_bump: bool,
+    live_max_order_usd: f64,
+    live_max_daily_loss_usd: f64,
+    live_min_order_shares: f64,
+    live_order_type: String,
+    live_signature_type: u8,
 }
 
 impl ActiveConfigSummary {
@@ -129,6 +137,14 @@ impl ActiveConfigSummary {
             watchdog_max_daily_drawdown_pct: cfg.watchdog_max_daily_drawdown_pct,
             watchdog_max_consec_losses: cfg.watchdog_max_consec_losses,
             watchdog_consec_cooldown_mins: cfg.watchdog_consec_cooldown_mins,
+            live_trading_enabled: cfg.live_trading_enabled,
+            live_require_gates: cfg.live_require_gates,
+            live_allow_minsize_bump: cfg.live_allow_minsize_bump,
+            live_max_order_usd: cfg.live_max_order_usd,
+            live_max_daily_loss_usd: cfg.live_max_daily_loss_usd,
+            live_min_order_shares: cfg.live_min_order_shares,
+            live_order_type: cfg.live_order_type.clone(),
+            live_signature_type: cfg.live_signature_type,
         }
     }
 }
@@ -142,6 +158,7 @@ struct PaperSnapshotResponse {
     eval_latency_us: u64,
     execution_latency: crate::state::ExecutionLatencyTelemetry,
     notifications: crate::notifier::NotificationTelemetry,
+    live_status: crate::live_exec::LiveExecutionStatus,
     active_config: ActiveConfigSummary,
     initial_bankroll: f64,
     calibration_version: String,
@@ -181,7 +198,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let eval_latency_us = state.inner.lock().unwrap().last_eval_us;
     Json(serde_json::json!({
         "ok": true,
-        "mode": "SHADOW_READ_ONLY",
+        "mode": state.live_executor.mode_label(),
         "strategy_version": STRATEGY_VERSION,
         "ledger_epoch": state.cfg.ledger_epoch,
         "eval_latency_us": eval_latency_us,
@@ -250,6 +267,13 @@ async fn paper_json_handler(
 
         let gates = build_launch_gates(&cached.plan_c, initial);
         let all_gates_passed = gates.iter().all(|g| g.passed);
+        let utc_day = crate::live_exec::utc_day_string(now_ts);
+        let live_daily_stats =
+            db::compute_live_daily_stats(&inner.db, &utc_day).unwrap_or_default();
+        let live_recent_orders = db::recent_live_orders(&inner.db, 25).unwrap_or_default();
+        let live_status = state
+            .live_executor
+            .status_snapshot(live_daily_stats, live_recent_orders);
         let buckets = inner.bandit.snapshot_sorted();
         let execution_latency = inner.execution_latency_snapshot(now_ts);
         let active_window = inner.active_window.as_ref().map(|w| WindowSummary {
@@ -262,13 +286,14 @@ async fn paper_json_handler(
         });
 
         PaperSnapshotResponse {
-            mode: "SHADOW_READ_ONLY",
+            mode: state.live_executor.mode_label(),
             strategy_version: STRATEGY_VERSION,
             ledger_epoch: state.cfg.ledger_epoch.clone(),
             uptime_secs: (now_ts - inner.started_at_ts).max(0.0) as u64,
             eval_latency_us: inner.last_eval_us,
             execution_latency,
             notifications,
+            live_status,
             active_config,
             initial_bankroll: initial,
             calibration_version: inner.calibration.version_id.clone(),
@@ -356,7 +381,10 @@ async function refresh(){
   const asset = ((d.active_config && d.active_config.market_asset) || 'eth').toUpperCase();
   const feePct = (((d.active_config && d.active_config.taker_fee_rate) ?? 0.01) * 100).toFixed(1);
   const makerState = d.active_config && d.active_config.maker_enabled === false ? ' · Maker 已停用' : '';
-  document.getElementById('title').textContent = `Polymarket ${asset} 5m 純影子紙上交易（${d.strategy_version || 'v10'} · Fee ${feePct}%${makerState}）`;
+  const modeEl = document.getElementById('mode');
+  modeEl.textContent = d.mode || 'SHADOW_READ_ONLY';
+  modeEl.className = `badge ${d.mode === 'LIVE_ARMED' ? 'fail' : d.mode === 'LIVE_DISARMED' ? 'warn' : 'pass'}`;
+  document.getElementById('title').textContent = `Polymarket ${asset} 5m 執行監控（${d.strategy_version || 'v10'} · Fee ${feePct}%${makerState}）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
@@ -784,6 +812,11 @@ mod tests {
         cfg.bark_url = Some("https://api.day.app/SECRET_BARK".to_string());
         cfg.ntfy_url = Some("https://ntfy.sh/SECRET_TOPIC".to_string());
         cfg.ntfy_token = Some("SECRET_NTFY_TOKEN".to_string());
+        cfg.pm_private_key = Some(crate::config::RedactedSecret::new("0xSECRET_PM_PRIVATE_KEY_HEX".to_string()));
+        cfg.pm_funder_address = Some("0xSECRET_PM_FUNDER_ADDR".to_string());
+        cfg.pm_api_key = Some(crate::config::RedactedSecret::new("SECRET_PM_API_KEY".to_string()));
+        cfg.pm_api_secret = Some(crate::config::RedactedSecret::new("SECRET_PM_API_SECRET".to_string()));
+        cfg.pm_api_passphrase = Some(crate::config::RedactedSecret::new("SECRET_PM_API_PASS".to_string()));
 
         let summary = ActiveConfigSummary::from_cfg(&cfg);
         let json = serde_json::to_string(&summary).expect("serialize active_config");
@@ -793,10 +826,18 @@ mod tests {
             "SECRET_BARK",
             "SECRET_TOPIC",
             "SECRET_NTFY_TOKEN",
+            "SECRET_PM_PRIVATE_KEY_HEX",
+            "SECRET_PM_FUNDER_ADDR",
+            "SECRET_PM_API_KEY",
+            "SECRET_PM_API_SECRET",
+            "SECRET_PM_API_PASS",
             "admin_token",
             "discord_webhook",
             "bark_url",
             "ntfy_",
+            "pm_private_key",
+            "pm_funder_address",
+            "pm_api_",
         ] {
             assert!(
                 !json.contains(forbidden),

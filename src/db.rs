@@ -311,6 +311,44 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
             is_active       INTEGER NOT NULL DEFAULT 0,
             created_at      REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS live_orders (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            live_uid                TEXT UNIQUE NOT NULL,
+            shadow_trade_uid        TEXT,
+            window_id               TEXT NOT NULL,
+            direction               TEXT NOT NULL CHECK (direction IN ('UP', 'DOWN')),
+            asset_id                TEXT NOT NULL,
+            is_v2_position          INTEGER NOT NULL DEFAULT 0,
+            order_type              TEXT NOT NULL,
+            status                  TEXT NOT NULL,
+            limit_price             REAL,
+            requested_shares        REAL,
+            requested_notional_usd  REAL,
+            best_ask_at_sig         REAL NOT NULL,
+            p_true                  REAL NOT NULL,
+            min_edge_used           REAL NOT NULL,
+            fee_rate                REAL NOT NULL,
+            clob_order_id           TEXT,
+            clob_status             TEXT,
+            filled_shares           REAL NOT NULL DEFAULT 0.0,
+            filled_cost_usd         REAL NOT NULL DEFAULT 0.0,
+            avg_fill_price          REAL,
+            estimated_fee_usd       REAL NOT NULL DEFAULT 0.0,
+            submit_latency_ms       REAL,
+            trade_ids_json          TEXT,
+            tx_hashes_json          TEXT,
+            error_msg               TEXT,
+            utc_day                 TEXT NOT NULL,
+            settled_ts              REAL,
+            won                     INTEGER,
+            net_pnl                 REAL,
+            created_at              REAL NOT NULL,
+            updated_at              REAL NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_live_orders_window_status ON live_orders(window_id, status);
+        CREATE INDEX IF NOT EXISTS idx_live_orders_utc_day ON live_orders(utc_day, status);
         "#,
     )?;
     // Safe idempotent migration for existing v5 SQLite databases
@@ -641,6 +679,229 @@ pub fn recent_events(conn: &Connection, limit: usize) -> Result<Vec<SystemEventR
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveOrderRow {
+    pub live_uid: String,
+    pub shadow_trade_uid: Option<String>,
+    pub window_id: String,
+    pub direction: String,
+    pub asset_id: String,
+    pub is_v2_position: bool,
+    pub order_type: String,
+    pub status: String,
+    pub limit_price: Option<f64>,
+    pub requested_shares: Option<f64>,
+    pub requested_notional_usd: Option<f64>,
+    pub best_ask_at_sig: f64,
+    pub p_true: f64,
+    pub min_edge_used: f64,
+    pub fee_rate: f64,
+    pub clob_order_id: Option<String>,
+    pub clob_status: Option<String>,
+    pub filled_shares: f64,
+    pub filled_cost_usd: f64,
+    pub avg_fill_price: Option<f64>,
+    pub estimated_fee_usd: f64,
+    pub submit_latency_ms: Option<f64>,
+    pub error_msg: Option<String>,
+    pub utc_day: String,
+    pub settled_ts: Option<f64>,
+    pub won: Option<bool>,
+    pub net_pnl: Option<f64>,
+    pub created_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LiveDailyStats {
+    pub utc_day: String,
+    pub realized_pnl_usd: f64,
+    pub open_exposure_usd: f64,
+    pub ambiguous_count: u64,
+    pub submitted_count: u64,
+    pub filled_count: u64,
+    pub rejected_count: u64,
+    pub skipped_count: u64,
+}
+
+pub fn has_active_live_order_for_window(conn: &Connection, window_id: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM live_orders
+            WHERE window_id = ?1
+              AND status IN ('RESERVED', 'SUBMITTING', 'MATCHED', 'LIVE', 'DELAYED', 'FILLED', 'AMBIGUOUS_TIMEOUT')
+        )
+        "#,
+        params![window_id],
+        |r| r.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+pub fn has_live_skip_for_window_dir_status(
+    conn: &Connection,
+    window_id: &str,
+    direction: &str,
+    status: &str,
+) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_orders WHERE window_id = ?1 AND direction = ?2 AND status = ?3)",
+        params![window_id, direction, status],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+pub fn compute_live_daily_stats(conn: &Connection, utc_day: &str) -> Result<LiveDailyStats> {
+    let mut stats = LiveDailyStats {
+        utc_day: utc_day.to_string(),
+        ..Default::default()
+    };
+    let mut stmt = conn.prepare(
+        "SELECT status, requested_notional_usd, filled_cost_usd, estimated_fee_usd, won, net_pnl FROM live_orders WHERE utc_day = ?1",
+    )?;
+    let rows = stmt.query_map(params![utc_day], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<f64>>(1)?,
+            r.get::<_, f64>(2)?,
+            r.get::<_, f64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Option<f64>>(5)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (status, req_notional, filled_cost, est_fee, won, net_pnl) = row?;
+        match status.as_str() {
+            "RESERVED" | "SUBMITTING" | "LIVE" | "DELAYED" => {
+                stats.submitted_count += 1;
+                stats.open_exposure_usd += req_notional.unwrap_or(0.0).max(0.0);
+            }
+            "AMBIGUOUS_TIMEOUT" => {
+                stats.submitted_count += 1;
+                stats.ambiguous_count += 1;
+                stats.open_exposure_usd += req_notional.unwrap_or(0.0).max(0.0);
+            }
+            "FILLED" | "MATCHED" => {
+                stats.submitted_count += 1;
+                stats.filled_count += 1;
+                if won.is_some() {
+                    stats.realized_pnl_usd += net_pnl.unwrap_or(0.0);
+                } else {
+                    stats.open_exposure_usd += (filled_cost + est_fee).max(0.0);
+                }
+            }
+            "REJECTED" | "UNMATCHED" | "FAILED_BUILD" | "FAILED_SIGN" => {
+                stats.submitted_count += 1;
+                if status != "UNMATCHED" {
+                    stats.rejected_count += 1;
+                }
+            }
+            _ => {
+                stats.skipped_count += 1;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+pub fn recent_live_orders(conn: &Connection, limit: usize) -> Result<Vec<LiveOrderRow>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT
+            live_uid, shadow_trade_uid, window_id, direction, asset_id, is_v2_position,
+            order_type, status, limit_price, requested_shares, requested_notional_usd,
+            best_ask_at_sig, p_true, min_edge_used, fee_rate, clob_order_id, clob_status,
+            filled_shares, filled_cost_usd, avg_fill_price, estimated_fee_usd, submit_latency_ms,
+            error_msg, utc_day, settled_ts, won, net_pnl, created_at
+        FROM live_orders
+        ORDER BY id DESC
+        LIMIT ?1
+        "#,
+    )?;
+    let rows = stmt.query_map(params![limit as i64], |r| {
+        Ok(LiveOrderRow {
+            live_uid: r.get(0)?,
+            shadow_trade_uid: r.get(1)?,
+            window_id: r.get(2)?,
+            direction: r.get(3)?,
+            asset_id: r.get(4)?,
+            is_v2_position: r.get::<_, i64>(5)? != 0,
+            order_type: r.get(6)?,
+            status: r.get(7)?,
+            limit_price: r.get(8)?,
+            requested_shares: r.get(9)?,
+            requested_notional_usd: r.get(10)?,
+            best_ask_at_sig: r.get(11)?,
+            p_true: r.get(12)?,
+            min_edge_used: r.get(13)?,
+            fee_rate: r.get(14)?,
+            clob_order_id: r.get(15)?,
+            clob_status: r.get(16)?,
+            filled_shares: r.get(17)?,
+            filled_cost_usd: r.get(18)?,
+            avg_fill_price: r.get(19)?,
+            estimated_fee_usd: r.get(20)?,
+            submit_latency_ms: r.get(21)?,
+            error_msg: r.get(22)?,
+            utc_day: r.get(23)?,
+            settled_ts: r.get(24)?,
+            won: r.get::<_, Option<i64>>(25)?.map(|v| v != 0),
+            net_pnl: r.get(26)?,
+            created_at: r.get(27)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub type SettledLiveOrder = (String, String, bool, f64, f64);
+
+/// Settles filled live orders for a resolved window.
+/// Returns `(live_uid, direction, won, filled_shares, est_net_pnl)`.
+pub fn settle_live_orders_for_window(
+    conn: &Connection,
+    window_id: &str,
+    outcome: i64,
+    settle_ts: f64,
+) -> Result<Vec<SettledLiveOrder>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT live_uid, direction, filled_shares, filled_cost_usd, estimated_fee_usd
+        FROM live_orders
+        WHERE window_id = ?1
+          AND status IN ('FILLED', 'MATCHED')
+          AND filled_shares > 0.0
+          AND won IS NULL
+        "#,
+    )?;
+    let pending: Vec<(String, String, f64, f64, f64)> = stmt
+        .query_map(params![window_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    let mut settled = Vec::new();
+    for (uid, dir, shares, cost, est_fee) in pending {
+        let won = (dir == "UP" && outcome == 1) || (dir == "DOWN" && outcome == 0);
+        let payout = if won { shares } else { 0.0 };
+        let net_pnl = payout - cost - est_fee;
+        conn.execute(
+            "UPDATE live_orders SET settled_ts = ?1, won = ?2, net_pnl = ?3, updated_at = ?4 WHERE live_uid = ?5",
+            params![settle_ts, if won { 1 } else { 0 }, net_pnl, settle_ts, uid],
+        )?;
+        settled.push((uid, dir, won, shares, net_pnl));
+    }
+    Ok(settled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,6 +1085,65 @@ mod tests {
         assert!((rows[1].p_true_at_fill.unwrap() - 0.59).abs() < 1e-9);
         assert!((rows[1].shares.unwrap() - 2.9).abs() < 1e-9);
         assert!((rows[1].notional_usd.unwrap() - 1.60).abs() < 1e-9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_orders_idempotency_stats_and_settlement_work() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pm_shadow_live_test_{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_str = dir.join("shadow.db").to_string_lossy().to_string();
+        let conn = init_db(&db_str).unwrap();
+
+        assert!(!has_active_live_order_for_window(&conn, "w1").unwrap());
+        conn.execute(
+            r#"INSERT INTO live_orders (
+                live_uid, shadow_trade_uid, window_id, direction, asset_id, is_v2_position,
+                order_type, status, limit_price, requested_shares, requested_notional_usd,
+                best_ask_at_sig, p_true, min_edge_used, fee_rate, filled_shares, filled_cost_usd,
+                estimated_fee_usd, utc_day, created_at, updated_at
+            ) VALUES
+            ('l-1','c-1','w1','UP','123',1,'FAK','FILLED',0.40,5.0,2.01,0.38,0.52,0.04,0.01,5.0,1.95,0.01,'2026-12-31',1.0,1.0),
+            ('l-2','c-2','w2','DOWN','456',1,'FAK','AMBIGUOUS_TIMEOUT',0.40,5.0,2.02,0.38,0.52,0.04,0.01,0.0,0.0,0.0,'2026-12-31',2.0,2.0),
+            ('l-skip','c-3','w3','UP','789',1,'FAK','SKIPPED_BELOW_MIN_SIZE',NULL,NULL,NULL,0.38,0.50,0.04,0.01,0.0,0.0,0.0,'2026-12-31',3.0,3.0)"#,
+            [],
+        )
+        .unwrap();
+
+        assert!(has_active_live_order_for_window(&conn, "w1").unwrap());
+        assert!(has_active_live_order_for_window(&conn, "w2").unwrap());
+        assert!(!has_active_live_order_for_window(&conn, "w3").unwrap());
+        assert!(has_live_skip_for_window_dir_status(
+            &conn,
+            "w3",
+            "UP",
+            "SKIPPED_BELOW_MIN_SIZE"
+        ));
+
+        let stats_before = compute_live_daily_stats(&conn, "2026-12-31").unwrap();
+        assert_eq!(stats_before.filled_count, 1);
+        assert_eq!(stats_before.ambiguous_count, 1);
+        assert_eq!(stats_before.skipped_count, 1);
+        assert!((stats_before.open_exposure_usd - (1.96 + 2.02)).abs() < 1e-9);
+
+        // Settle w1 as UP win -> payout 5.0 - cost 1.95 - fee 0.01 = +3.04
+        let settled = settle_live_orders_for_window(&conn, "w1", 1, 100.0).unwrap();
+        assert_eq!(settled.len(), 1);
+        assert!(settled[0].2);
+        assert!((settled[0].4 - 3.04).abs() < 1e-9);
+
+        let stats_after = compute_live_daily_stats(&conn, "2026-12-31").unwrap();
+        assert!((stats_after.realized_pnl_usd - 3.04).abs() < 1e-9);
+        assert!((stats_after.open_exposure_usd - 2.02).abs() < 1e-9);
+
+        let rows = recent_live_orders(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].live_uid, "l-skip");
 
         let _ = fs::remove_dir_all(&dir);
     }

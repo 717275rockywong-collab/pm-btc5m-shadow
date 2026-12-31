@@ -2,6 +2,27 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::env;
 
+/// Secret wrapper that redacts values in `Debug` output so credentials never leak to logs.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedSecret(String);
+
+impl RedactedSecret {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub port: u16,
@@ -68,7 +89,7 @@ pub struct AppConfig {
     pub perp_cancel_bps_asset: f64,       // Cancel/block threshold in bps for ETH/BTC perp
     pub perp_cancel_bps_btc: f64,         // Cross-asset BTCUSDT perp lead cancel/block threshold in bps
 
-    // Virtual Fill Simulator 3-stage realistic latency (strictly READ-ONLY: zero real keys/orders)
+    // Virtual Fill Simulator 3-stage realistic latency
     pub latency_min_ms: u64,
     pub latency_max_ms: u64,
     pub sign_latency_min_ms: u64,
@@ -94,6 +115,29 @@ pub struct AppConfig {
     // Fail-Closed Feed protection
     pub feed_heartbeat_timeout_ms: u64,
     pub feed_max_clock_lag_ms: u64,
+
+    // Optional Live Execution Adapter (plan_c Taker only; strictly disabled by default)
+    pub live_trading_enabled: bool,
+    pub live_ack_risk: bool,
+    pub live_require_gates: bool,
+    pub live_allow_minsize_bump: bool,
+    pub live_clob_host: String,
+    pub live_max_order_usd: f64,
+    pub live_max_daily_loss_usd: f64,
+    pub live_min_order_shares: f64,
+    pub live_order_type: String,
+    pub live_signature_type: u8,
+    pub live_order_timeout_ms: u64,
+    #[serde(skip_serializing)]
+    pub pm_private_key: Option<RedactedSecret>,
+    #[serde(skip_serializing)]
+    pub pm_funder_address: Option<String>,
+    #[serde(skip_serializing)]
+    pub pm_api_key: Option<RedactedSecret>,
+    #[serde(skip_serializing)]
+    pub pm_api_secret: Option<RedactedSecret>,
+    #[serde(skip_serializing)]
+    pub pm_api_passphrase: Option<RedactedSecret>,
 
     // Push notifications (Discord Webhook / Bark / ntfy.sh; secrets injected via `fly secrets set`)
     #[serde(skip_serializing)]
@@ -247,6 +291,33 @@ impl AppConfig {
 
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
+
+            live_trading_enabled: env_parse("LIVE_TRADING_ENABLED", false),
+            live_ack_risk: env::var("LIVE_ACK_RISK")
+                .map(|v| v.trim() == "YES_I_ACCEPT_LOSS_RISK")
+                .unwrap_or(false),
+            live_require_gates: env_parse("LIVE_REQUIRE_GATES", true),
+            live_allow_minsize_bump: env_parse("LIVE_ALLOW_MINSIZE_BUMP", false),
+            live_clob_host: env::var("LIVE_CLOB_HOST")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://clob.polymarket.com".to_string()),
+            live_max_order_usd: env_parse("LIVE_MAX_ORDER_USD", 2.50),
+            live_max_daily_loss_usd: env_parse("LIVE_MAX_DAILY_LOSS_USD", 6.00),
+            live_min_order_shares: env_parse("LIVE_MIN_ORDER_SHARES", 5.0),
+            live_order_type: env::var("LIVE_ORDER_TYPE")
+                .ok()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "FAK".to_string()),
+            live_signature_type: env_parse("PM_SIGNATURE_TYPE", 0),
+            live_order_timeout_ms: env_parse("LIVE_ORDER_TIMEOUT_MS", 6000),
+            pm_private_key: env_nonempty("PM_PRIVATE_KEY").map(RedactedSecret::new),
+            pm_funder_address: env_nonempty("PM_FUNDER_ADDRESS"),
+            pm_api_key: env_nonempty("PM_API_KEY").map(RedactedSecret::new),
+            pm_api_secret: env_nonempty("PM_API_SECRET").map(RedactedSecret::new),
+            pm_api_passphrase: env_nonempty("PM_API_PASSPHRASE").map(RedactedSecret::new),
 
             discord_webhook_url: env_nonempty("DISCORD_WEBHOOK_URL"),
             admin_token: env_nonempty("ADMIN_TOKEN"),
@@ -476,6 +547,92 @@ impl AppConfig {
                 bail!("NTFY_URL cannot target polymarket.com (SHADOW_READ_ONLY)");
             }
         }
+        // Live execution invariants (always validated; credentials strictly required only when enabled)
+        if !self.live_max_order_usd.is_finite()
+            || self.live_max_order_usd <= 0.0
+            || self.live_max_order_usd > 50.0
+        {
+            bail!("LIVE_MAX_ORDER_USD must be finite and in (0.0, 50.0]");
+        }
+        if !self.live_max_daily_loss_usd.is_finite()
+            || self.live_max_daily_loss_usd <= 0.0
+            || self.live_max_daily_loss_usd > 100.0
+        {
+            bail!("LIVE_MAX_DAILY_LOSS_USD must be finite and in (0.0, 100.0]");
+        }
+        if !self.live_min_order_shares.is_finite()
+            || !(1.0..=100.0).contains(&self.live_min_order_shares)
+        {
+            bail!("LIVE_MIN_ORDER_SHARES must be finite and in [1.0, 100.0]");
+        }
+        if self.live_order_type != "FAK" && self.live_order_type != "FOK" {
+            bail!("LIVE_ORDER_TYPE must be 'FAK' or 'FOK'");
+        }
+        if self.live_signature_type > 3 {
+            bail!("PM_SIGNATURE_TYPE must be 0 (EOA), 1 (Proxy), 2 (GnosisSafe), or 3 (Poly1271)");
+        }
+        if !(1500..=30_000).contains(&self.live_order_timeout_ms) {
+            bail!("LIVE_ORDER_TIMEOUT_MS must be in [1500, 30000]");
+        }
+        if !is_allowed_clob_host(&self.live_clob_host) {
+            bail!(
+                "LIVE_CLOB_HOST must be an HTTPS Polymarket CLOB origin (e.g. https://clob.polymarket.com)"
+            );
+        }
+        let api_creds_count = [
+            self.pm_api_key.is_some(),
+            self.pm_api_secret.is_some(),
+            self.pm_api_passphrase.is_some(),
+        ]
+        .into_iter()
+        .filter(|&x| x)
+        .count();
+        if api_creds_count != 0 && api_creds_count != 3 {
+            bail!("PM_API_KEY, PM_API_SECRET, and PM_API_PASSPHRASE must either all be set or all be omitted");
+        }
+        if let Some(ref k) = self.pm_api_key {
+            if uuid::Uuid::parse_str(k.expose()).is_err() {
+                bail!("PM_API_KEY must be a valid UUID");
+            }
+        }
+        if self.live_trading_enabled {
+            if !self.live_ack_risk {
+                bail!("LIVE_TRADING_ENABLED=true requires LIVE_ACK_RISK=YES_I_ACCEPT_LOSS_RISK");
+            }
+            if self.admin_token.is_none() {
+                bail!("LIVE_TRADING_ENABLED=true requires ADMIN_TOKEN to be set");
+            }
+            let pk = self.pm_private_key.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("LIVE_TRADING_ENABLED=true requires PM_PRIVATE_KEY via environment secret")
+            })?;
+            if !is_valid_hex_private_key(pk.expose()) {
+                bail!("PM_PRIVATE_KEY must be a 64-hex-character secp256k1 private key");
+            }
+            match self.live_signature_type {
+                0 => {
+                    if self.pm_funder_address.is_some() {
+                        bail!("PM_FUNDER_ADDRESS must not be set when PM_SIGNATURE_TYPE=0 (EOA)");
+                    }
+                }
+                3 => {
+                    let funder = self.pm_funder_address.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "PM_FUNDER_ADDRESS is required when PM_SIGNATURE_TYPE=3 (Poly1271)"
+                        )
+                    })?;
+                    if !is_valid_nonzero_evm_address(funder) {
+                        bail!("PM_FUNDER_ADDRESS must be a valid non-zero 0x-prefixed EVM address");
+                    }
+                }
+                _ => {
+                    if let Some(ref funder) = self.pm_funder_address {
+                        if !is_valid_nonzero_evm_address(funder) {
+                            bail!("PM_FUNDER_ADDRESS must be a valid non-zero 0x-prefixed EVM address");
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -526,5 +683,93 @@ impl AppConfig {
 
     pub fn notifier_config_path(&self) -> String {
         format!("{}/notifier_config.json", self.data_dir)
+    }
+}
+
+fn is_allowed_clob_host(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let host = rest.split(':').next().unwrap_or("").to_ascii_lowercase();
+    host == "clob.polymarket.com" || host == "clob-v2.polymarket.com"
+}
+
+fn is_valid_hex_private_key(raw: &str) -> bool {
+    let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X")).unwrap_or(raw.trim());
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_nonzero_evm_address(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) else {
+        return false;
+    };
+    hex.len() == 40
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && hex.bytes().any(|b| b != b'0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_secret_never_prints_value_in_debug() {
+        let s = RedactedSecret::new("0xdeadbeef_super_secret".to_string());
+        let dbg = format!("{s:?}");
+        assert_eq!(dbg, "[REDACTED]");
+        assert!(!dbg.contains("deadbeef"));
+    }
+
+    #[test]
+    fn live_config_fails_closed_on_missing_ack_admin_or_funder() {
+        let mut cfg = AppConfig::from_env().expect("default config disabled is valid");
+        assert!(!cfg.live_trading_enabled);
+        assert!(cfg.live_require_gates);
+        assert!(!cfg.live_allow_minsize_bump);
+
+        cfg.live_trading_enabled = true;
+        assert!(cfg.validate_invariants().is_err());
+
+        cfg.live_ack_risk = true;
+        assert!(cfg.validate_invariants().is_err());
+
+        cfg.admin_token = Some("tok_123".to_string());
+        assert!(cfg.validate_invariants().is_err());
+
+        // Dummy test-only hex string (never a real key)
+        cfg.pm_private_key = Some(RedactedSecret::new(format!("0x{}", "1".repeat(64))));
+        cfg.live_signature_type = 0;
+        assert!(cfg.validate_invariants().is_ok());
+
+        // EOA with funder must fail
+        cfg.pm_funder_address = Some(format!("0x{}", "2".repeat(40)));
+        assert!(cfg.validate_invariants().is_err());
+
+        // Poly1271 with valid non-zero funder passes
+        cfg.live_signature_type = 3;
+        assert!(cfg.validate_invariants().is_ok());
+
+        // Poly1271 with zero funder fails
+        cfg.pm_funder_address = Some(format!("0x{}", "0".repeat(40)));
+        assert!(cfg.validate_invariants().is_err());
+
+        // Poly1271 without funder fails
+        cfg.pm_funder_address = None;
+        assert!(cfg.validate_invariants().is_err());
+
+        // Partial API credentials fail
+        cfg.live_signature_type = 0;
+        cfg.pm_api_key = Some(RedactedSecret::new(uuid::Uuid::nil().to_string()));
+        assert!(cfg.validate_invariants().is_err());
+
+        // Non-Polymarket host fails
+        cfg.pm_api_key = None;
+        cfg.live_clob_host = "https://evil.example.com".to_string();
+        assert!(cfg.validate_invariants().is_err());
     }
 }

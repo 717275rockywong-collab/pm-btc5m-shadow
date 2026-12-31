@@ -702,6 +702,56 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
             params![settle_px, outcome, ts, win_id],
         );
 
+        if let Ok(settled_live) = db::settle_live_orders_for_window(&inner.db, &win_id, outcome, ts) {
+            if !settled_live.is_empty() {
+                let utc_day = crate::live_exec::utc_day_string(ts);
+                let live_stats = db::compute_live_daily_stats(&inner.db, &utc_day).unwrap_or_default();
+                for (live_uid, dir, won, shares, net_pnl) in settled_live {
+                    info!(
+                        "[LIVE SETTLED] {} {} {} won={} shares={:.2} est_net_pnl=${:+.3} daily_pnl=${:+.2}",
+                        win_id, dir, live_uid, won, shares, net_pnl, live_stats.realized_pnl_usd
+                    );
+                    db::log_event(
+                        &inner.db,
+                        "LIVE_ORDER_SETTLED",
+                        if won { "INFO" } else { "WARN" },
+                        &format!(
+                            "Live order {} {} {} won={} shares={:.2} est_net_pnl=${:+.2} daily_pnl=${:+.2}",
+                            win_id, dir, live_uid, won, shares, net_pnl, live_stats.realized_pnl_usd
+                        ),
+                        None,
+                    );
+                    pending_alerts.push(NotifyMessage {
+                        title: format!(
+                            "{} Live 結算{} {:+.2} USD",
+                            if won { "✅" } else { "❌" },
+                            if won { "盈利" } else { "虧損" },
+                            net_pnl
+                        ),
+                        body: format!(
+                            "窗口: {win_id} | 方向: {dir} | 份額: {shares:.2}\n今日 Live 已實現 PnL: `${:+.2}` / 上限 `-${:.2}`",
+                            live_stats.realized_pnl_usd, state.cfg.live_max_daily_loss_usd
+                        ),
+                        priority: if live_stats.realized_pnl_usd <= -state.cfg.live_max_daily_loss_usd {
+                            NotifyPriority::High
+                        } else {
+                            NotifyPriority::Normal
+                        },
+                        tag: if won { "white_check_mark" } else { "x" },
+                    });
+                }
+                if live_stats.realized_pnl_usd <= -state.cfg.live_max_daily_loss_usd {
+                    let msg = format!(
+                        "Daily live loss cap reached (realized=${:+.2} <= -${:.2}); blocking new live orders until 00:00 UTC",
+                        live_stats.realized_pnl_usd, state.cfg.live_max_daily_loss_usd
+                    );
+                    warn!("[LIVE] {msg}");
+                    db::log_event(&inner.db, "LIVE_DAILY_LOSS_CAP", "CRITICAL", &msg, None);
+                }
+                inner.metrics_cache = None;
+            }
+        }
+
         let trades: Vec<ClosableTradeRow> = {
             let Ok(mut stmt) = inner.db.prepare(
                 r#"
@@ -1515,6 +1565,7 @@ fn evaluate_once(
 
     let cfg = &state.cfg;
     let mut signal_batches_to_spawn: Vec<(u64, Vec<PendingSignal>)> = Vec::new();
+    let mut live_orders_to_spawn: Vec<crate::live_exec::LiveOrderRequest> = Vec::new();
     let mut blocked_to_record: Vec<(PendingSignal, &'static str, String)> = Vec::new();
 
     let mut auto_reset_alert: Option<NotifyMessage> = None;
@@ -1974,6 +2025,56 @@ fn evaluate_once(
                                 let mut sig = base_sig;
                                 sig.kelly_fraction = kf;
                                 sig.target_notional_usd = notional;
+                                if state.live_executor.is_armed() {
+                                    let (asset_id, is_v2_position) = if dir == "UP" {
+                                        match win.up_position_id.as_ref() {
+                                            Some(pid) => (pid.clone(), true),
+                                            None => (win.up_token_id.clone(), false),
+                                        }
+                                    } else {
+                                        match win.down_position_id.as_ref() {
+                                            Some(pid) => (pid.clone(), true),
+                                            None => (win.down_token_id.clone(), false),
+                                        }
+                                    };
+                                    let all_gates_passed = db::compute_ledger_metrics(
+                                        &inner.db,
+                                        "plan_c",
+                                        cfg.initial_bankroll,
+                                    )
+                                    .map(|m| {
+                                        db::build_launch_gates(&m, cfg.initial_bankroll)
+                                            .iter()
+                                            .all(|g| g.passed)
+                                    })
+                                    .unwrap_or(false);
+                                    live_orders_to_spawn.push(
+                                        crate::live_exec::LiveOrderRequest {
+                                            shadow_trade_uid: sig.trade_uid.clone(),
+                                            window_id: win.window_id.clone(),
+                                            direction: dir,
+                                            asset_id,
+                                            is_v2_position,
+                                            tick_size: if win.tick_size > 0.0 {
+                                                win.tick_size
+                                            } else {
+                                                0.001
+                                            },
+                                            market_min_size: if win.order_min_size > 0.0 {
+                                                win.order_min_size
+                                            } else {
+                                                cfg.live_min_order_shares
+                                            },
+                                            best_ask_at_sig: best_ask,
+                                            p_true,
+                                            min_edge_used: min_edge_k,
+                                            fee_rate: win_fee_rate,
+                                            target_notional_usd: notional,
+                                            all_gates_passed,
+                                            signal_ts: ts,
+                                        },
+                                    );
+                                }
                                 dir_batch.push(sig);
                             }
                         }
@@ -2019,6 +2120,13 @@ fn evaluate_once(
 
     for (sig, status, reason) in blocked_to_record {
         record_blocked_signal(state, &sig, status, &reason);
+    }
+
+    for live_req in live_orders_to_spawn {
+        tokio::spawn(crate::live_exec::submit_plan_c_order(
+            state.clone(),
+            live_req,
+        ));
     }
 
     for (latency_ms, batch) in signal_batches_to_spawn {

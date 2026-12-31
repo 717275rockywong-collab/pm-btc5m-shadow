@@ -521,6 +521,28 @@ fn lock_official_strike_locked(
     (raw_off_opt, stored_offset)
 }
 
+fn parse_string_list_field(v: &Value) -> Vec<String> {
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|x| {
+                x.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| x.as_u64().map(|n| n.to_string()))
+            })
+            .collect();
+    }
+    if let Some(s) = v.as_str() {
+        return serde_json::from_str::<Vec<String>>(s).unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn parse_f64_field(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
 /// Discovers active Polymarket 5m crypto market via Gamma /events API (capturing official Chainlink
 /// `eventMetadata.priceToBeat` and live `feeSchedule`) and polls UP/DOWN CLOB L2
 /// books as fallback when the real-time CLOB WebSocket is not fresh.
@@ -538,6 +560,11 @@ pub async fn run_polymarket_poller(state: AppState) {
     let mut cached_cond = String::new();
     let mut cached_up = String::new();
     let mut cached_dn = String::new();
+    let mut cached_up_pos: Option<String> = None;
+    let mut cached_dn_pos: Option<String> = None;
+    let mut cached_min_size: f64 = state.cfg.live_min_order_shares;
+    let mut cached_tick_size: f64 = 0.001;
+    let mut cached_neg_risk: bool = false;
     let mut cached_fee_rate = state.cfg.taker_fee_rate;
     let mut cached_rebate_rate = state.cfg.maker_rebate_rate;
     let mut cached_official_ptb: Option<f64> = None;
@@ -551,6 +578,11 @@ pub async fn run_polymarket_poller(state: AppState) {
         if cached_slug != slug || cached_up.is_empty() || cached_dn.is_empty() {
             cached_official_ptb = None;
             last_ptb_poll_ts = 0.0;
+            cached_up_pos = None;
+            cached_dn_pos = None;
+            cached_min_size = state.cfg.live_min_order_shares;
+            cached_tick_size = 0.001;
+            cached_neg_risk = false;
             cached_fee_rate = state.cfg.taker_fee_rate;
             cached_rebate_rate = state.cfg.maker_rebate_rate;
             let gamma_url = format!("https://gamma-api.polymarket.com/events?slug={}", slug);
@@ -562,9 +594,19 @@ pub async fn run_polymarket_poller(state: AppState) {
                         }
                         if let Some(mkt) = ev["markets"].as_array().and_then(|ms| ms.first()) {
                             let cond_id = mkt["conditionId"].as_str().unwrap_or(&slug).to_string();
-                            let tokens_raw = mkt["clobTokenIds"].as_str().unwrap_or("[]");
-                            let token_ids: Vec<String> =
-                                serde_json::from_str(tokens_raw).unwrap_or_default();
+                            let token_ids = parse_string_list_field(&mkt["clobTokenIds"]);
+                            let pos_ids = parse_string_list_field(&mkt["positionIds"]);
+                            if let Some(ms) = parse_f64_field(&mkt["orderMinSize"])
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                            {
+                                cached_min_size = ms;
+                            }
+                            if let Some(ts) = parse_f64_field(&mkt["orderPriceMinTickSize"])
+                                .filter(|v| v.is_finite() && *v > 0.0 && *v < 0.5)
+                            {
+                                cached_tick_size = ts;
+                            }
+                            cached_neg_risk = mkt["negRisk"].as_bool().unwrap_or(false);
                             if let Some(r) = mkt["feeSchedule"]["rate"]
                                 .as_f64()
                                 .filter(|v| v.is_finite() && (0.0..=0.20).contains(v))
@@ -582,9 +624,20 @@ pub async fn run_polymarket_poller(state: AppState) {
                                 cached_cond = cond_id;
                                 cached_up = token_ids[0].clone();
                                 cached_dn = token_ids[1].clone();
+                                if pos_ids.len() >= 2 {
+                                    cached_up_pos = Some(pos_ids[0].clone());
+                                    cached_dn_pos = Some(pos_ids[1].clone());
+                                }
                                 info!(
-                                    "Discovered active window: {} (fee_rate={:.3}, rebate={:.2}, official_ptb={:?})",
-                                    cached_slug, cached_fee_rate, cached_rebate_rate, cached_official_ptb
+                                    "Discovered active window: {} (fee_rate={:.3}, rebate={:.2}, min_size={:.1}, tick={:.4}, v2_pos={}, neg_risk={}, official_ptb={:?})",
+                                    cached_slug,
+                                    cached_fee_rate,
+                                    cached_rebate_rate,
+                                    cached_min_size,
+                                    cached_tick_size,
+                                    cached_up_pos.is_some(),
+                                    cached_neg_risk,
+                                    cached_official_ptb
                                 );
                             }
                         }
@@ -772,6 +825,11 @@ pub async fn run_polymarket_poller(state: AppState) {
                         condition_id: cached_cond.clone(),
                         up_token_id: cached_up.clone(),
                         down_token_id: cached_dn.clone(),
+                        up_position_id: cached_up_pos.clone(),
+                        down_position_id: cached_dn_pos.clone(),
+                        order_min_size: cached_min_size,
+                        tick_size: cached_tick_size,
+                        neg_risk: cached_neg_risk,
                         open_ts: bucket_start as f64,
                         close_ts: (bucket_start + 300) as f64,
                         taker_fee_rate: cached_fee_rate,

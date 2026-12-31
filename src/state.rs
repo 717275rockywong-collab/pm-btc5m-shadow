@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v10.8-sig50";
+pub const STRATEGY_VERSION: &str = "plan-c-v10.9-liveexec";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -79,6 +79,15 @@ pub struct ActiveWindow {
     pub condition_id: String,
     pub up_token_id: String,
     pub down_token_id: String,
+    /// Polymarket V2/V3 position IDs from Gamma `positionIds` (selects Exchange V3 signing when present)
+    pub up_position_id: Option<String>,
+    pub down_position_id: Option<String>,
+    /// Live Gamma `orderMinSize` in shares (5.0 on current ETH 5m markets)
+    pub order_min_size: f64,
+    /// Live Gamma `orderPriceMinTickSize` (0.001 on current ETH 5m markets)
+    pub tick_size: f64,
+    /// Live Gamma `negRisk` flag
+    pub neg_risk: bool,
     pub open_ts: f64,
     pub close_ts: f64,
     /// Live Gamma feeSchedule.rate for this market (ETH 5m = 0.01, BTC 5m = 0.05)
@@ -551,6 +560,7 @@ impl InnerState {
 pub struct AppState {
     pub cfg: Arc<AppConfig>,
     pub inner: Arc<Mutex<InnerState>>,
+    pub live_executor: Arc<crate::live_exec::LiveExecutor>,
     pub eval_notify: Arc<Notify>,
     pub window_notify: Arc<Notify>,
     pub notify_tx: mpsc::Sender<NotifyMessage>,
@@ -714,11 +724,13 @@ impl AppState {
 
         let clob_rtt_probe_enabled = cfg.clob_rtt_probe_enabled;
         let runtime_notify = load_runtime_config(&cfg.notifier_config_path(), &cfg);
+        let live_executor = crate::live_exec::LiveExecutor::from_config(&cfg);
         let (notify_tx, notify_rx) = mpsc::channel(64);
 
         Ok((
             Self {
                 cfg: Arc::new(cfg),
+                live_executor,
                 eval_notify: Arc::new(Notify::new()),
                 window_notify: Arc::new(Notify::new()),
                 notify_tx,

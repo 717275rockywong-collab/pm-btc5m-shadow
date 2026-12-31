@@ -4,6 +4,7 @@ mod db;
 mod defense;
 mod engine;
 mod feeds;
+mod live_exec;
 mod notifier;
 mod pricing;
 mod simulator;
@@ -11,7 +12,7 @@ mod state;
 
 use anyhow::Result;
 use config::AppConfig;
-use state::AppState;
+use state::{AppState, STRATEGY_VERSION};
 use std::net::SocketAddr;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -25,10 +26,13 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     info!(
-        "Starting pm-btc5m-shadow v10.5-obs (asset={} fee={:.2}% epoch={} READ-ONLY) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | div<={:.2} | perp_guard={} | maker_enabled={} maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s | port={}",
+        "Starting pm-btc5m-shadow {} (asset={} fee={:.2}% epoch={} live_enabled={} require_gates={}) | bankroll=${:.2} | T=[{:.0},{:.0}]s | price=[{:.2},{:.2}] | div<={:.2} | perp_guard={} | maker_enabled={} | port={}",
+        STRATEGY_VERSION,
         cfg.asset_upper(),
         cfg.taker_fee_rate * 100.0,
         cfg.ledger_epoch,
+        cfg.live_trading_enabled,
+        cfg.live_require_gates,
         cfg.initial_bankroll,
         cfg.window_min_secs,
         cfg.window_max_secs,
@@ -37,15 +41,14 @@ async fn main() -> Result<()> {
         cfg.max_model_market_divergence,
         cfg.perp_guard_enabled,
         cfg.maker_enabled,
-        cfg.maker_two_sided,
-        cfg.maker_min_spread,
-        cfg.maker_lot_shares,
-        cfg.maker_min_fv_edge,
-        cfg.maker_fill_cooldown_secs,
         cfg.port
     );
 
     let (state, notify_rx) = AppState::new(cfg)?;
+
+    if state.cfg.live_trading_enabled {
+        state.live_executor.startup_preflight(&state).await;
+    }
 
     // Seed volatility regimes and recent TWAP60 proxy before/alongside live feeds
     feeds::seed_candles_from_coinbase(state.clone()).await;

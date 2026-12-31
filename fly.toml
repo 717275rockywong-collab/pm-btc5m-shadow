@@ -83,6 +83,18 @@ primary_region = "fra"
   NOTIFY_ON_SETTLE = "true"
   NOTIFY_ON_ALERT = "true"
   NOTIFY_SUMMARY_INTERVAL_MINS = "240"
+  # Live execution adapter (Plan C Taker only; strictly disabled by default)
+  # To arm later, set secrets locally via `fly secrets set` — NEVER commit private keys or API secrets here.
+  LIVE_TRADING_ENABLED = "false"
+  LIVE_REQUIRE_GATES = "true"
+  LIVE_ALLOW_MINSIZE_BUMP = "false"
+  LIVE_CLOB_HOST = "https://clob.polymarket.com"
+  LIVE_MAX_ORDER_USD = "2.50"
+  LIVE_MAX_DAILY_LOSS_USD = "6.00"
+  LIVE_MIN_ORDER_SHARES = "5.0"
+  LIVE_ORDER_TYPE = "FAK"
+  PM_SIGNATURE_TYPE = "0"
+  LIVE_ORDER_TIMEOUT_MS = "6000"
 
 [mounts]
   source = "shadow_data"
