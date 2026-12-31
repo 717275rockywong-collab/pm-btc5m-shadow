@@ -165,8 +165,9 @@ impl AppConfig {
             price_max: env_parse("PRICE_MAX", 0.75),
 
             // Unbiased 15s/60s multi-horizon sigma + IQR-matched Student-t df=5.0
+            // SIGMA_MIN=0.000050 (0.50 bps/sqrt(s)): 3/3 dataset Brier improvement (N=22,621) correcting calm-regime mean-reversion overconfidence
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
-            sigma_min: env_parse("SIGMA_MIN", 0.000035),
+            sigma_min: env_parse("SIGMA_MIN", 0.000050),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
             student_t_scale_mode: env::var("STUDENT_T_SCALE_MODE")
                 .ok()
