@@ -49,7 +49,8 @@ pub struct AppConfig {
     pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [< $0.70)
     pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [>= $0.80]
 
-    // Post-Only Maker Shadow Ledger parameters (v10.1: fixed-share, FV-guarded, two-sided wide-spread MM)
+    // Post-Only Maker Shadow Ledger parameters (v10.4: paused by default via MAKER_ENABLED=false; history preserved)
+    pub maker_enabled: bool,              // Master switch for passive Maker shadow quotes (false = zero quotes/latency noise)
     pub maker_min_margin: f64,            // Minimum passive discount below p_true (one-sided legacy mode)
     pub maker_max_secs: f64,              // Only rest passive Maker bids inside final N seconds
     pub maker_min_p_true: f64,            // Minimum confidence required for one-sided Maker bids
@@ -200,7 +201,8 @@ impl AppConfig {
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.008),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.006),
 
-            // Two-sided wide-spread (>=3c) fixed-share FV-guarded Perp-guarded Post-Only Maker shadow ledger
+            // Two-sided wide-spread (>=4c) fixed-share Perp-guarded Post-Only Maker shadow ledger (paused by default)
+            maker_enabled: env_parse("MAKER_ENABLED", false),
             maker_min_margin: env_parse("MAKER_MIN_MARGIN", 0.055),
             maker_max_secs: env_parse("MAKER_MAX_SECS", 260.0),
             maker_min_p_true: env_parse("MAKER_MIN_P_TRUE", 0.55),

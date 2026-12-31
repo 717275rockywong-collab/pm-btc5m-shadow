@@ -1340,6 +1340,19 @@ fn step_maker_shadow_locked(
     ctx: &MakerStepCtx<'_>,
     last_attempt_ts: &mut HashMap<String, (f64, f64)>,
 ) {
+    if !cfg.maker_enabled {
+        if inner.active_maker_up.is_some()
+            || inner.active_maker_dn.is_some()
+            || inner.active_maker_order.is_some()
+            || !inner.maker_window_inv.is_empty()
+        {
+            inner.active_maker_up = None;
+            inner.active_maker_dn = None;
+            inner.active_maker_order = None;
+            inner.maker_window_inv.clear();
+        }
+        return;
+    }
     let win_fee_rate = if ctx.win.taker_fee_rate > 0.0 {
         ctx.win.taker_fee_rate
     } else {
@@ -1968,12 +1981,13 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v10.3-sp4 (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator v10.4-taker (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_enabled={} maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
         state.cfg.max_model_market_divergence,
         state.cfg.perp_guard_enabled,
+        state.cfg.maker_enabled,
         state.cfg.maker_two_sided,
         state.cfg.maker_min_spread,
         state.cfg.maker_lot_shares,
@@ -2260,7 +2274,8 @@ mod tests {
 
     #[test]
     fn v10_perp_guard_and_two_sided_maker_spread_gate() {
-        let cfg = AppConfig::from_env().unwrap();
+        let mut cfg = AppConfig::from_env().unwrap();
+        assert!(!cfg.maker_enabled, "MAKER_ENABLED must default to false");
         assert!(cfg.perp_guard_enabled);
         assert!(cfg.maker_two_sided);
         assert!((cfg.maker_min_spread - 0.04).abs() < 1e-12);
@@ -2285,7 +2300,6 @@ mod tests {
         assert!(dn_eth > 1.4 && dn_btc == 0.0);
         assert_eq!(up_eth, 0.0);
 
-        // Two-sided Maker skips 3c spread cleanly, then quotes BOTH sides on 4c spread (even when p_true == mid)
         let win = ActiveWindow {
             window_id: "eth-updown-5m-mm".to_string(),
             open_ts: 900.0,
@@ -2329,6 +2343,15 @@ mod tests {
         };
         // Reset perp quiet
         inner.perp_asset_hist.clear();
+
+        // With default maker_enabled=false, even a 4c wide book produces zero quotes and zero latency samples
+        let ctx_4c_off = mk_ctx(0.04, 1020.0);
+        step_maker_shadow_locked(&mut inner, &cfg, &ctx_4c_off, &mut attempts);
+        assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
+        assert_eq!(inner.exec_latency_samples, 0);
+
+        // Opt-in maker_enabled=true: skips 3c spread cleanly, then quotes BOTH sides on 4c spread
+        cfg.maker_enabled = true;
         let ctx_3c = mk_ctx(0.03, 1020.0);
         step_maker_shadow_locked(&mut inner, &cfg, &ctx_3c, &mut attempts);
         assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
@@ -2346,13 +2369,23 @@ mod tests {
         assert!(inner.active_maker_up.as_ref().unwrap().cancel_effective_ts.is_some());
         assert!(inner.active_maker_dn.as_ref().unwrap().cancel_effective_ts.is_none());
 
+        // Toggling maker_enabled=false clears lingering in-memory resting orders immediately
+        let mut off_cfg = cfg.clone();
+        off_cfg.maker_enabled = false;
+        inner.maker_window_inv.insert("eth-updown-5m-mm".to_string(), 3.0);
+        step_maker_shadow_locked(&mut inner, &off_cfg, &ctx_cx, &mut attempts);
+        assert!(inner.active_maker_up.is_none() && inner.active_maker_dn.is_none());
+        assert!(inner.maker_window_inv.is_empty());
+
         drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn v10_1_maker_equal_shares_cooldown_and_fv_guard() {
-        let cfg = AppConfig::from_env().unwrap();
+        let mut cfg = AppConfig::from_env().unwrap();
+        assert!(!cfg.maker_enabled);
+        cfg.maker_enabled = true;
         assert!((cfg.maker_lot_shares - 3.0).abs() < 1e-12);
         assert!((cfg.maker_min_fv_edge - 0.0).abs() < 1e-12);
         assert!((cfg.maker_fill_cooldown_secs - 3.0).abs() < 1e-12);
