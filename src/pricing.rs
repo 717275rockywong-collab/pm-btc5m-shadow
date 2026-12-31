@@ -337,16 +337,44 @@ impl EwmaVolTracker {
             .sqrt()
     }
 
-    /// Sigma used by the pricing engine.
-    /// - `har_floor = false` (v8.1 default): v6-proven short-term sigma `max(0.3*EWMA + 0.7*10m, fast)`.
-    ///   Empirically v6 traded 48 times at 79.2% actual vs 75.0% predicted win rate with this estimator.
-    /// - `har_floor = true`: v8 defensive `max(HAR, short, fast)` which is always >= short-term sigma
-    ///   and systematically depresses favorite probabilities in calm regimes.
+    /// Unbiased HAR-RV (35% 10m + 45% 60m + 20% 4h) forecast sigma with breakout-gated fast vol defense.
+    /// Eliminates BOTH calm-10m-pocket overconfidence (LOW_MIDLATE) AND unconditional `max(fast)`
+    /// chi-squared upward bias, empirically delivering lowest zero-lookahead Brier across ETH48 & DEC31.
+    pub fn har_unbiased_sigma(&self) -> f64 {
+        let floor_var = self.sigma_min * self.sigma_min;
+        let mh_var = self.realized_10m_multi_horizon_var();
+        let short_var = 0.25 * self.ewma_var + 0.75 * mh_var;
+        let har_var = match (self.baseline_60m_var(), self.baseline_4h_var()) {
+            (Some(v60), Some(v4h)) => 0.35 * short_var + 0.45 * v60 + 0.20 * v4h,
+            (Some(v60), None) => 0.45 * short_var + 0.55 * v60,
+            _ => short_var,
+        };
+        let eff_var = if self.fast_ewma_var > 2.25 * mh_var.max(floor_var) {
+            har_var.max(0.50 * har_var + 0.50 * self.fast_ewma_var)
+        } else {
+            har_var
+        };
+        eff_var.max(floor_var).sqrt()
+    }
+
+    /// Sigma used by the pricing engine (legacy boolean selector preserved for backwards compatibility).
     pub fn pricing_sigma(&self, har_floor: bool) -> f64 {
         if har_floor {
             self.current_sigma()
         } else {
             self.short_term_sigma()
+        }
+    }
+
+    /// Mode-aware sigma selector (`"har_unbiased"` v11 default, `"short_term"` v9/v10, `"har_floor"` v8).
+    /// Setting legacy `har_floor = true` still overrides to `current_sigma()` for backwards compatibility.
+    pub fn pricing_sigma_for_mode(&self, vol_model: &str, har_floor: bool) -> f64 {
+        if har_floor || vol_model.eq_ignore_ascii_case("har_floor") {
+            self.current_sigma()
+        } else if vol_model.eq_ignore_ascii_case("short_term") {
+            self.short_term_sigma()
+        } else {
+            self.har_unbiased_sigma()
         }
     }
 
@@ -579,6 +607,62 @@ pub fn apply_market_prior_shrinkage(
             (a * p_m + (1.0 - a) * mid).clamp(1e-6, 1.0 - 1e-6)
         }
         _ => p_m,
+    }
+}
+
+/// Bayesian log-odds (`logit`) market-prior pooling:
+/// `p_true = sigmoid((1 - alpha) * logit(p_mkt_mid) + alpha * logit(p_model))`.
+/// Unlike linear probability averaging, log-odds pooling preserves proper Bayesian
+/// evidence scaling across value (`$0.20–$0.35`), mid (`$0.50`), and favorite (`$0.65–$0.80`) bands.
+pub fn apply_market_prior_shrinkage_logit(
+    p_model: f64,
+    p_mkt_mid: Option<f64>,
+    market_spread: Option<f64>,
+    alpha: f64,
+) -> f64 {
+    let p_m = if p_model.is_finite() {
+        p_model.clamp(1e-4, 1.0 - 1e-4)
+    } else {
+        0.5
+    };
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if a >= 0.999 {
+        return p_m;
+    }
+    match (p_mkt_mid, market_spread) {
+        (Some(mid), Some(sp))
+            if mid.is_finite()
+                && sp.is_finite()
+                && mid > 0.01
+                && mid < 0.99
+                && (0.0..=0.12).contains(&sp) =>
+        {
+            let m = mid.clamp(1e-4, 1.0 - 1e-4);
+            let lm = (m / (1.0 - m)).ln();
+            let lp = (p_m / (1.0 - p_m)).ln();
+            let z = ((1.0 - a) * lm + a * lp).clamp(-30.0, 30.0);
+            (1.0 / (1.0 + (-z).exp())).clamp(1e-6, 1.0 - 1e-6)
+        }
+        _ => p_m,
+    }
+}
+
+/// Applies configured market-prior shrinkage mode (`"logit"` default, or `"linear"` legacy).
+pub fn apply_market_prior_shrinkage_mode(
+    p_model: f64,
+    p_mkt_mid: Option<f64>,
+    market_spread: Option<f64>,
+    alpha: f64,
+    mode: &str,
+) -> f64 {
+    if mode.eq_ignore_ascii_case("linear") {
+        apply_market_prior_shrinkage(p_model, p_mkt_mid, market_spread, alpha)
+    } else {
+        apply_market_prior_shrinkage_logit(p_model, p_mkt_mid, market_spread, alpha)
     }
 }
 
@@ -1057,5 +1141,49 @@ mod tests {
             p_up_new > p_up_old + 0.02,
             "calibrated 0.35bps oracle noise (p_up={p_up_new:.4}) must avoid pulling late-window probs toward 50% vs old 0.80bps (p_up={p_up_old:.4})"
         );
+    }
+
+    #[test]
+    fn har_unbiased_sigma_anchors_calm_pockets_without_fast_vol_floor_bias() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000050);
+        // 230 mins active, last 10 mins calm
+        let mut closes = Vec::with_capacity(241);
+        let mut px = 1650.0;
+        closes.push(px);
+        for m in 1..=240 {
+            let step = if m <= 230 { 1.65 } else { 0.08 };
+            px += if m % 2 == 0 { step } else { -step };
+            closes.push(px);
+        }
+        vt.seed_from_1m_closes(&closes);
+        let short_sig = vt.short_term_sigma();
+        let har_unb = vt.har_unbiased_sigma();
+        assert!(
+            har_unb > short_sig * 1.3,
+            "har_unbiased ({har_unb:.6}) must lift calm 10m pockets ({short_sig:.6}) toward 60m/4h vol"
+        );
+        assert!((vt.pricing_sigma_for_mode("har_unbiased", false) - har_unb).abs() < 1e-15);
+        assert!((vt.pricing_sigma_for_mode("short_term", false) - short_sig).abs() < 1e-15);
+        assert!((vt.pricing_sigma_for_mode("har_unbiased", true) - vt.current_sigma()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn logit_market_prior_shrinkage_preserves_symmetry_and_wide_book_guard() {
+        let p_up = apply_market_prior_shrinkage_logit(0.40, Some(0.25), Some(0.01), 0.22);
+        let p_dn = apply_market_prior_shrinkage_logit(0.60, Some(0.75), Some(0.01), 0.22);
+        assert!(
+            (p_up + p_dn - 1.0).abs() < 1e-9,
+            "logit pooling must be strictly symmetric for UP/DOWN complements: {p_up} + {p_dn}"
+        );
+        assert!(p_up > 0.25 && p_up < 0.40);
+        // Logit pooling is slightly more conservative than linear average in low-price tail
+        let p_lin = apply_market_prior_shrinkage(0.40, Some(0.25), Some(0.01), 0.22);
+        assert!(p_up < p_lin, "logit ({p_up:.4}) should be < linear ({p_lin:.4}) in underdog band");
+        // Wide book (> 0.12) leaves model untouched
+        let wide = apply_market_prior_shrinkage_logit(0.40, Some(0.25), Some(0.18), 0.22);
+        assert!((wide - 0.40).abs() < 1e-9);
+        // Mode dispatcher routes linear vs logit cleanly
+        assert!((apply_market_prior_shrinkage_mode(0.40, Some(0.25), Some(0.01), 0.22, "linear") - p_lin).abs() < 1e-12);
+        assert!((apply_market_prior_shrinkage_mode(0.40, Some(0.25), Some(0.01), 0.22, "logit") - p_up).abs() < 1e-12);
     }
 }

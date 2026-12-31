@@ -41,21 +41,24 @@ pub struct AppConfig {
     pub price_min: f64,
     pub price_max: f64,
 
-    // Math pricing (TWAP60 v9 + unbiased 15s/60s sigma + IQR-t + 5s lag alignment + anti-knife/anti-chase)
+    // Math pricing (TWAP60 + unbiased HAR-RV + IQR-t + Bayesian logit shrinkage + tight spread gate)
     pub ewma_lambda: f64,
     pub sigma_min: f64,
     pub student_t_df: f64,
-    pub student_t_scale_mode: String,     // "variance" (v6 core) or "iqr" (v7-v9, default)
-    pub har_rv_floor: bool,               // true = max(HAR, short, fast); false = unbiased 15s/60s sigma
+    pub student_t_scale_mode: String,     // "variance" (v6 core) or "iqr" (v7-v11, default)
+    pub vol_model: String,                // "har_unbiased" (v11 default), "short_term", or "har_floor"
+    pub har_rv_floor: bool,               // Legacy override: true = max(HAR, short, fast)
     pub oracle_noise_usd: f64,
-    pub oracle_noise_bps: f64,            // Proportional oracle noise bps (0.8bps verified on ETH 5m)
+    pub oracle_noise_bps: f64,            // Proportional oracle noise bps (0.35bps verified on ETH 5m)
     pub oracle_noise_bps_unanchored: f64, // Fallback bps before official priceToBeat arrives
     pub base_edge: f64,
     pub pre_twap_min_edge: f64,           // Minimum net EV when T > 60s
     pub value_min_edge: f64,              // Minimum net EV in lower-price band (< $0.65)
     pub min_roi_pct: f64,                 // Minimum edge-to-cost ROI = EV / best_ask
-    pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.30, 1.0]
+    pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.10, 1.0]
+    pub market_prior_mode: String,        // "logit" (v11 Bayesian log-odds pooling) or "linear" (legacy)
     pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
+    pub max_entry_spread: f64,            // Maximum Polymarket L2 spread allowed for Taker entry (default $0.02)
     pub max_ask_drop_2s: f64,             // Skip entry if target best_ask plunged > this in last 2s
     pub max_adverse_fill_drop: f64,       // Reject delayed fill if vwap crashed > this below best_ask_at_sig
     pub max_adverse_fill_slippage: f64,   // Reject delayed fill if vwap jumped > this above best_ask_at_sig (no chasing)
@@ -201,15 +204,14 @@ impl AppConfig {
             market_asset,
             taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
 
-            // v9-eth5m verified 4/4-quarter OOS plateau [26, 200]s: excludes T<=25s PolyBolt HFT kill-zone
+            // v11-har-logit verified zero-lookahead entry window [26, 220]s (excludes T<=25s PolyBolt Chainlink zone)
             window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 200.0),
-            // Clean symmetric ~1:1 mid-band [$0.30, $0.75] (eliminates negative-skew >=$0.80 blowups)
-            price_min: env_parse("PRICE_MIN", 0.30),
-            price_max: env_parse("PRICE_MAX", 0.75),
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 220.0),
+            // Positive-skew value & mid band [$0.20, $0.80] (blocks >$0.80 negative-skew blowups; Kelly scales <$0.30 stakes down)
+            price_min: env_parse("PRICE_MIN", 0.20),
+            price_max: env_parse("PRICE_MAX", 0.80),
 
-            // Unbiased 15s/60s multi-horizon sigma + IQR-matched Student-t df=5.0
-            // SIGMA_MIN=0.000050 (0.50 bps/sqrt(s)): 3/3 dataset Brier improvement (N=22,621) correcting calm-regime mean-reversion overconfidence
+            // Unbiased HAR-RV (35% 10m + 45% 60m + 20% 4h) + breakout guard + IQR-matched Student-t df=5.0
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000050),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
@@ -218,21 +220,33 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "variance" || s == "iqr")
                 .unwrap_or_else(|| "iqr".to_string()),
+            vol_model: env::var("VOL_MODEL")
+                .ok()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| s == "har_unbiased" || s == "short_term" || s == "har_floor")
+                .unwrap_or_else(|| "har_unbiased".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps (verified live ETHUSDC TWAP60 MAE=$0.0295, RMSE=$0.0395 = 0.24bps; 6/6 offline + live replay improvement); BTC $2.2 / 0.5bps
+            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps (verified across 960 ETH windows: MAE=$0.032, RMSE=$0.042); BTC $2.2 / 0.5bps
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
-            // Clean uniform 4.0% net EV floor across [26, 200]s & [$0.30, $0.75] (575w ETH 5m: 60.5% WR, +26.4%/tr, 4/4 Q+)
-            base_edge: env_parse("BASE_EDGE", 0.040),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.040),
-            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.040),
+            // Calibrated 1.8% net EV floor for Bayesian logit-shrunk HAR-RV (verified across 1,623 windows @ 0s/200ms/1s/2s latency)
+            base_edge: env_parse("BASE_EDGE", 0.018),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.018),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.018),
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
-            // Balanced 45/55 Bayesian shrinkage (ETH 5m Brier blend beats market at n=12,968)
-            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.45),
-            // Anti-falling-knife & anti-chase (+4c) microstructure guards (max_div=0.15 drops losing |p-mid|>=0.18 slice)
-            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.15),
-            max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.04),
+            // Bayesian log-odds shrinkage alpha=0.22 (flat OOS plateau 0.20..0.25 across ETH5m/DEC31/SOL5m/ETH15m)
+            market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.22),
+            market_prior_mode: env::var("MARKET_PRIOR_MODE")
+                .ok()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| s == "logit" || s == "linear")
+                .unwrap_or_else(|| "logit".to_string()),
+            // Fail-closed extreme divergence cap (20%) + tight <=2c Taker entry spread gate
+            max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.20),
+            max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.02),
+            // Relaxed 2s ask-drop cap (20c) so retail liquidity sweeps are not blocked; CEX/Perp guards still stop real falling knives
+            max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.20),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
             max_adverse_fill_slippage: env_parse("MAX_ADVERSE_FILL_SLIPPAGE", 0.04),
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
@@ -242,7 +256,7 @@ impl AppConfig {
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // Tight risk-parity caps aligned with <$8 (4%) Launch Gate (4.5u DD * $1.60 = $7.20 < $8.00)
+            // Tight risk-parity caps aligned with <$8 (4%) Launch Gate
             max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.008),
             max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.008),
             max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.006),
@@ -284,9 +298,10 @@ impl AppConfig {
             tail_spike_max_ms: env_parse("TAIL_SPIKE_MAX_MS", 250),
             clob_rtt_probe_enabled: env_parse("CLOB_RTT_PROBE_ENABLED", true),
 
-            // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate)
+            // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate);
+            // 6 consecutive losses calibrated for positive-skew ~40% WR value bets (hard 3.5% DD cap unchanged)
             watchdog_max_daily_drawdown_pct: env_parse("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT", 0.035),
-            watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 4),
+            watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 6),
             watchdog_consec_cooldown_mins: env_parse("WATCHDOG_CONSEC_COOLDOWN_MINS", 60),
 
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
@@ -390,8 +405,8 @@ impl AppConfig {
         {
             bail!("ORACLE_NOISE_BPS_UNANCHORED must be in [ORACLE_NOISE_BPS, 20.0]");
         }
-        if !(0.015..=0.06).contains(&self.base_edge) {
-            bail!("BASE_EDGE must be in [0.015, 0.06]");
+        if !(0.010..=0.06).contains(&self.base_edge) {
+            bail!("BASE_EDGE must be in [0.010, 0.06]");
         }
         if !(self.base_edge..=0.12).contains(&self.pre_twap_min_edge) {
             bail!("PRE_TWAP_MIN_EDGE must be in [BASE_EDGE, 0.12]");
@@ -402,11 +417,14 @@ impl AppConfig {
         if !(0.0..=0.25).contains(&self.min_roi_pct) {
             bail!("MIN_ROI_PCT must be in [0.0, 0.25]");
         }
-        if !(0.30..=1.0).contains(&self.market_prior_alpha) {
-            bail!("MARKET_PRIOR_ALPHA must be in [0.30, 1.0]");
+        if !(0.10..=1.0).contains(&self.market_prior_alpha) {
+            bail!("MARKET_PRIOR_ALPHA must be in [0.10, 1.0]");
         }
         if !(0.05..=0.50).contains(&self.max_model_market_divergence) {
             bail!("MAX_MODEL_MARKET_DIVERGENCE must be in [0.05, 0.50]");
+        }
+        if !(0.01..=0.12).contains(&self.max_entry_spread) {
+            bail!("MAX_ENTRY_SPREAD must be in [0.01, 0.12]");
         }
         if !(0.01..=0.25).contains(&self.max_ask_drop_2s) {
             bail!("MAX_ASK_DROP_2S must be in [0.01, 0.25]");

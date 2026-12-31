@@ -145,10 +145,13 @@ pub async fn seed_candles_from_coinbase(state: AppState) {
                     }
                 }
                 info!(
-                    "Seeded {} Coinbase 1m {} candles | sigma={:.6} | vol_q={:.2}",
+                    "Seeded {} Coinbase 1m {} candles | sigma={:.6} ({}) | vol_q={:.2}",
                     closes.len(),
                     product,
-                    inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
+                    inner
+                        .vol_tracker
+                        .pricing_sigma_for_mode(&state.cfg.vol_model, state.cfg.har_rv_floor),
+                    state.cfg.vol_model,
                     inner.vol_tracker.current_quantile()
                 );
             }

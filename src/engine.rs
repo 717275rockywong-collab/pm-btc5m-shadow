@@ -3,7 +3,7 @@ use crate::db;
 use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
 use crate::notifier::{NotifyMessage, NotifyPriority};
 use crate::pricing::{
-    apply_market_prior_shrinkage, dynamic_taker_fee_with_rate, kelly_stake_usd,
+    apply_market_prior_shrinkage_mode, dynamic_taker_fee_with_rate, kelly_stake_usd,
     maker_rebate_per_share_with_rate, net_ev, twap60_fair_prob_scaled,
 };
 use crate::simulator::{
@@ -254,8 +254,11 @@ fn execute_virtual_fill_locked(
     let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
     let book_healthy = is_healthy_two_sided_book(mid_now, sp_now);
+    let entry_spread_too_wide = sp_now
+        .map(|sp| sp > cfg.max_entry_spread + 1e-6)
+        .unwrap_or(true);
 
-    // Recompute fair probability & market-shrunk p_true post-latency in exact v6 same-coordinate
+    // Recompute fair probability & market-shrunk p_true post-latency in exact same-coordinate
     // CEX space (no cross-coordinate Chainlink offset subtraction), while capping shrinkage mid
     // at best_ask_at_sig so an upward ask spike cannot inflate p_true to rubber-stamp a chase.
     let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt.filter(|_| {
@@ -266,7 +269,9 @@ fn execute_virtual_fill_locked(
     }) {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let eff_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
-        let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
+        let sigma_now = inner
+            .vol_tracker
+            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
         let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
         let drift = inner.basis_drift_usd();
         let (_, _, _, p_up_now) = twap60_fair_prob_scaled(
@@ -288,8 +293,13 @@ fn execute_virtual_fill_locked(
         };
         let p_cal = inner.calibration.apply(p_raw);
         let eff_mid_for_shrink = mid_now.map(|m| m.min(sig.best_ask_at_sig));
-        let p_shrunk =
-            apply_market_prior_shrinkage(p_cal, eff_mid_for_shrink, sp_now, cfg.market_prior_alpha);
+        let p_shrunk = apply_market_prior_shrinkage_mode(
+            p_cal,
+            eff_mid_for_shrink,
+            sp_now,
+            cfg.market_prior_alpha,
+            &cfg.market_prior_mode,
+        );
         (p_cal, p_shrunk)
     } else {
         (sig.p_fair, sig.p_true)
@@ -334,6 +344,21 @@ fn execute_virtual_fill_locked(
             notional_usd: None,
             ev_after_fill: None,
             skip_reason: Some(format!("WIDE_OR_ONE_SIDED_BOOK (spread={:?})", sp_now)),
+        }
+    } else if entry_spread_too_wide {
+        FillOutcome {
+            status: "MISSED_SLIPPAGE".to_string(),
+            vwap_price: latest_asks.first().map(|l| l.price),
+            realized_slippage: latest_asks.first().map(|l| l.price - sig.best_ask_at_sig),
+            taker_fee_usd: None,
+            shares: None,
+            notional_usd: None,
+            ev_after_fill: None,
+            skip_reason: Some(format!(
+                "WIDE_ENTRY_SPREAD ({:.3} > {:.3})",
+                sp_now.unwrap_or(0.0),
+                cfg.max_entry_spread
+            )),
         }
     } else if divergence_too_wide {
         FillOutcome {
@@ -1630,7 +1655,9 @@ fn evaluate_once(
         let spot_spread = inner.last_spot_spread;
         let basis_bn_cb = inner.ema_basis_bn_cb.unwrap_or(0.0);
         let basis_drift = inner.basis_drift_usd();
-        let sigma = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
+        let sigma = inner
+            .vol_tracker
+            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
         let vol_shock = inner.vol_tracker.vol_shock_ratio();
         let vol_q = inner.vol_tracker.current_quantile();
         let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
@@ -1669,17 +1696,19 @@ fn evaluate_once(
 
         let p_cal_up = inner.calibration.apply(p_fair_up);
         let p_cal_dn = inner.calibration.apply(p_fair_down);
-        let p_true_up = apply_market_prior_shrinkage(
+        let p_true_up = apply_market_prior_shrinkage_mode(
             p_cal_up,
             up_mid,
             up_sp,
             cfg.market_prior_alpha,
+            &cfg.market_prior_mode,
         );
-        let p_true_dn = apply_market_prior_shrinkage(
+        let p_true_dn = apply_market_prior_shrinkage_mode(
             p_cal_dn,
             dn_mid,
             dn_sp,
             cfg.market_prior_alpha,
+            &cfg.market_prior_mode,
         );
 
         let win_fee_rate = if win.taker_fee_rate.is_finite() && win.taker_fee_rate >= 0.0 {
@@ -1823,6 +1852,17 @@ fn evaluate_once(
                             dir, maybe_sp
                         );
                         continue;
+                    }
+                    // Tight Taker entry spread gate: never cross wide spreads (> max_entry_spread, default 2c)
+                    // that immediately consume the +1.8–2.5c structural vol-mean-reversion edge.
+                    if let Some(sp) = maybe_sp {
+                        if sp > cfg.max_entry_spread + 1e-6 {
+                            status_reason = format!(
+                                "{}_ENTRY_SPREAD_WIDE ({:.3} > {:.3})",
+                                dir, sp, cfg.max_entry_spread
+                            );
+                            continue;
+                        }
                     }
                     if let Some(mid) = maybe_mid {
                         if (p_cal - mid).abs() > cfg.max_model_market_divergence {
@@ -2136,18 +2176,19 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator v10.5-obs (asset={} fee={:.2}% epoch={}, div<={:.2}, perp_guard={}, maker_enabled={} maker_2s={} sp>={:.2} lot={:.1}sh fv>={:.2} cd={:.1}s, Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator {} (asset={} fee={:.2}% epoch={}, vol={} prior={}:{:.2} edge={:.3} sp<={:.2} div<={:.2} perp_guard={}, maker_enabled={} Window {:.0}–{:.0}s) started",
+        crate::state::STRATEGY_VERSION,
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
+        state.cfg.vol_model,
+        state.cfg.market_prior_mode,
+        state.cfg.market_prior_alpha,
+        state.cfg.base_edge,
+        state.cfg.max_entry_spread,
         state.cfg.max_model_market_divergence,
         state.cfg.perp_guard_enabled,
         state.cfg.maker_enabled,
-        state.cfg.maker_two_sided,
-        state.cfg.maker_min_spread,
-        state.cfg.maker_lot_shares,
-        state.cfg.maker_min_fv_edge,
-        state.cfg.maker_fill_cooldown_secs,
         state.cfg.window_min_secs,
         state.cfg.window_max_secs
     );
@@ -2387,6 +2428,21 @@ mod tests {
         assert!(rows[0].4.unwrap() <= 1.65);
         assert!(rows[1].4.unwrap() <= 1.65);
 
+        // Moderately wide spread (4c > max_entry_spread=2c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
+        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.71, size: 100.0 }];
+        let sig_entry_wide = make_sig("c-entry-wide", "plan_c");
+        execute_virtual_fill_locked(&mut inner, &cfg, &sig_entry_wide, fill_ts + 2.0);
+        let (status_ew, reason_ew): (String, Option<String>) = inner
+            .db
+            .query_row(
+                "SELECT fill_status, skip_reason FROM paper_trades WHERE trade_uid = 'c-entry-wide'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status_ew, "MISSED_SLIPPAGE");
+        assert!(reason_ew.unwrap().contains("WIDE_ENTRY_SPREAD"));
+
         // Wide book (>12c spread) rejects fill cleanly as WIDE_OR_ONE_SIDED_BOOK
         inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.45, size: 100.0 }];
         let sig_wide = make_sig("c-wide", "plan_c");
@@ -2429,12 +2485,17 @@ mod tests {
         assert_eq!(cfg.slug_prefix(), "eth-updown-5m");
         assert_eq!(cfg.coinbase_product(), "ETH-USD");
         assert_eq!(cfg.student_t_scale_mode, "iqr");
+        assert_eq!(cfg.vol_model, "har_unbiased");
+        assert_eq!(cfg.market_prior_mode, "logit");
         assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
-        assert!((cfg.window_max_secs - 200.0).abs() < 1e-9);
-        assert!((cfg.price_min - 0.30).abs() < 1e-9);
-        assert!((cfg.price_max - 0.75).abs() < 1e-9);
-        assert!((cfg.market_prior_alpha - 0.45).abs() < 1e-9);
-        assert!((cfg.base_edge - 0.040).abs() < 1e-9);
+        assert!((cfg.window_max_secs - 220.0).abs() < 1e-9);
+        assert!((cfg.price_min - 0.20).abs() < 1e-9);
+        assert!((cfg.price_max - 0.80).abs() < 1e-9);
+        assert!((cfg.market_prior_alpha - 0.22).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.018).abs() < 1e-9);
+        assert!((cfg.max_entry_spread - 0.02).abs() < 1e-9);
+        assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
+        assert_eq!(cfg.watchdog_max_consec_losses, 6);
 
         // Verify tiered edge function still enforces pre_twap_min_edge when configured > base_edge
         cfg.base_edge = 0.025;
@@ -2453,7 +2514,7 @@ mod tests {
         assert!(cfg.maker_two_sided);
         assert!((cfg.maker_min_spread - 0.04).abs() < 1e-12);
         assert!((cfg.maker_min_fv_edge - 0.0).abs() < 1e-12);
-        assert!((cfg.max_model_market_divergence - 0.15).abs() < 1e-12);
+        assert!((cfg.max_model_market_divergence - 0.20).abs() < 1e-12);
         assert!((cfg.maker_max_secs - 260.0).abs() < 1e-9);
         assert!((cfg.maker_price_min - 0.15).abs() < 1e-9);
         assert!((cfg.maker_price_max - 0.85).abs() < 1e-9);
