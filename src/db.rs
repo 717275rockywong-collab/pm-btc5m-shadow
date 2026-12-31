@@ -181,6 +181,7 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
         r#"
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS engine_meta (
@@ -249,6 +250,9 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_trades_ledger_window ON paper_trades(ledger_type, window_id);
+        CREATE INDEX IF NOT EXISTS idx_trades_ledger_id ON paper_trades(ledger_type, id);
+        CREATE INDEX IF NOT EXISTS idx_trades_win_fill_won ON paper_trades(window_id, fill_status, won);
+        CREATE INDEX IF NOT EXISTS idx_trades_fill_won_ts ON paper_trades(fill_status, won, fill_ts);
         CREATE INDEX IF NOT EXISTS idx_trades_bucket ON paper_trades(bucket_id, fill_status);
 
         CREATE TABLE IF NOT EXISTS markouts (

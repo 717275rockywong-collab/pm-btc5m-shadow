@@ -258,7 +258,12 @@ fn execute_virtual_fill_locked(
     // Recompute fair probability & market-shrunk p_true post-latency in exact v6 same-coordinate
     // CEX space (no cross-coordinate Chainlink offset subtraction), while capping shrinkage mid
     // at best_ask_at_sig so an upward ask spike cannot inflate p_true to rubber-stamp a chase.
-    let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt {
+    let (p_cal_at_fill, p_true_at_fill) = if let Some(close_ts) = close_ts_opt.filter(|_| {
+        spot_at_fill.is_finite()
+            && sig.strike_k.is_finite()
+            && spot_at_fill > 0.0
+            && sig.strike_k > 0.0
+    }) {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let eff_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
         let sigma_now = inner.vol_tracker.pricing_sigma(cfg.har_rv_floor);
@@ -680,7 +685,10 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
         let (outcome, settle_source, settle_px) = if let Some(off) = maybe_official {
             (off, "GAMMA_OFFICIAL", spot_now)
         } else {
-            let tw_close = inner.twap60_at(close_ts.round() as i64).unwrap_or(spot_now);
+            let Some(tw_close) = inner.twap60_at(close_ts.round() as i64) else {
+                // Do not corrupt historical settlement using current live spot after a restart or >20m gap
+                continue;
+            };
             let k = maybe_k.unwrap_or(tw_close);
             (
                 if tw_close >= k { 1i64 } else { 0i64 },
@@ -1276,7 +1284,7 @@ fn advance_two_sided_maker_slot(
         (-inv / lot_shares).max(0.0)
     };
     let raw_px = best_bid - same_lots.round() * 0.01;
-    let limit_price = (raw_px * 100.0).floor() / 100.0;
+    let limit_price = (raw_px * 100.0 + 1e-9).floor() / 100.0;
     if limit_price < cfg.maker_price_min
         || limit_price > cfg.maker_price_max
         || limit_price >= best_ask - 1e-6
@@ -1623,7 +1631,7 @@ fn evaluate_once(
             cfg.market_prior_alpha,
         );
 
-        let win_fee_rate = if win.taker_fee_rate > 0.0 {
+        let win_fee_rate = if win.taker_fee_rate.is_finite() && win.taker_fee_rate >= 0.0 {
             win.taker_fee_rate
         } else {
             cfg.taker_fee_rate
@@ -1926,6 +1934,7 @@ fn evaluate_once(
                                 let mut probe_sig = base_sig;
                                 probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
                                 probe_sig.ledger_type = "probe";
+                                probe_sig.min_edge_used = band_base_edge;
                                 probe_sig.target_notional_usd =
                                     (cfg.initial_bankroll * 0.01).max(1.0);
                                 dir_batch.push(probe_sig);
@@ -1943,6 +1952,7 @@ fn evaluate_once(
                                 let mut probe_sig = base_sig;
                                 probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
                                 probe_sig.ledger_type = "probe";
+                                probe_sig.min_edge_used = band_base_edge;
                                 probe_sig.target_notional_usd =
                                     (cfg.initial_bankroll * 0.01).max(1.0);
                                 dir_batch.push(probe_sig);
@@ -2073,6 +2083,24 @@ pub async fn run_shadow_orchestrator(state: AppState) {
             if maint_count.is_multiple_of(60) {
                 last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
                 blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
+                let active_win_id = {
+                    let mut inner = state.inner.lock().unwrap();
+                    let cur = inner.active_window.as_ref().map(|w| w.window_id.clone());
+                    inner.filled_window_dir.retain(|k, _| {
+                        let win_part = k.split_once(':').map(|(_, w)| w).unwrap_or(k);
+                        if cur.as_deref() == Some(win_part) {
+                            return true;
+                        }
+                        win_part
+                            .rsplit('-')
+                            .next()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|open_ts| open_ts + 3600.0 >= ts)
+                            .unwrap_or(false)
+                    });
+                    cur
+                };
+                let _ = active_win_id;
             }
         }
     }

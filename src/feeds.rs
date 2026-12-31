@@ -74,7 +74,7 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
     let cb_fresh = inner
         .coinbase
         .as_ref()
-        .filter(|q| q.mid.is_finite() && q.mid > 0.0);
+        .filter(|q| (ts - q.recv_ts) < 2.5 && q.mid.is_finite() && q.mid > 0.0);
 
     let (mid, spread) = match (bt_fresh, bc_fresh) {
         (Some(bt), Some(bc)) => {
@@ -83,10 +83,7 @@ fn update_spot_composite_locked(inner: &mut InnerState, ts: f64) {
             (0.50 * bt_norm + 0.50 * bc.mid, 0.50 * bt.spread + 0.50 * bc.spread)
         }
         (Some(bt), None) => {
-            let basis = inner
-                .ema_basis_usdt_usdc
-                .or(inner.ema_basis_bn_cb)
-                .unwrap_or(0.0);
+            let basis = inner.ema_basis_usdt_usdc.unwrap_or(0.0);
             (bt.mid - basis, bt.spread)
         }
         (None, Some(bc)) => (bc.mid, bc.spread),
@@ -199,8 +196,13 @@ pub async fn run_binance_feed(state: AppState) {
             "Connecting read-only Binance combined WS ({}USDT+{}USDC, TCP_NODELAY): {}",
             asset, asset, url
         );
-        match connect_async_with_config(&url, None, true).await {
-            Ok((mut ws, _)) => {
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(&url, None, true),
+        )
+        .await;
+        match conn_res {
+            Ok(Ok((mut ws, _))) => {
                 info!("Binance combined WS ({}USDT+{}USDC) connected", asset, asset);
                 loop {
                     let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
@@ -239,7 +241,7 @@ pub async fn run_binance_feed(state: AppState) {
                             }
                         }
                         Ok(Message::Ping(p)) => {
-                            let _ = ws.send(Message::Pong(p)).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
                         }
                         Err(e) => {
                             warn!("Binance WS read error: {}", e);
@@ -249,8 +251,11 @@ pub async fn run_binance_feed(state: AppState) {
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("Binance WS connect failed: {}", e);
+            }
+            Err(_) => {
+                warn!("Binance WS connect timed out (10s)");
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -269,8 +274,13 @@ pub async fn run_binance_perp_feed(state: AppState) {
     let url = format!("wss://fstream.binance.com/stream?streams={}", streams);
     loop {
         info!("Connecting read-only Binance Futures Perp WS (TCP_NODELAY): {}", url);
-        match connect_async_with_config(&url, None, true).await {
-            Ok((mut ws, _)) => {
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(&url, None, true),
+        )
+        .await;
+        match conn_res {
+            Ok(Ok((mut ws, _))) => {
                 info!("Binance Futures Perp WS connected ({})", streams);
                 loop {
                     let next_msg = tokio::time::timeout(Duration::from_secs(15), ws.next()).await;
@@ -312,7 +322,7 @@ pub async fn run_binance_perp_feed(state: AppState) {
                             }
                         }
                         Ok(Message::Ping(p)) => {
-                            let _ = ws.send(Message::Pong(p)).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
                         }
                         Err(e) => {
                             warn!("Binance Futures Perp WS read error: {}", e);
@@ -322,8 +332,11 @@ pub async fn run_binance_perp_feed(state: AppState) {
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("Binance Futures Perp WS connect failed: {}", e);
+            }
+            Err(_) => {
+                warn!("Binance Futures Perp WS connect timed out (10s)");
             }
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -336,15 +349,25 @@ pub async fn run_coinbase_feed(state: AppState) {
     let url = "wss://ws-feed.exchange.coinbase.com";
     loop {
         info!("Connecting read-only Coinbase WS (TCP_NODELAY): {}", url);
-        match connect_async_with_config(url, None, true).await {
-            Ok((mut ws, _)) => {
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(url, None, true),
+        )
+        .await;
+        match conn_res {
+            Ok(Ok((mut ws, _))) => {
                 let sub = serde_json::json!({
                     "type": "subscribe",
                     "product_ids": [product],
                     "channels": ["ticker", "heartbeat"]
                 });
-                if let Err(e) = ws.send(Message::Text(sub.to_string())).await {
-                    warn!("Coinbase subscribe error: {}", e);
+                let sub_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ws.send(Message::Text(sub.to_string())),
+                )
+                .await;
+                if !matches!(sub_res, Ok(Ok(()))) {
+                    warn!("Coinbase subscribe error/timeout: {:?}", sub_res);
                 } else {
                     info!("Coinbase WS connected & subscribed {} (ticker+heartbeat)", product);
                     loop {
@@ -408,7 +431,7 @@ pub async fn run_coinbase_feed(state: AppState) {
                                 }
                             }
                             Ok(Message::Ping(p)) => {
-                                let _ = ws.send(Message::Pong(p)).await;
+                                let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
                             }
                             Err(e) => {
                                 warn!("Coinbase WS read error: {}", e);
@@ -419,8 +442,11 @@ pub async fn run_coinbase_feed(state: AppState) {
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("Coinbase WS connect failed: {}", e);
+            }
+            Err(_) => {
+                warn!("Coinbase WS connect timed out (10s)");
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -674,6 +700,12 @@ pub async fn run_polymarket_poller(state: AppState) {
                         .filter(|w| w.window_id == slug)
                         .cloned();
                     let is_new = same_win_prev.is_none();
+                    if let Some(ref prev) = same_win_prev {
+                        let now_after = now_sec();
+                        if prev.ws_last_ts > 0.0 && (now_after - prev.ws_last_ts) < 2.5 {
+                            continue;
+                        }
+                    }
 
                     let prev_official = same_win_prev.as_ref().and_then(|w| w.official_strike_k);
                     let official_strike_k = prev_official.or(cached_official_ptb);
@@ -895,14 +927,15 @@ impl TickBookSide {
     }
 }
 
-fn process_clob_event(
+fn process_clob_event_sides(
     event: &Value,
     up_id: &str,
     dn_id: &str,
     up_book: &mut TickBookSide,
     dn_book: &mut TickBookSide,
-) -> (bool, bool) {
-    let mut updated = false;
+) -> (bool, bool, bool) {
+    let mut up_upd = false;
+    let mut dn_upd = false;
     let mut seq_gap = false;
 
     match event["event_type"].as_str() {
@@ -911,25 +944,24 @@ fn process_clob_event(
             if asset == up_id {
                 up_book.replace_snapshot(event["bids"].as_array(), event["asks"].as_array());
                 up_book.last_seq = event["seq"].as_i64();
-                updated = true;
+                up_upd = true;
             } else if asset == dn_id {
                 dn_book.replace_snapshot(event["bids"].as_array(), event["asks"].as_array());
                 dn_book.last_seq = event["seq"].as_i64();
-                updated = true;
+                dn_upd = true;
             }
         }
         Some("price_change") => {
             if let Some(changes) = event["price_changes"].as_array() {
                 for ch in changes {
                     let asset = ch["asset_id"].as_str().unwrap_or("");
-                    let target = if asset == up_id {
-                        Some(up_book as &mut TickBookSide)
+                    let (is_up, book) = if asset == up_id {
+                        (true, up_book as &mut TickBookSide)
                     } else if asset == dn_id {
-                        Some(dn_book as &mut TickBookSide)
+                        (false, dn_book as &mut TickBookSide)
                     } else {
-                        None
+                        continue;
                     };
-                    let Some(book) = target else { continue };
 
                     if let Some(seq) = ch["seq"].as_i64() {
                         if let Some(prev) = book.last_seq {
@@ -948,7 +980,11 @@ fn process_clob_event(
                     let size = ch["size"].as_str().and_then(|s| s.parse::<f64>().ok());
                     if let (Some(p), Some(s)) = (price, size) {
                         book.apply_delta(side, p, s);
-                        updated = true;
+                        if is_up {
+                            up_upd = true;
+                        } else {
+                            dn_upd = true;
+                        }
                     }
                 }
             }
@@ -956,7 +992,20 @@ fn process_clob_event(
         _ => {}
     }
 
-    (updated, seq_gap)
+    (up_upd, dn_upd, seq_gap)
+}
+
+#[cfg(test)]
+fn process_clob_event(
+    event: &Value,
+    up_id: &str,
+    dn_id: &str,
+    up_book: &mut TickBookSide,
+    dn_book: &mut TickBookSide,
+) -> (bool, bool) {
+    let (up_upd, dn_upd, seq_gap) =
+        process_clob_event_sides(event, up_id, dn_id, up_book, dn_book);
+    (up_upd || dn_upd, seq_gap)
 }
 
 /// Real-time read-only Polymarket CLOB market WebSocket consumer.
@@ -985,14 +1034,24 @@ pub async fn run_polymarket_ws(state: AppState) {
         }
 
         info!("Connecting read-only Polymarket CLOB WS (TCP_NODELAY) for {}", win_id);
-        match connect_async_with_config(url, None, true).await {
-            Ok((mut ws, _)) => {
+        let conn_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(url, None, true),
+        )
+        .await;
+        match conn_res {
+            Ok(Ok((mut ws, _))) => {
                 let sub = serde_json::json!({
                     "assets_ids": [up_id, dn_id],
                     "type": "market"
                 });
-                if let Err(e) = ws.send(Message::Text(sub.to_string())).await {
-                    warn!("Polymarket WS subscribe error: {}", e);
+                let sub_res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    ws.send(Message::Text(sub.to_string())),
+                )
+                .await;
+                if !matches!(sub_res, Ok(Ok(()))) {
+                    warn!("Polymarket WS subscribe error/timeout: {:?}", sub_res);
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
@@ -1013,6 +1072,8 @@ pub async fn run_polymarket_ws(state: AppState) {
 
                 let mut up_book = TickBookSide::default();
                 let mut dn_book = TickBookSide::default();
+                let mut up_seen = false;
+                let mut dn_seen = false;
                 let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
                 ping_iv.tick().await;
                 let mut last_frame_inst = std::time::Instant::now();
@@ -1024,8 +1085,12 @@ pub async fn run_polymarket_ws(state: AppState) {
                                 warn!("Polymarket WS silent for >=25s on {}; reconnecting", win_id);
                                 break;
                             }
-                            if let Err(e) = ws.send(Message::Text("PING".to_string())).await {
-                                warn!("Polymarket WS PING failed: {}", e);
+                            let ping_res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                ws.send(Message::Text("PING".to_string())),
+                            ).await;
+                            if !matches!(ping_res, Ok(Ok(()))) {
+                                warn!("Polymarket WS PING failed/timeout: {:?}", ping_res);
                                 break;
                             }
                         }
@@ -1050,19 +1115,24 @@ pub async fn run_polymarket_ws(state: AppState) {
                                     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                                         continue;
                                     };
-                                    let mut any_upd = false;
+                                    let mut up_upd = false;
+                                    let mut dn_upd = false;
                                     let mut any_gap = false;
                                     if let Some(arr) = val.as_array() {
                                         for ev in arr {
-                                            let (u, g) = process_clob_event(ev, &up_id, &dn_id, &mut up_book, &mut dn_book);
-                                            any_upd |= u;
+                                            let (uu, du, g) = process_clob_event_sides(ev, &up_id, &dn_id, &mut up_book, &mut dn_book);
+                                            up_upd |= uu;
+                                            dn_upd |= du;
                                             any_gap |= g;
                                         }
                                     } else {
-                                        let (u, g) = process_clob_event(&val, &up_id, &dn_id, &mut up_book, &mut dn_book);
-                                        any_upd = u;
+                                        let (uu, du, g) = process_clob_event_sides(&val, &up_id, &dn_id, &mut up_book, &mut dn_book);
+                                        up_upd = uu;
+                                        dn_upd = du;
                                         any_gap = g;
                                     }
+                                    up_seen |= up_upd;
+                                    dn_seen |= dn_upd;
 
                                     if any_gap {
                                         warn!("Polymarket WS seq gap detected on {}; reconnecting for snapshot", win_id);
@@ -1076,32 +1146,45 @@ pub async fn run_polymarket_ws(state: AppState) {
                                         break;
                                     }
 
-                                    if any_upd {
+                                    if up_upd || dn_upd {
                                         let recv = now_sec();
-                                        let up_asks = up_book.top_asks(25);
-                                        let up_bids = up_book.top_bids(25);
-                                        let down_asks = dn_book.top_asks(25);
-                                        let down_bids = dn_book.top_bids(25);
+                                        let up_lvls = up_upd.then(|| (up_book.top_asks(25), up_book.top_bids(25)));
+                                        let dn_lvls = dn_upd.then(|| (dn_book.top_asks(25), dn_book.top_bids(25)));
+                                        let mut window_changed = false;
                                         {
                                             let mut inner = state.inner.lock().unwrap();
                                             if let Some(w) = inner.active_window.as_mut() {
                                                 if w.window_id == win_id {
-                                                    w.up_asks = up_asks;
-                                                    w.up_bids = up_bids;
-                                                    w.down_asks = down_asks;
-                                                    w.down_bids = down_bids;
-                                                    w.last_book_ts = recv;
-                                                    w.ws_last_ts = recv;
-                                                    w.book_source = "WS".to_string();
+                                                    if let Some((asks, bids)) = up_lvls {
+                                                        w.up_asks = asks;
+                                                        w.up_bids = bids;
+                                                    }
+                                                    if let Some((asks, bids)) = dn_lvls {
+                                                        w.down_asks = asks;
+                                                        w.down_bids = bids;
+                                                    }
+                                                    if up_seen && dn_seen {
+                                                        w.last_book_ts = recv;
+                                                        w.ws_last_ts = recv;
+                                                        w.book_source = "WS".to_string();
+                                                    }
                                                     w.record_best_asks(recv);
+                                                } else {
+                                                    window_changed = true;
                                                 }
+                                            } else {
+                                                window_changed = true;
                                             }
+                                        }
+                                        if window_changed {
+                                            info!("Polymarket WS detected window rollover on {}; reconnecting", win_id);
+                                            break;
                                         }
                                         state.eval_notify.notify_one();
                                     }
                                 }
                                 Ok(Message::Ping(p)) => {
-                                    let _ = ws.send(Message::Pong(p)).await;
+                                    let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
                                 }
                                 Err(e) => {
                                     warn!("Polymarket WS read error: {}", e);
@@ -1113,8 +1196,11 @@ pub async fn run_polymarket_ws(state: AppState) {
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!("Polymarket WS connect failed: {}", e);
+            }
+            Err(_) => {
+                warn!("Polymarket WS connect timed out (10s) for {}", win_id);
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1158,13 +1244,52 @@ pub async fn run_settlement_poller(state: AppState) {
                         .and_then(|ms| ms.first())
                     {
                         let closed = mkt["closed"].as_bool().unwrap_or(false);
-                        let prices_str = mkt["outcomePrices"].as_str().unwrap_or("[]");
-                        let prices: Vec<String> =
-                            serde_json::from_str(prices_str).unwrap_or_default();
+                        let prices: Vec<f64> = if let Some(arr) = mkt["outcomePrices"].as_array() {
+                            arr.iter()
+                                .filter_map(|v| {
+                                    v.as_f64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                                })
+                                .collect()
+                        } else if let Some(s) = mkt["outcomePrices"].as_str() {
+                            serde_json::from_str::<Vec<Value>>(s)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|v| {
+                                    v.as_f64()
+                                        .or_else(|| v.as_str().and_then(|ss| ss.parse::<f64>().ok()))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let outcomes: Vec<String> = if let Some(arr) = mkt["outcomes"].as_array() {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(|s| s.to_ascii_uppercase()))
+                                .collect()
+                        } else if let Some(s) = mkt["outcomes"].as_str() {
+                            serde_json::from_str::<Vec<String>>(s)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|x| x.to_ascii_uppercase())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         if closed && prices.len() >= 2 {
-                            let official = if prices[0] == "1" {
+                            let official = if outcomes.len() == prices.len() {
+                                outcomes
+                                    .iter()
+                                    .zip(prices.iter())
+                                    .find(|(_, p)| p.is_finite() && **p >= 0.99)
+                                    .and_then(|(lbl, _)| match lbl.as_str() {
+                                        "UP" => Some(1i64),
+                                        "DOWN" => Some(0i64),
+                                        _ => None,
+                                    })
+                            } else if prices[0].is_finite() && prices[0] >= 0.99 {
                                 Some(1i64)
-                            } else if prices[1] == "1" {
+                            } else if prices[1].is_finite() && prices[1] >= 0.99 {
                                 Some(0i64)
                             } else {
                                 None
@@ -1363,7 +1488,8 @@ pub async fn run_raw_recorder(state: AppState) {
             }
         }
         if let Some(w) = writer.as_mut() {
-            if writeln!(w, "{}", line).is_err() || w.flush().is_err() {
+            if let Err(e) = writeln!(w, "{}", line).and_then(|()| w.flush()) {
+                warn!("Raw tick recorder write/flush failed: {}", e);
                 writer = None;
             }
         }

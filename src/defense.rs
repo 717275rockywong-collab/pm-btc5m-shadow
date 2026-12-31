@@ -418,6 +418,7 @@ impl HardWatchdog {
             .max(current_bankroll);
         self.daily_peak_bankroll = peak;
 
+        let prev_dd = self.daily_drawdown_pct;
         let dd = if peak > 0.0 {
             ((peak - current_bankroll) / peak).max(0.0)
         } else {
@@ -429,7 +430,7 @@ impl HardWatchdog {
             return None;
         }
 
-        if dd >= self.max_daily_drawdown_pct {
+        if dd >= self.max_daily_drawdown_pct && (!won || dd > prev_dd) {
             let reason = format!(
                 "DAILY_DRAWDOWN_LIMIT ({:.2}% >= {:.2}% from peak ${:.2})",
                 dd * 100.0,

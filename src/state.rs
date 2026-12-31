@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v10.6-wdreset";
+pub const STRATEGY_VERSION: &str = "plan-c-v10.7-auditfix";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -606,9 +606,9 @@ impl AppState {
 
         let mut filled_window_dir = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c', 'maker')",
+            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c') AND (settled_ts IS NULL OR signal_ts >= ?1)",
         ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![now_ts - 3600.0], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

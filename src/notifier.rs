@@ -153,7 +153,9 @@ pub fn normalize_discord_webhook_url(raw: &str) -> Option<String> {
     }
     let path_only = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
     let lower = path_only.to_ascii_lowercase();
-    let (_, after) = lower.split_once("/api/webhooks/")?;
+    let (_, after) = lower
+        .split_once("/api/webhooks/")
+        .or_else(|| lower.split_once("/api/v10/webhooks/"))?;
     let mut segs = after.split('/').filter(|s| !s.is_empty());
     let _id = segs.next()?;
     let _token = segs.next()?;
@@ -162,7 +164,7 @@ pub fn normalize_discord_webhook_url(raw: &str) -> Option<String> {
 
 /// Strict SSRF-safe validator for Discord Webhook URLs submitted via HTTP API from frontend:
 /// requires `https://`, an official Discord domain (`discord.com`, `discordapp.com`,
-/// `canary.discord.com`, `ptb.discord.com`), a numeric webhook ID, and a non-empty token.
+/// `canary.discord.com`, `ptb.discord.com`), a numeric webhook ID, and a non-empty ASCII token.
 pub fn validate_discord_webhook_url_strict(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if !trimmed.to_ascii_lowercase().starts_with("https://") {
@@ -188,7 +190,12 @@ pub fn validate_discord_webhook_url_strict(raw: &str) -> Option<String> {
     let mut segs = after.split('/').filter(|s| !s.is_empty());
     let id = segs.next()?;
     let token = segs.next()?;
-    if id.len() < 10 || !id.chars().all(|c| c.is_ascii_digit()) || token.len() < 20 {
+    if id.len() < 10
+        || !id.chars().all(|c| c.is_ascii_digit())
+        || token.len() < 20
+        || !token.is_ascii()
+        || token.chars().any(|c| c.is_ascii_whitespace())
+    {
         return None;
     }
     Some(trimmed.to_string())
@@ -198,20 +205,32 @@ pub fn validate_discord_webhook_url_strict(raw: &str) -> Option<String> {
 pub fn mask_discord_webhook_url(url: &str) -> String {
     let trimmed = url.trim();
     let path_only = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
-    if let Some((prefix, after)) = path_only.split_once("/api/webhooks/") {
+    let split = path_only
+        .split_once("/api/webhooks/")
+        .map(|(p, a)| (p, "/api/webhooks/", a))
+        .or_else(|| {
+            path_only
+                .split_once("/api/v10/webhooks/")
+                .map(|(p, a)| (p, "/api/v10/webhooks/", a))
+        });
+    if let Some((prefix, marker, after)) = split {
         let mut segs = after.split('/').filter(|s| !s.is_empty());
         if let (Some(id), Some(tok)) = (segs.next(), segs.next()) {
-            let id_masked = if id.len() > 8 {
-                format!("{}…{}", &id[..4], &id[id.len() - 4..])
+            let id_chars: Vec<char> = id.chars().collect();
+            let id_masked = if id_chars.len() > 8 {
+                let head: String = id_chars[..4].iter().collect();
+                let tail: String = id_chars[id_chars.len() - 4..].iter().collect();
+                format!("{head}…{tail}")
             } else {
                 id.to_string()
             };
-            let tok_tail = if tok.len() >= 4 {
-                &tok[tok.len() - 4..]
+            let tok_chars: Vec<char> = tok.chars().collect();
+            let tok_tail = if tok_chars.len() >= 4 {
+                tok_chars[tok_chars.len() - 4..].iter().collect::<String>()
             } else {
-                "****"
+                "****".to_string()
             };
-            return format!("{prefix}/api/webhooks/{id_masked}/••••{tok_tail}");
+            return format!("{prefix}{marker}{id_masked}/••••{tok_tail}");
         }
     }
     "https://discord.com/api/webhooks/••••".to_string()
@@ -343,11 +362,18 @@ pub fn build_test_message(state: &AppState) -> NotifyMessage {
 }
 
 pub async fn send_discord_test_now(url: &str, state: &AppState) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("pm-btc5m-shadow-notifier/0.1")
-        .build()
-        .map_err(|e| format!("建立 HTTP 客戶端失敗: {e}"))?;
+    static TEST_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let client = TEST_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .user_agent("pm-btc5m-shadow-notifier/0.1")
+                .build()
+                .map_err(|e| format!("建立 HTTP 客戶端失敗: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     let msg = build_test_message(state);
     let payload = build_discord_payload(&msg);
     match client.post(url).json(&payload).send().await {
@@ -793,5 +819,21 @@ mod tests {
         // Confirm state.inner lock is completely released afterward
         assert!(state.feed_health().status == "WARMING_UP");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webhook_validation_rejects_non_ascii_and_supports_v10_safely() {
+        let v10 = "https://discord.com/api/v10/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz1234";
+        assert!(validate_discord_webhook_url_strict(v10).is_some());
+        assert!(normalize_discord_webhook_url(v10).is_some());
+        let masked = mask_discord_webhook_url(v10);
+        assert!(masked.contains("/api/v10/webhooks/"));
+        assert!(masked.ends_with("1234"));
+
+        // Must reject non-ASCII tokens strictly and never panic when masking multibyte UTF-8
+        let non_ascii = "https://discord.com/api/webhooks/123456789012345678/abc測試測試測試測試測試測試測試測試";
+        assert!(validate_discord_webhook_url_strict(non_ascii).is_none());
+        let safe_mask = mask_discord_webhook_url(non_ascii);
+        assert!(safe_mask.contains("••••"));
     }
 }

@@ -475,12 +475,25 @@ pub fn twap60_fair_prob_scaled(
     t_scale: f64,
 ) -> (f64, f64, f64, f64) {
     const W: f64 = 60.0;
-    let t = time_remaining_s.max(0.5);
-    let sigma = sigma_per_sqrt_sec.max(1e-7);
+    if !spot.is_finite() || !strike_k.is_finite() || spot <= 0.0 || strike_k <= 0.0 {
+        return (strike_k.max(0.0), 0.0, 0.0, 0.5);
+    }
+    let t = if time_remaining_s.is_finite() {
+        time_remaining_s.max(0.5)
+    } else {
+        0.5
+    };
+    let sigma = if sigma_per_sqrt_sec.is_finite() {
+        sigma_per_sqrt_sec.max(1e-7)
+    } else {
+        1e-7
+    };
 
     let (mu_twap, t_eff) = if t < W {
         let elapsed = (W - t).clamp(0.0, W);
-        let realized = twap_so_far.unwrap_or(spot);
+        let realized = twap_so_far
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(spot);
         let mu = (elapsed / W) * realized + (t / W) * spot;
         let te = (t * t * t) / (3.0 * W * W);
         (mu, te)
@@ -488,20 +501,25 @@ pub fn twap60_fair_prob_scaled(
         (spot, (t - W) + (W / 3.0))
     };
 
-    let eff_oracle_usd = oracle_noise_usd
-        .max(spot.max(0.0) * (oracle_noise_bps.max(0.0) / 10_000.0))
-        .hypot(basis_drift_usd.abs() * 0.5);
-    let oracle_var = if spot > 0.0 {
-        (eff_oracle_usd / spot).powi(2)
-    } else {
-        0.0
-    };
+    let safe_oracle_usd = if oracle_noise_usd.is_finite() { oracle_noise_usd.max(0.0) } else { 0.0 };
+    let safe_oracle_bps = if oracle_noise_bps.is_finite() { oracle_noise_bps.max(0.0) } else { 0.0 };
+    let safe_drift = if basis_drift_usd.is_finite() { basis_drift_usd.abs() } else { 0.0 };
+    let eff_oracle_usd = safe_oracle_usd
+        .max(spot * (safe_oracle_bps / 10_000.0))
+        .hypot(safe_drift * 0.5);
+    let oracle_var = (eff_oracle_usd / spot).powi(2);
     let var_total = (sigma * sigma * t_eff + oracle_var).max(1e-16);
     let std_total = var_total.sqrt();
     let d2 = ((mu_twap / strike_k).ln() - 0.5 * sigma * sigma * t_eff) / std_total;
+    if !d2.is_finite() {
+        return (mu_twap, t_eff, 0.0, 0.5);
+    }
 
     let scale = if t_scale.is_finite() && t_scale > 0.0 { t_scale } else { 1.0 };
     let p_up = student_t_cdf(d2 * scale, df);
+    if !p_up.is_finite() {
+        return (mu_twap, t_eff, d2, 0.5);
+    }
     (mu_twap, t_eff, d2, p_up)
 }
 
@@ -537,13 +555,27 @@ pub fn apply_market_prior_shrinkage(
     market_spread: Option<f64>,
     alpha: f64,
 ) -> f64 {
-    let p_m = p_model.clamp(1e-6, 1.0 - 1e-6);
-    let a = alpha.clamp(0.0, 1.0);
+    let p_m = if p_model.is_finite() {
+        p_model.clamp(1e-6, 1.0 - 1e-6)
+    } else {
+        0.5
+    };
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     if a >= 0.999 {
         return p_m;
     }
     match (p_mkt_mid, market_spread) {
-        (Some(mid), Some(sp)) if mid > 0.01 && mid < 0.99 && (0.0..=0.12).contains(&sp) => {
+        (Some(mid), Some(sp))
+            if mid.is_finite()
+                && sp.is_finite()
+                && mid > 0.01
+                && mid < 0.99
+                && (0.0..=0.12).contains(&sp) =>
+        {
             (a * p_m + (1.0 - a) * mid).clamp(1e-6, 1.0 - 1e-6)
         }
         _ => p_m,

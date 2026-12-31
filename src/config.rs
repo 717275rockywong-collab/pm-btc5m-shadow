@@ -267,8 +267,8 @@ impl AppConfig {
 
     /// Hard safety invariants enforced at startup.
     pub fn validate_invariants(&self) -> Result<()> {
-        if self.initial_bankroll <= 0.0 {
-            bail!("SHADOW_INITIAL_BANKROLL must be positive");
+        if !self.initial_bankroll.is_finite() || self.initial_bankroll <= 0.0 {
+            bail!("SHADOW_INITIAL_BANKROLL must be finite and positive");
         }
         if self.market_asset != "eth" && self.market_asset != "btc" {
             bail!("MARKET_ASSET must be 'eth' or 'btc'");
@@ -276,35 +276,44 @@ impl AppConfig {
         if !(0.0..=0.10).contains(&self.taker_fee_rate) {
             bail!("TAKER_FEE_RATE must be in [0.0, 0.10]");
         }
-        if self.window_min_secs <= 15.0 {
-            bail!("WINDOW_MIN_SECS must be > 15s (hard no-entry zone T <= 15s)");
+        if !self.window_min_secs.is_finite() || self.window_min_secs <= 15.0 {
+            bail!("WINDOW_MIN_SECS must be finite and > 15s (hard no-entry zone T <= 15s)");
         }
-        if self.window_max_secs > 270.0 || self.window_max_secs < self.window_min_secs {
+        if !self.window_max_secs.is_finite()
+            || self.window_max_secs > 270.0
+            || self.window_max_secs < self.window_min_secs
+        {
             bail!(
                 "Invalid entry-window bounds: [{}, {}]",
                 self.window_min_secs,
                 self.window_max_secs
             );
         }
-        if self.price_min < 0.10 || self.price_max > 0.94 || self.price_min >= self.price_max {
+        if !self.price_min.is_finite()
+            || !self.price_max.is_finite()
+            || self.price_min < 0.10
+            || self.price_max > 0.94
+            || self.price_min >= self.price_max
+        {
             bail!("PRICE bounds must stay inside [0.10, 0.94]");
         }
         if !(0.90..=0.97).contains(&self.ewma_lambda) {
             bail!("EWMA_LAMBDA must be in [0.90, 0.97]");
         }
-        if self.sigma_min < 0.00001 || self.sigma_min > 0.0005 {
+        if !(0.00001..=0.0005).contains(&self.sigma_min) {
             bail!("SIGMA_MIN must be in [0.00001, 0.0005]");
         }
         if !(3.0..=5.0).contains(&self.student_t_df) {
             bail!("STUDENT_T_DF must be in [3.0, 5.0]");
         }
-        if self.oracle_noise_usd < 0.0 || self.oracle_noise_usd > 50.0 {
+        if !(0.0..=50.0).contains(&self.oracle_noise_usd) {
             bail!("ORACLE_NOISE_USD must be in [0.0, 50.0]");
         }
-        if self.oracle_noise_bps < 0.0 || self.oracle_noise_bps > 20.0 {
+        if !(0.0..=20.0).contains(&self.oracle_noise_bps) {
             bail!("ORACLE_NOISE_BPS must be in [0.0, 20.0]");
         }
-        if self.oracle_noise_bps_unanchored < self.oracle_noise_bps
+        if !self.oracle_noise_bps_unanchored.is_finite()
+            || self.oracle_noise_bps_unanchored < self.oracle_noise_bps
             || self.oracle_noise_bps_unanchored > 20.0
         {
             bail!("ORACLE_NOISE_BPS_UNANCHORED must be in [ORACLE_NOISE_BPS, 20.0]");

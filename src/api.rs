@@ -214,15 +214,30 @@ async fn paper_json_handler(
         let cached = match &inner.metrics_cache {
             Some(c) if is_default_limits && (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
             _ => {
-                let fresh = CachedApiMetrics {
-                    cached_at_ts: now_ts,
-                    plan_c: compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default(),
-                    plan_b: compute_ledger_metrics(&inner.db, "plan_b", initial).unwrap_or_default(),
-                    probe: compute_ledger_metrics(&inner.db, "probe", initial).unwrap_or_default(),
-                    maker: compute_ledger_metrics(&inner.db, "maker", initial).unwrap_or_default(),
-                    trades: recent_trades(&inner.db, trades_limit).unwrap_or_default(),
-                    maker_trades: recent_maker_trades(&inner.db, maker_limit).unwrap_or_default(),
-                    events: recent_events(&inner.db, events_limit).unwrap_or_default(),
+                let fresh_res = (|| -> anyhow::Result<CachedApiMetrics> {
+                    Ok(CachedApiMetrics {
+                        cached_at_ts: now_ts,
+                        plan_c: compute_ledger_metrics(&inner.db, "plan_c", initial)?,
+                        plan_b: compute_ledger_metrics(&inner.db, "plan_b", initial)?,
+                        probe: compute_ledger_metrics(&inner.db, "probe", initial)?,
+                        maker: compute_ledger_metrics(&inner.db, "maker", initial)?,
+                        trades: recent_trades(&inner.db, trades_limit)?,
+                        maker_trades: recent_maker_trades(&inner.db, maker_limit)?,
+                        events: recent_events(&inner.db, events_limit)?,
+                    })
+                })();
+                let fresh = match fresh_res {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("Database query error: {e}")
+                            })),
+                        )
+                            .into_response();
+                    }
                 };
                 if is_default_limits {
                     inner.metrics_cache = Some(fresh.clone());
@@ -277,7 +292,7 @@ async fn paper_json_handler(
         }
     };
 
-    Json(payload)
+    Json(payload).into_response()
 }
 
 async fn paper_html_handler() -> Html<&'static str> {
@@ -523,7 +538,7 @@ async fn update_notifications_config_handler(
         rc
     };
 
-    state.notify_config_notify.notify_waiters();
+    state.notify_config_notify.notify_one();
     let telemetry = state.notification_telemetry();
     (
         StatusCode::OK,
@@ -658,7 +673,15 @@ async fn reset_watchdog_handler(
             .watchdog
             .manual_reset(bankroll_c, req.reset_drawdown_baseline);
         let wd_snap = inner.watchdog.clone();
-        let _ = db::save_watchdog(&inner.db, &wd_snap);
+        if let Err(e) = db::save_watchdog(&inner.db, &wd_snap) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("儲存 Watchdog 狀態失敗: {e}")
+                })),
+            );
+        }
         let summary = format!(
             "Manual Watchdog reset (prev: {}, reset_drawdown_baseline={}, daily_dd={:.2}%)",
             prev_reason.as_deref().unwrap_or("NONE"),
