@@ -634,7 +634,9 @@ impl AppState {
         let calibration = CalibrationModel::load_or_default(&cfg.calibration_file);
         let mut watchdog = match db::load_watchdog(&conn) {
             Some(mut saved_wd) => {
-                saved_wd.enabled = cfg.watchdog_enabled;
+                if !saved_wd.enabled_overridden {
+                    saved_wd.enabled = cfg.watchdog_enabled;
+                }
                 saved_wd.max_daily_drawdown_pct = cfg.watchdog_max_daily_drawdown_pct;
                 saved_wd.max_consec_losses = cfg.watchdog_max_consec_losses;
                 saved_wd.consec_cooldown_mins = cfg.watchdog_consec_cooldown_mins;
@@ -643,7 +645,7 @@ impl AppState {
                     .max(saved_wd.daily_start_bankroll)
                     .max(plan_c_bankroll);
                 saved_wd.maybe_rollover_day(plan_c_bankroll);
-                if !cfg.watchdog_enabled {
+                if !saved_wd.enabled {
                     saved_wd.disable();
                 } else if saved_wd.kill_switch_active
                     && saved_wd.is_consec_limit_trip()
@@ -1096,11 +1098,11 @@ mod tests {
             db::save_watchdog(&inner.db, &wd_snap).unwrap();
         }
 
-        // Reboot with watchdog disabled -> lock must clear in memory & SQLite, telemetry preserved
+        // Reboot with watchdog disabled (not overridden) -> lock must clear in memory & SQLite, telemetry preserved
         cfg.watchdog_enabled = false;
         {
-            let (state, _rx) = AppState::new(cfg).unwrap();
-            let inner = state.inner.lock().unwrap();
+            let (state, _rx) = AppState::new(cfg.clone()).unwrap();
+            let mut inner = state.inner.lock().unwrap();
             assert!(!inner.watchdog.enabled);
             assert!(!inner.watchdog.kill_switch_active);
             assert!(inner.watchdog.trigger_reason.is_none());
@@ -1108,6 +1110,21 @@ mod tests {
             let persisted = db::load_watchdog(&inner.db).expect("persisted watchdog");
             assert!(!persisted.enabled);
             assert!(!persisted.kill_switch_active);
+
+            // Simulate user toggling Watchdog ON from the frontend UI (sets enabled_overridden = true)
+            inner.watchdog.set_enabled(true);
+            inner.watchdog.enabled_overridden = true;
+            let wd_snap = inner.watchdog.clone();
+            db::save_watchdog(&inner.db, &wd_snap).unwrap();
+        }
+
+        // Reboot again with env WATCHDOG_ENABLED=false -> UI override (enabled=true) must persist
+        {
+            let (state, _rx) = AppState::new(cfg).unwrap();
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.watchdog.enabled);
+            assert!(inner.watchdog.enabled_overridden);
+            assert!(!inner.watchdog.kill_switch_active);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

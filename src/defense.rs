@@ -280,6 +280,9 @@ fn default_watchdog_enabled() -> bool {
 pub struct HardWatchdog {
     #[serde(default = "default_watchdog_enabled")]
     pub enabled: bool,
+    /// True once explicitly toggled via runtime API so UI preference persists across restarts.
+    #[serde(default)]
+    pub enabled_overridden: bool,
     pub max_daily_drawdown_pct: f64,
     pub max_consec_losses: u32,
     #[serde(default = "default_consec_cooldown_mins")]
@@ -304,6 +307,7 @@ impl HardWatchdog {
     pub fn new(initial_bankroll: f64, max_daily_drawdown_pct: f64, max_consec_losses: u32) -> Self {
         Self {
             enabled: true,
+            enabled_overridden: false,
             max_daily_drawdown_pct,
             max_consec_losses,
             consec_cooldown_mins: default_consec_cooldown_mins(),
@@ -328,6 +332,15 @@ impl HardWatchdog {
         self.trigger_reason = None;
         self.trigger_kind = None;
         self.triggered_at_ts = None;
+    }
+
+    /// Enables or disables Hard Watchdog enforcement at runtime.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.enabled = true;
+        } else {
+            self.disable();
+        }
     }
 
     pub fn is_consec_limit_trip(&self) -> bool {

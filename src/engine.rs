@@ -1608,7 +1608,7 @@ fn evaluate_once(
                 "UTC daily rollover reset Hard Watchdog",
                 None,
             );
-        } else if cfg.watchdog_enabled {
+        } else if inner.watchdog.enabled {
             if let Some(reset_reason) = inner.watchdog.maybe_auto_reset() {
                 let wd_snap = inner.watchdog.clone();
                 let _ = db::save_watchdog(&inner.db, &wd_snap);
@@ -2009,7 +2009,7 @@ fn evaluate_once(
                             latency_breakdown: shared_latency.clone(),
                         };
 
-                        if cfg.watchdog_enabled && inner.watchdog.kill_switch_active {
+                        if inner.watchdog.enabled && inner.watchdog.kill_switch_active {
                             if let std::collections::hash_map::Entry::Vacant(e) =
                                 blocked_window_keys.entry(win_key_c)
                             {

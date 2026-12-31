@@ -228,7 +228,7 @@ async fn paper_json_handler(
     let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
     let feed_health = state.feed_health();
     let notifications = state.notification_telemetry();
-    let active_config = ActiveConfigSummary::from_cfg(&state.cfg);
+    let mut active_config = ActiveConfigSummary::from_cfg(&state.cfg);
     let initial = state.cfg.initial_bankroll;
 
     let trades_limit = query.trades_limit.unwrap_or(500).clamp(1, 2000);
@@ -238,6 +238,7 @@ async fn paper_json_handler(
 
     let payload = {
         let mut inner = state.inner.lock().unwrap();
+        active_config.watchdog_enabled = inner.watchdog.enabled;
         let cached = match &inner.metrics_cache {
             Some(c) if is_default_limits && (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
             _ => {
@@ -763,6 +764,96 @@ async fn reset_watchdog_handler(
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateWatchdogConfigReq {
+    enabled: bool,
+}
+
+async fn update_watchdog_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateWatchdogConfigReq>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+
+    let (wd_snap, prev_enabled, bankroll_c, alert_msg) = {
+        let mut inner = state.inner.lock().unwrap();
+        let prev_enabled = inner.watchdog.enabled;
+        let bankroll_c = inner.plan_c_bankroll;
+        inner.watchdog.set_enabled(req.enabled);
+        inner.watchdog.enabled_overridden = true;
+        let wd_snap = inner.watchdog.clone();
+        if let Err(e) = db::save_watchdog(&inner.db, &wd_snap) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("儲存 Watchdog 開關狀態失敗: {e}")
+                })),
+            );
+        }
+        let summary = format!(
+            "Watchdog runtime toggle: {} -> {} (daily_dd={:.2}%, consec_losses={})",
+            if prev_enabled { "ON" } else { "OFF" },
+            if wd_snap.enabled { "ON" } else { "OFF" },
+            wd_snap.daily_drawdown_pct * 100.0,
+            wd_snap.consecutive_losses
+        );
+        db::log_event(&inner.db, "WATCHDOG_TOGGLED", "INFO", &summary, None);
+        inner.metrics_cache = None;
+        let alert_msg = if inner.runtime_notify.notify_on_alert && prev_enabled != wd_snap.enabled {
+            Some(crate::notifier::NotifyMessage {
+                title: if wd_snap.enabled {
+                    "🛡️ Hard Watchdog 已於前端開啟".to_string()
+                } else {
+                    "🔓 Hard Watchdog 已於前端停用".to_string()
+                },
+                body: format!(
+                    "{summary}\n最新本金: ${:.2} | 當日峰值: ${:.2}\n{}",
+                    bankroll_c,
+                    wd_snap.daily_peak_bankroll,
+                    if wd_snap.enabled {
+                        format!(
+                            "方案 C 熔斷保護已恢復（回撤上限 {:.1}% / 連虧上限 {} 輪）。",
+                            wd_snap.max_daily_drawdown_pct * 100.0,
+                            wd_snap.max_consec_losses
+                        )
+                    } else {
+                        "方案 C 不再因回撤或連虧鎖倉（當日回撤與連虧統計繼續記錄）。".to_string()
+                    }
+                ),
+                priority: crate::notifier::NotifyPriority::Normal,
+                tag: if wd_snap.enabled { "shield" } else { "unlock" },
+            })
+        } else {
+            None
+        };
+        (wd_snap, prev_enabled, bankroll_c, alert_msg)
+    };
+
+    if let Some(msg) = alert_msg {
+        state.notify(msg);
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "enabled": wd_snap.enabled,
+            "previous_enabled": prev_enabled,
+            "bankroll_c": bankroll_c,
+            "message": if wd_snap.enabled {
+                "Hard Watchdog 已啟用並即時生效"
+            } else {
+                "Hard Watchdog 已停用（已清除鎖定，保留當日回撤統計）"
+            },
+            "watchdog": wd_snap,
+        })),
+    )
+}
+
 pub fn build_router(state: AppState) -> Router {
     let raw_origins = state.cfg.cors_allowed_origins.trim();
     let cors = if raw_origins.is_empty() || raw_origins == "*" {
@@ -801,6 +892,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/notifications/test",
             axum::routing::post(test_notifications_handler),
+        )
+        .route(
+            "/api/watchdog/config",
+            axum::routing::post(update_watchdog_config_handler),
         )
         .route(
             "/api/watchdog/reset",
@@ -862,6 +957,70 @@ mod tests {
         assert!((val["window_max_secs"].as_f64().unwrap() - cfg.window_max_secs).abs() < 1e-9);
         assert!((val["maker_min_margin"].as_f64().unwrap() - cfg.maker_min_margin).abs() < 1e-9);
         assert_eq!(val["latency_max_ms"].as_u64().unwrap(), cfg.latency_max_ms);
+    }
+
+    #[tokio::test]
+    async fn watchdog_config_handler_enforces_auth_and_toggles_runtime_state() {
+        let dir = format!("/tmp/pm_api_wd_toggle_{}", uuid::Uuid::new_v4());
+        let mut cfg = crate::config::AppConfig::from_env().expect("default config");
+        cfg.data_dir = dir.clone();
+        cfg.calibration_file = format!("{dir}/calibration.json");
+        cfg.admin_token = Some("TEST_ADMIN_42".to_string());
+        cfg.watchdog_enabled = false;
+        let (state, _rx) = AppState::new(cfg).unwrap();
+
+        // Missing admin token -> 401 Unauthorized
+        let resp_unauth = update_watchdog_config_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(UpdateWatchdogConfigReq { enabled: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.inner.lock().unwrap().watchdog.enabled);
+
+        // Valid token -> enables watchdog and persists enabled_overridden
+        let mut headers = HeaderMap::new();
+        headers.insert("x-admin-token", "TEST_ADMIN_42".parse().unwrap());
+        let resp_on = update_watchdog_config_handler(
+            State(state.clone()),
+            headers.clone(),
+            Json(UpdateWatchdogConfigReq { enabled: true }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_on.status(), StatusCode::OK);
+        {
+            let mut inner = state.inner.lock().unwrap();
+            assert!(inner.watchdog.enabled);
+            assert!(inner.watchdog.enabled_overridden);
+            // Trip watchdog while enabled
+            assert!(inner.watchdog.on_plan_c_settlement(false, 185.0).is_some());
+            assert!(inner.watchdog.kill_switch_active);
+        }
+
+        // Toggle OFF -> clears kill_switch_active immediately and persists
+        let resp_off = update_watchdog_config_handler(
+            State(state.clone()),
+            headers,
+            Json(UpdateWatchdogConfigReq { enabled: false }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_off.status(), StatusCode::OK);
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!inner.watchdog.enabled);
+            assert!(inner.watchdog.enabled_overridden);
+            assert!(!inner.watchdog.kill_switch_active);
+            let persisted = db::load_watchdog(&inner.db).expect("persisted watchdog");
+            assert!(!persisted.enabled);
+            assert!(persisted.enabled_overridden);
+            assert!(!persisted.kill_switch_active);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
