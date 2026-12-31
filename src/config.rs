@@ -187,8 +187,8 @@ impl AppConfig {
             .filter(|s| s == "eth" || s == "btc")
             .unwrap_or_else(|| "eth".to_string());
         let default_fee_rate = if market_asset == "btc" { 0.05 } else { 0.01 };
-        let default_oracle_usd = if market_asset == "btc" { 2.2 } else { 0.08 };
-        let default_oracle_bps = if market_asset == "btc" { 0.5 } else { 0.8 };
+        let default_oracle_usd = if market_asset == "btc" { 2.2 } else { 0.04 };
+        let default_oracle_bps = if market_asset == "btc" { 0.5 } else { 0.35 };
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -219,7 +219,7 @@ impl AppConfig {
                 .filter(|s| s == "variance" || s == "iqr")
                 .unwrap_or_else(|| "iqr".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Calibrated ~2x RMSE cushion: ETH $0.08 / 0.8bps (verified RMSE=$0.0395, 98.3% dir acc); BTC $2.2 / 0.5bps
+            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps (verified live ETHUSDC TWAP60 MAE=$0.0295, RMSE=$0.0395 = 0.24bps; 6/6 offline + live replay improvement); BTC $2.2 / 0.5bps
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),

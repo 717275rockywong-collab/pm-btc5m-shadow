@@ -1019,4 +1019,43 @@ mod tests {
             "calm sigma must stay floored at 0.50 bps/sqrt(s)"
         );
     }
+
+    #[test]
+    fn eth_oracle_noise_default_avoids_late_window_underdog_distortion() {
+        let cfg = crate::config::AppConfig::from_env().expect("default config");
+        assert!((cfg.oracle_noise_usd - 0.04).abs() < 1e-12);
+        assert!((cfg.oracle_noise_bps - 0.35).abs() < 1e-12);
+
+        // Late window (eff_rem = 35s) where ETH is $0.20 above strike:
+        // calibrated 0.35 bps oracle noise must keep underdog (DOWN) probability strictly lower
+        // than the old inflated 0.80 bps setting (avoiding fake underdog EV signals).
+        let (_, _, _, p_up_new) = twap60_fair_prob_scaled(
+            1640.20,
+            1640.00,
+            Some(1640.15),
+            0.000050,
+            35.0,
+            cfg.oracle_noise_usd,
+            cfg.oracle_noise_bps,
+            0.0,
+            cfg.student_t_df,
+            cfg.student_t_scale(),
+        );
+        let (_, _, _, p_up_old) = twap60_fair_prob_scaled(
+            1640.20,
+            1640.00,
+            Some(1640.15),
+            0.000050,
+            35.0,
+            0.08,
+            0.80,
+            0.0,
+            cfg.student_t_df,
+            cfg.student_t_scale(),
+        );
+        assert!(
+            p_up_new > p_up_old + 0.02,
+            "calibrated 0.35bps oracle noise (p_up={p_up_new:.4}) must avoid pulling late-window probs toward 50% vs old 0.80bps (p_up={p_up_old:.4})"
+        );
+    }
 }
