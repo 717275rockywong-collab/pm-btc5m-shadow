@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v10.5-obs";
+pub const STRATEGY_VERSION: &str = "plan-c-v10.6-wdreset";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -626,18 +626,30 @@ impl AppState {
             Some(mut saved_wd) => {
                 saved_wd.max_daily_drawdown_pct = cfg.watchdog_max_daily_drawdown_pct;
                 saved_wd.max_consec_losses = cfg.watchdog_max_consec_losses;
+                saved_wd.consec_cooldown_mins = cfg.watchdog_consec_cooldown_mins;
                 saved_wd.daily_peak_bankroll = saved_wd
                     .daily_peak_bankroll
                     .max(saved_wd.daily_start_bankroll)
                     .max(plan_c_bankroll);
                 saved_wd.maybe_rollover_day(plan_c_bankroll);
+                if saved_wd.kill_switch_active
+                    && saved_wd.is_consec_limit_trip()
+                    && saved_wd.triggered_at_ts.is_none()
+                {
+                    saved_wd.triggered_at_ts =
+                        Some(chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
+                }
                 saved_wd
             }
-            None => HardWatchdog::new(
-                plan_c_bankroll,
-                cfg.watchdog_max_daily_drawdown_pct,
-                cfg.watchdog_max_consec_losses,
-            ),
+            None => {
+                let mut wd = HardWatchdog::new(
+                    plan_c_bankroll,
+                    cfg.watchdog_max_daily_drawdown_pct,
+                    cfg.watchdog_max_consec_losses,
+                );
+                wd.consec_cooldown_mins = cfg.watchdog_consec_cooldown_mins;
+                wd
+            }
         };
         let _ = db::save_watchdog(&conn, &watchdog);
         // Ensure peak never sits below current bankroll on clean boot

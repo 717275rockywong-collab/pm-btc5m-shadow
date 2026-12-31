@@ -89,6 +89,7 @@ pub struct AppConfig {
     // Hard Watchdog
     pub watchdog_max_daily_drawdown_pct: f64,
     pub watchdog_max_consec_losses: u32,
+    pub watchdog_consec_cooldown_mins: u64,
 
     // Fail-Closed Feed protection
     pub feed_heartbeat_timeout_ms: u64,
@@ -241,6 +242,7 @@ impl AppConfig {
             // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate)
             watchdog_max_daily_drawdown_pct: env_parse("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT", 0.035),
             watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 4),
+            watchdog_consec_cooldown_mins: env_parse("WATCHDOG_CONSEC_COOLDOWN_MINS", 60),
 
             feed_heartbeat_timeout_ms: env_parse("FEED_HEARTBEAT_TIMEOUT_MS", 5000),
             feed_max_clock_lag_ms: env_parse("FEED_MAX_CLOCK_LAG_MS", 1500),
@@ -433,6 +435,9 @@ impl AppConfig {
         }
         if !(1..=20).contains(&self.watchdog_max_consec_losses) {
             bail!("WATCHDOG_MAX_CONSEC_LOSSES must be in [1, 20]");
+        }
+        if self.watchdog_consec_cooldown_mins > 1440 {
+            bail!("WATCHDOG_CONSEC_COOLDOWN_MINS must be in [0, 1440]");
         }
         if !(1000..=30000).contains(&self.feed_heartbeat_timeout_ms) {
             bail!("FEED_HEARTBEAT_TIMEOUT_MS must be in [1000, 30000]");

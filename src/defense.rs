@@ -265,13 +265,25 @@ pub fn classify_attribution_vol(
     ("NORMAL_VARIANCE", false)
 }
 
+fn default_consec_cooldown_mins() -> u64 {
+    60
+}
+
 /// Independent Hard Watchdog monitoring Plan C main ledger using peak-to-trough equity drawdown.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardWatchdog {
     pub max_daily_drawdown_pct: f64,
     pub max_consec_losses: u32,
+    #[serde(default = "default_consec_cooldown_mins")]
+    pub consec_cooldown_mins: u64,
     pub kill_switch_active: bool,
     pub trigger_reason: Option<String>,
+    #[serde(default)]
+    pub trigger_kind: Option<String>,
+    #[serde(default)]
+    pub triggered_at_ts: Option<f64>,
+    #[serde(default)]
+    pub auto_reset_count: u32,
     pub daily_start_bankroll: f64,
     #[serde(default)]
     pub daily_peak_bankroll: f64,
@@ -285,14 +297,26 @@ impl HardWatchdog {
         Self {
             max_daily_drawdown_pct,
             max_consec_losses,
+            consec_cooldown_mins: default_consec_cooldown_mins(),
             kill_switch_active: false,
             trigger_reason: None,
+            trigger_kind: None,
+            triggered_at_ts: None,
+            auto_reset_count: 0,
             daily_start_bankroll: initial_bankroll,
             daily_peak_bankroll: initial_bankroll,
             daily_drawdown_pct: 0.0,
             consecutive_losses: 0,
             day_utc: chrono::Utc::now().format("%Y-%m-%d").to_string(),
         }
+    }
+
+    pub fn is_consec_limit_trip(&self) -> bool {
+        self.trigger_kind.as_deref() == Some("CONSECUTIVE_LOSSES")
+            || self
+                .trigger_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("CONSECUTIVE_LOSSES_LIMIT"))
     }
 
     pub fn maybe_rollover_day(&mut self, current_bankroll: f64) -> bool {
@@ -305,13 +329,83 @@ impl HardWatchdog {
             self.consecutive_losses = 0;
             self.kill_switch_active = false;
             self.trigger_reason = None;
+            self.trigger_kind = None;
+            self.triggered_at_ts = None;
+            self.auto_reset_count = 0;
             return true;
         }
         false
     }
 
+    /// Automatically resets a consecutive-loss lock after `consec_cooldown_mins` minutes
+    /// while preserving `daily_peak_bankroll` and `daily_drawdown_pct` so the hard daily
+    /// drawdown cap stays strictly enforced until UTC midnight or manual reset.
+    pub fn maybe_auto_reset(&mut self) -> Option<String> {
+        let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        self.maybe_auto_reset_at(now_ts)
+    }
+
+    pub fn maybe_auto_reset_at(&mut self, now_ts: f64) -> Option<String> {
+        if !self.kill_switch_active || self.consec_cooldown_mins == 0 {
+            return None;
+        }
+        if !self.is_consec_limit_trip() {
+            return None;
+        }
+        if self.daily_drawdown_pct >= self.max_daily_drawdown_pct {
+            return None;
+        }
+        let tripped_at = self.triggered_at_ts?;
+        let cooldown_secs = (self.consec_cooldown_mins as f64) * 60.0;
+        let elapsed_secs = now_ts - tripped_at;
+        if elapsed_secs < cooldown_secs {
+            return None;
+        }
+        let prev_reason = self
+            .trigger_reason
+            .clone()
+            .unwrap_or_else(|| "CONSECUTIVE_LOSSES_LIMIT".to_string());
+        self.kill_switch_active = false;
+        self.trigger_reason = None;
+        self.trigger_kind = None;
+        self.triggered_at_ts = None;
+        self.consecutive_losses = 0;
+        self.auto_reset_count += 1;
+        Some(format!(
+            "Auto-reset after {:.1}m cooldown (prev: {}; daily drawdown {:.2}% preserved)",
+            elapsed_secs / 60.0,
+            prev_reason,
+            self.daily_drawdown_pct * 100.0
+        ))
+    }
+
+    /// Manual operator reset. When `reset_drawdown_baseline` is false (default), daily peak
+    /// and drawdown remain intact so drawdown visibility is never hidden.
+    pub fn manual_reset(&mut self, current_bankroll: f64, reset_drawdown_baseline: bool) {
+        self.kill_switch_active = false;
+        self.trigger_reason = None;
+        self.trigger_kind = None;
+        self.triggered_at_ts = None;
+        self.consecutive_losses = 0;
+        if reset_drawdown_baseline {
+            self.daily_start_bankroll = current_bankroll;
+            self.daily_peak_bankroll = current_bankroll;
+            self.daily_drawdown_pct = 0.0;
+        }
+    }
+
     /// Evaluates settled trade outcome for Plan C ledger. Returns Some(reason) if Kill-Switch just tripped.
     pub fn on_plan_c_settlement(&mut self, won: bool, current_bankroll: f64) -> Option<String> {
+        let now_ts = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        self.on_plan_c_settlement_at(won, current_bankroll, now_ts)
+    }
+
+    pub fn on_plan_c_settlement_at(
+        &mut self,
+        won: bool,
+        current_bankroll: f64,
+        now_ts: f64,
+    ) -> Option<String> {
         if won {
             self.consecutive_losses = 0;
         } else {
@@ -344,6 +438,8 @@ impl HardWatchdog {
             );
             self.kill_switch_active = true;
             self.trigger_reason = Some(reason.clone());
+            self.trigger_kind = Some("DAILY_DRAWDOWN".to_string());
+            self.triggered_at_ts = Some(now_ts);
             return Some(reason);
         }
 
@@ -354,6 +450,8 @@ impl HardWatchdog {
             );
             self.kill_switch_active = true;
             self.trigger_reason = Some(reason.clone());
+            self.trigger_kind = Some("CONSECUTIVE_LOSSES".to_string());
+            self.triggered_at_ts = Some(now_ts);
             return Some(reason);
         }
 
@@ -461,5 +559,73 @@ mod tests {
         let mut bm = BanditManager::new(0.03);
         let (_, _, delta) = bm.apply_attribution("LOW_LATE", attr3, false).unwrap();
         assert_eq!(delta, 0.0);
+    }
+
+    #[test]
+    fn watchdog_consec_loss_auto_resets_but_daily_drawdown_stays_locked() {
+        let mut wd = HardWatchdog::new(200.0, 0.035, 3);
+        wd.consec_cooldown_mins = 60;
+        let t0 = 1_798_700_000.0;
+
+        assert!(wd.on_plan_c_settlement_at(false, 198.5, t0).is_none());
+        assert!(wd.on_plan_c_settlement_at(false, 197.0, t0 + 10.0).is_none());
+        assert!(wd.on_plan_c_settlement_at(false, 195.5, t0 + 20.0).is_some());
+        assert!(wd.kill_switch_active);
+        assert!(wd.is_consec_limit_trip());
+        assert!((wd.daily_drawdown_pct - 0.0225).abs() < 1e-9);
+
+        // Before 60m elapsed -> still locked
+        assert!(wd.maybe_auto_reset_at(t0 + 20.0 + 3599.0).is_none());
+        assert!(wd.kill_switch_active);
+
+        // Disabled cooldown (0) -> stays locked
+        wd.consec_cooldown_mins = 0;
+        assert!(wd.maybe_auto_reset_at(t0 + 20.0 + 7200.0).is_none());
+        wd.consec_cooldown_mins = 60;
+
+        // After 60m elapsed -> auto-resets consec count & unlock, PRESERVES peak & drawdown
+        let msg = wd.maybe_auto_reset_at(t0 + 20.0 + 3600.0).expect("auto reset");
+        assert!(msg.contains("Auto-reset"));
+        assert!(!wd.kill_switch_active);
+        assert_eq!(wd.consecutive_losses, 0);
+        assert_eq!(wd.auto_reset_count, 1);
+        assert!((wd.daily_peak_bankroll - 200.0).abs() < 1e-9);
+        assert!((wd.daily_drawdown_pct - 0.0225).abs() < 1e-9);
+
+        // Daily drawdown breach -> MUST NOT auto-reset
+        assert!(wd.on_plan_c_settlement_at(false, 192.0, t0 + 4000.0).is_some());
+        assert!(!wd.is_consec_limit_trip());
+        assert!(wd.maybe_auto_reset_at(t0 + 20_000.0).is_none());
+        assert!(wd.kill_switch_active);
+
+        // Manual reset keeping baseline clears lock without hiding drawdown
+        wd.manual_reset(192.0, false);
+        assert!(!wd.kill_switch_active);
+        assert_eq!(wd.consecutive_losses, 0);
+        assert!((wd.daily_drawdown_pct - 0.04).abs() < 1e-9);
+
+        // Manual reset with baseline reset re-anchors peak/start
+        wd.manual_reset(192.0, true);
+        assert!((wd.daily_peak_bankroll - 192.0).abs() < 1e-9);
+        assert_eq!(wd.daily_drawdown_pct, 0.0);
+    }
+
+    #[test]
+    fn watchdog_deserializes_legacy_state_json() {
+        let legacy = r#"{
+            "max_daily_drawdown_pct": 0.035,
+            "max_consec_losses": 4,
+            "kill_switch_active": true,
+            "trigger_reason": "CONSECUTIVE_LOSSES_LIMIT (4 >= 4)",
+            "daily_start_bankroll": 209.5,
+            "daily_peak_bankroll": 212.11,
+            "daily_drawdown_pct": 0.0318,
+            "consecutive_losses": 4,
+            "day_utc": "2026-12-31"
+        }"#;
+        let wd: HardWatchdog = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(wd.consec_cooldown_mins, 60);
+        assert!(wd.is_consec_limit_trip());
+        assert!(wd.triggered_at_ts.is_none());
     }
 }

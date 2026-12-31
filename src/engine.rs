@@ -924,10 +924,21 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
 
                 if let Some(reason) = wd_tripped_reason {
                     if inner.runtime_notify.notify_on_alert {
+                        let reset_note =
+                            if wd_snap.is_consec_limit_trip() && wd_snap.consec_cooldown_mins > 0 {
+                                format!(
+                                    "方案 C 已暫停新倉，將於 {} 分鐘冷卻後自動重置（保留當日回撤 {:.2}%）。",
+                                    wd_snap.consec_cooldown_mins,
+                                    wd_snap.daily_drawdown_pct * 100.0
+                                )
+                            } else {
+                                "方案 C 已自動暫停新倉，直至次日 UTC 重置（或手動重置）。"
+                                    .to_string()
+                            };
                         pending_alerts.push(NotifyMessage {
                             title: "🚨 Hard Watchdog 熔斷鎖倉".to_string(),
                             body: format!(
-                                "原因: {reason}\n最新本金: ${:.2} | 連敗: {} 筆\n方案 C 已自動暫停新倉，直至次日 UTC 重置。",
+                                "原因: {reason}\n最新本金: ${:.2} | 連敗: {} 筆\n{reset_note}",
                                 bankroll_after, wd_snap.consecutive_losses
                             ),
                             priority: NotifyPriority::High,
@@ -1498,12 +1509,12 @@ fn evaluate_once(
     let mut signal_batches_to_spawn: Vec<(u64, Vec<PendingSignal>)> = Vec::new();
     let mut blocked_to_record: Vec<(PendingSignal, &'static str, String)> = Vec::new();
 
+    let mut auto_reset_alert: Option<NotifyMessage> = None;
     {
         let mut inner = state.inner.lock().unwrap();
-        let bankroll_c = inner.plan_c_bankroll;
-        let bankroll_b = inner.plan_b_bankroll;
+        let initial_bankroll_c = inner.plan_c_bankroll;
 
-        if inner.watchdog.maybe_rollover_day(bankroll_c) {
+        if inner.watchdog.maybe_rollover_day(initial_bankroll_c) {
             let wd_snap = inner.watchdog.clone();
             let _ = db::save_watchdog(&inner.db, &wd_snap);
             db::log_event(
@@ -1513,7 +1524,33 @@ fn evaluate_once(
                 "UTC daily rollover reset Hard Watchdog",
                 None,
             );
+        } else if let Some(reset_reason) = inner.watchdog.maybe_auto_reset() {
+            let wd_snap = inner.watchdog.clone();
+            let _ = db::save_watchdog(&inner.db, &wd_snap);
+            info!("[WATCHDOG] {}", reset_reason);
+            db::log_event(&inner.db, "WATCHDOG_AUTO_RESET", "INFO", &reset_reason, None);
+            if inner.runtime_notify.notify_on_alert {
+                auto_reset_alert = Some(NotifyMessage {
+                    title: "🔓 Hard Watchdog 冷卻自動重置".to_string(),
+                    body: format!(
+                        "{reset_reason}\n最新本金: ${:.2} | 當日峰值: ${:.2} | 本日自動重置次數: {}\n方案 C 已恢復評估新倉（當日回撤硬上限 {:.2}% 保持生效）。",
+                        initial_bankroll_c,
+                        wd_snap.daily_peak_bankroll,
+                        wd_snap.auto_reset_count,
+                        wd_snap.max_daily_drawdown_pct * 100.0
+                    ),
+                    priority: NotifyPriority::Normal,
+                    tag: "unlock",
+                });
+            }
         }
+        if let Some(msg) = auto_reset_alert {
+            drop(inner);
+            state.notify(msg);
+            inner = state.inner.lock().unwrap();
+        }
+        let bankroll_c = inner.plan_c_bankroll;
+        let bankroll_b = inner.plan_b_bankroll;
 
         if !inner.vol_tracker.is_warmed_up() {
             return;
