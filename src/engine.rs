@@ -1608,24 +1608,26 @@ fn evaluate_once(
                 "UTC daily rollover reset Hard Watchdog",
                 None,
             );
-        } else if let Some(reset_reason) = inner.watchdog.maybe_auto_reset() {
-            let wd_snap = inner.watchdog.clone();
-            let _ = db::save_watchdog(&inner.db, &wd_snap);
-            info!("[WATCHDOG] {}", reset_reason);
-            db::log_event(&inner.db, "WATCHDOG_AUTO_RESET", "INFO", &reset_reason, None);
-            if inner.runtime_notify.notify_on_alert {
-                auto_reset_alert = Some(NotifyMessage {
-                    title: "🔓 Hard Watchdog 冷卻自動重置".to_string(),
-                    body: format!(
-                        "{reset_reason}\n最新本金: ${:.2} | 當日峰值: ${:.2} | 本日自動重置次數: {}\n方案 C 已恢復評估新倉（當日回撤硬上限 {:.2}% 保持生效）。",
-                        initial_bankroll_c,
-                        wd_snap.daily_peak_bankroll,
-                        wd_snap.auto_reset_count,
-                        wd_snap.max_daily_drawdown_pct * 100.0
-                    ),
-                    priority: NotifyPriority::Normal,
-                    tag: "unlock",
-                });
+        } else if cfg.watchdog_enabled {
+            if let Some(reset_reason) = inner.watchdog.maybe_auto_reset() {
+                let wd_snap = inner.watchdog.clone();
+                let _ = db::save_watchdog(&inner.db, &wd_snap);
+                info!("[WATCHDOG] {}", reset_reason);
+                db::log_event(&inner.db, "WATCHDOG_AUTO_RESET", "INFO", &reset_reason, None);
+                if inner.runtime_notify.notify_on_alert {
+                    auto_reset_alert = Some(NotifyMessage {
+                        title: "🔓 Hard Watchdog 冷卻自動重置".to_string(),
+                        body: format!(
+                            "{reset_reason}\n最新本金: ${:.2} | 當日峰值: ${:.2} | 本日自動重置次數: {}\n方案 C 已恢復評估新倉（當日回撤硬上限 {:.2}% 保持生效）。",
+                            initial_bankroll_c,
+                            wd_snap.daily_peak_bankroll,
+                            wd_snap.auto_reset_count,
+                            wd_snap.max_daily_drawdown_pct * 100.0
+                        ),
+                        priority: NotifyPriority::Normal,
+                        tag: "unlock",
+                    });
+                }
             }
         }
         if let Some(msg) = auto_reset_alert {
@@ -2007,7 +2009,7 @@ fn evaluate_once(
                             latency_breakdown: shared_latency.clone(),
                         };
 
-                        if inner.watchdog.kill_switch_active {
+                        if cfg.watchdog_enabled && inner.watchdog.kill_switch_active {
                             if let std::collections::hash_map::Entry::Vacant(e) =
                                 blocked_window_keys.entry(win_key_c)
                             {
@@ -2495,6 +2497,7 @@ mod tests {
         assert!((cfg.base_edge - 0.018).abs() < 1e-9);
         assert!((cfg.max_entry_spread - 0.02).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
+        assert!(!cfg.watchdog_enabled, "WATCHDOG_ENABLED must default to false");
         assert_eq!(cfg.watchdog_max_consec_losses, 6);
 
         // Verify tiered edge function still enforces pre_twap_min_edge when configured > base_edge

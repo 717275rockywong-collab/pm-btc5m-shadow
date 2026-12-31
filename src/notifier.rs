@@ -402,7 +402,7 @@ fn build_periodic_summary(state: &AppState) -> NotifyMessage {
     let epoch = state.cfg.ledger_epoch.clone();
     let health = state.feed_health();
 
-    let (plan_c, maker, wd_locked, rtt_str, sim_p50, gates_passed, gates_total) = {
+    let (plan_c, maker, wd_enabled, wd_locked, rtt_str, sim_p50, gates_passed, gates_total) = {
         let inner = state.inner.lock().unwrap();
         let pc = compute_ledger_metrics(&inner.db, "plan_c", initial).unwrap_or_default();
         let mk = compute_ledger_metrics(&inner.db, "maker", initial).unwrap_or_default();
@@ -417,6 +417,7 @@ fn build_periodic_summary(state: &AppState) -> NotifyMessage {
         (
             pc,
             mk,
+            inner.watchdog.enabled,
             inner.watchdog.kill_switch_active,
             rtt,
             el.p50_ms,
@@ -428,7 +429,13 @@ fn build_periodic_summary(state: &AppState) -> NotifyMessage {
     let pnl_sign = if plan_c.net_pnl >= 0.0 { "+" } else { "" };
     let mk_sign = if maker.net_pnl >= 0.0 { "+" } else { "" };
     let hkt_now = format_hkt_now();
-    let wd_txt = if wd_locked { "LOCKED" } else { "OK" };
+    let wd_txt = if !wd_enabled {
+        "OFF"
+    } else if wd_locked {
+        "LOCKED"
+    } else {
+        "OK"
+    };
     let lat_txt = if sim_p50 > 0 {
         format!("p50={sim_p50}ms")
     } else {

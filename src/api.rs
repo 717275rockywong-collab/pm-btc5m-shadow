@@ -69,6 +69,7 @@ struct ActiveConfigSummary {
     tail_spike_min_ms: u64,
     tail_spike_max_ms: u64,
     clob_rtt_probe_enabled: bool,
+    watchdog_enabled: bool,
     watchdog_max_daily_drawdown_pct: f64,
     watchdog_max_consec_losses: u32,
     watchdog_consec_cooldown_mins: u64,
@@ -140,6 +141,7 @@ impl ActiveConfigSummary {
             tail_spike_min_ms: cfg.tail_spike_min_ms,
             tail_spike_max_ms: cfg.tail_spike_max_ms,
             clob_rtt_probe_enabled: cfg.clob_rtt_probe_enabled,
+            watchdog_enabled: cfg.watchdog_enabled,
             watchdog_max_daily_drawdown_pct: cfg.watchdog_max_daily_drawdown_pct,
             watchdog_max_consec_losses: cfg.watchdog_max_consec_losses,
             watchdog_consec_cooldown_mins: cfg.watchdog_consec_cooldown_mins,
@@ -396,8 +398,9 @@ async function refresh(){
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
+  const wdTxt = d.watchdog && d.watchdog.enabled === false ? 'OFF' : (d.watchdog && d.watchdog.kill_switch_active ? 'LOCKED (' + (d.watchdog.trigger_reason || '') + ')' : 'OK');
   document.getElementById('sub').textContent =
-    `${asset} USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | CLOB RTT ${rttTxt} | 模擬延遲 ${simLatTxt} | ${d.feed_health.status} | Watchdog ${d.watchdog.kill_switch_active ? 'LOCKED (' + (d.watchdog.trigger_reason || '') + ')' : 'OK'}`;
+    `${asset} USD $${d.spot_mid.toFixed(2)} | BN-CB Basis ${d.basis_bn_cb!=null?d.basis_bn_cb.toFixed(2):'--'} | σ ${(d.sigma_ewma*100).toFixed(4)}% (q=${(d.vol_quantile*100).toFixed(0)}%) | CLOB RTT ${rttTxt} | 模擬延遲 ${simLatTxt} | ${d.feed_health.status} | Watchdog ${wdTxt}`;
   if(d.last_eval){
     const e = d.last_eval;
     const kTag = e.official_strike_locked ? '✓官方Chainlink' : '本地代理';

@@ -110,7 +110,8 @@ pub struct AppConfig {
     pub tail_spike_max_ms: u64,
     pub clob_rtt_probe_enabled: bool,
 
-    // Hard Watchdog
+    // Hard Watchdog (disabled by default via WATCHDOG_ENABLED=false; telemetry preserved)
+    pub watchdog_enabled: bool,
     pub watchdog_max_daily_drawdown_pct: f64,
     pub watchdog_max_consec_losses: u32,
     pub watchdog_consec_cooldown_mins: u64,
@@ -298,8 +299,9 @@ impl AppConfig {
             tail_spike_max_ms: env_parse("TAIL_SPIKE_MAX_MS", 250),
             clob_rtt_probe_enabled: env_parse("CLOB_RTT_PROBE_ENABLED", true),
 
-            // Daily drawdown hard kill-switch (3.5% = $7 on $200, safely under $8 launch gate);
-            // 6 consecutive losses calibrated for positive-skew ~40% WR value bets (hard 3.5% DD cap unchanged)
+            // Daily drawdown hard kill-switch (disabled by default via WATCHDOG_ENABLED=false;
+            // daily peak/drawdown and consecutive-loss telemetry remain tracked)
+            watchdog_enabled: env_parse("WATCHDOG_ENABLED", false),
             watchdog_max_daily_drawdown_pct: env_parse("WATCHDOG_MAX_DAILY_DRAWDOWN_PCT", 0.035),
             watchdog_max_consec_losses: env_parse("WATCHDOG_MAX_CONSEC_LOSSES", 6),
             watchdog_consec_cooldown_mins: env_parse("WATCHDOG_CONSEC_COOLDOWN_MINS", 60),

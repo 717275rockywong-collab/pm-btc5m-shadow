@@ -269,9 +269,17 @@ fn default_consec_cooldown_mins() -> u64 {
     60
 }
 
+fn default_watchdog_enabled() -> bool {
+    true
+}
+
 /// Independent Hard Watchdog monitoring Plan C main ledger using peak-to-trough equity drawdown.
+/// When `enabled == false`, daily peak/drawdown and consecutive-loss telemetry remain tracked
+/// without ever locking Plan C (`kill_switch_active` stays false).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardWatchdog {
+    #[serde(default = "default_watchdog_enabled")]
+    pub enabled: bool,
     pub max_daily_drawdown_pct: f64,
     pub max_consec_losses: u32,
     #[serde(default = "default_consec_cooldown_mins")]
@@ -295,6 +303,7 @@ pub struct HardWatchdog {
 impl HardWatchdog {
     pub fn new(initial_bankroll: f64, max_daily_drawdown_pct: f64, max_consec_losses: u32) -> Self {
         Self {
+            enabled: true,
             max_daily_drawdown_pct,
             max_consec_losses,
             consec_cooldown_mins: default_consec_cooldown_mins(),
@@ -309,6 +318,16 @@ impl HardWatchdog {
             consecutive_losses: 0,
             day_utc: chrono::Utc::now().format("%Y-%m-%d").to_string(),
         }
+    }
+
+    /// Disables Hard Watchdog enforcement and clears any active kill-switch lock
+    /// while preserving daily drawdown / streak telemetry.
+    pub fn disable(&mut self) {
+        self.enabled = false;
+        self.kill_switch_active = false;
+        self.trigger_reason = None;
+        self.trigger_kind = None;
+        self.triggered_at_ts = None;
     }
 
     pub fn is_consec_limit_trip(&self) -> bool {
@@ -346,7 +365,7 @@ impl HardWatchdog {
     }
 
     pub fn maybe_auto_reset_at(&mut self, now_ts: f64) -> Option<String> {
-        if !self.kill_switch_active || self.consec_cooldown_mins == 0 {
+        if !self.enabled || !self.kill_switch_active || self.consec_cooldown_mins == 0 {
             return None;
         }
         if !self.is_consec_limit_trip() {
@@ -425,6 +444,14 @@ impl HardWatchdog {
             0.0
         };
         self.daily_drawdown_pct = dd;
+
+        if !self.enabled {
+            self.kill_switch_active = false;
+            self.trigger_reason = None;
+            self.trigger_kind = None;
+            self.triggered_at_ts = None;
+            return None;
+        }
 
         if self.kill_switch_active {
             return None;
@@ -625,8 +652,44 @@ mod tests {
             "day_utc": "2026-12-31"
         }"#;
         let wd: HardWatchdog = serde_json::from_str(legacy).expect("legacy json");
+        assert!(wd.enabled);
         assert_eq!(wd.consec_cooldown_mins, 60);
         assert!(wd.is_consec_limit_trip());
         assert!(wd.triggered_at_ts.is_none());
+    }
+
+    #[test]
+    fn watchdog_disabled_never_locks_but_keeps_telemetry() {
+        let mut wd = HardWatchdog::new(200.0, 0.035, 3);
+        // Simulate a persisted lock before disabling
+        assert!(wd.on_plan_c_settlement_at(false, 190.0, 1_000.0).is_some());
+        assert!(wd.kill_switch_active);
+
+        wd.disable();
+        assert!(!wd.enabled);
+        assert!(!wd.kill_switch_active);
+        assert!(wd.trigger_reason.is_none());
+        assert!(wd.trigger_kind.is_none());
+        assert!(wd.triggered_at_ts.is_none());
+
+        // Subsequent severe losses and drawdown never re-lock, yet telemetry updates accurately
+        let mut bankroll = 190.0;
+        for i in 0..10 {
+            bankroll -= 9.0;
+            assert!(wd
+                .on_plan_c_settlement_at(false, bankroll, 1_100.0 + (i as f64) * 60.0)
+                .is_none());
+            assert!(!wd.kill_switch_active);
+            assert!(wd.trigger_reason.is_none());
+        }
+        assert_eq!(wd.consecutive_losses, 11);
+        assert!((wd.daily_peak_bankroll - 200.0).abs() < 1e-9);
+        assert!((wd.daily_drawdown_pct - 0.50).abs() < 1e-9);
+        assert!(wd.maybe_auto_reset_at(99_999.0).is_none());
+
+        // A win still resets consecutive_losses telemetry cleanly
+        assert!(wd.on_plan_c_settlement_at(true, 110.0, 2_000.0).is_none());
+        assert_eq!(wd.consecutive_losses, 0);
+        assert!(!wd.kill_switch_active);
     }
 }
