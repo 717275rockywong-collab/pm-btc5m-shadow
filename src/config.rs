@@ -23,6 +23,85 @@ impl std::fmt::Debug for RedactedSecret {
     }
 }
 
+/// Static per-asset metadata for Polymarket 5m crypto binary markets.
+#[derive(Debug, Clone, Copy)]
+pub struct AssetProfile {
+    pub code: &'static str,
+    pub upper: &'static str,
+    pub slug_prefix: &'static str,
+    pub usdt_stream: &'static str,
+    pub usdc_stream: &'static str,
+    pub binance_streams: &'static str,
+    pub perp_stream: &'static str,
+    pub coinbase_product: &'static str,
+    pub default_fee_rate: f64,
+    pub default_oracle_usd: f64,
+    pub default_oracle_bps: f64,
+}
+
+pub fn asset_profile(asset: &str) -> Option<AssetProfile> {
+    match asset.trim().to_ascii_lowercase().as_str() {
+        "eth" => Some(AssetProfile {
+            code: "eth",
+            upper: "ETH",
+            slug_prefix: "eth-updown-5m",
+            usdt_stream: "ethusdt@bookTicker",
+            usdc_stream: "ethusdc@bookTicker",
+            binance_streams: "ethusdt@bookTicker/ethusdc@bookTicker",
+            perp_stream: "ethusdt@bookTicker",
+            coinbase_product: "ETH-USD",
+            default_fee_rate: 0.01,
+            default_oracle_usd: 0.04,
+            default_oracle_bps: 0.35,
+        }),
+        "btc" => Some(AssetProfile {
+            code: "btc",
+            upper: "BTC",
+            slug_prefix: "btc-updown-5m",
+            usdt_stream: "btcusdt@bookTicker",
+            usdc_stream: "btcusdc@bookTicker",
+            binance_streams: "btcusdt@bookTicker/btcusdc@bookTicker",
+            perp_stream: "btcusdt@bookTicker",
+            coinbase_product: "BTC-USD",
+            default_fee_rate: 0.05,
+            default_oracle_usd: 2.20,
+            default_oracle_bps: 0.50,
+        }),
+        "sol" => Some(AssetProfile {
+            code: "sol",
+            upper: "SOL",
+            slug_prefix: "sol-updown-5m",
+            usdt_stream: "solusdt@bookTicker",
+            usdc_stream: "solusdc@bookTicker",
+            binance_streams: "solusdt@bookTicker/solusdc@bookTicker",
+            perp_stream: "solusdt@bookTicker",
+            coinbase_product: "SOL-USD",
+            default_fee_rate: 0.01,
+            default_oracle_usd: 0.002,
+            default_oracle_bps: 0.35,
+        }),
+        _ => None,
+    }
+}
+
+/// Parses a comma-separated list of extra 5m assets (e.g. `"btc,sol"`), filtering to supported
+/// profiles, excluding `primary`, and deduplicating while preserving order.
+pub fn parse_extra_market_assets(raw: &str, primary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let s = part.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "none" || s == "off" || s == primary {
+            continue;
+        }
+        if let Some(prof) = asset_profile(&s) {
+            if !out.iter().any(|existing: &String| existing == prof.code) {
+                out.push(prof.code.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub port: u16,
@@ -31,9 +110,10 @@ pub struct AppConfig {
     pub data_dir: String,
     pub calibration_file: String,
 
-    // Target Polymarket 5m crypto asset ("eth" = 1% fee, verified 4/4-quarter OOS edge; "btc" = 5% fee)
+    // Primary Polymarket 5m crypto asset + optional simultaneous secondary assets ("btc,sol")
     pub market_asset: String,
-    pub taker_fee_rate: f64, // Default 0.01 for ETH 5m, 0.05 for BTC 5m (live-overridden by Gamma feeSchedule.rate)
+    pub extra_market_assets: Vec<String>,
+    pub taker_fee_rate: f64, // Default 0.01 for ETH/SOL 5m, 0.05 for BTC 5m (live-overridden by Gamma feeSchedule.rate)
 
     // Entry window & price bounds
     pub window_min_secs: f64,
@@ -47,7 +127,7 @@ pub struct AppConfig {
     pub student_t_df: f64,
     pub student_t_scale_mode: String,     // "variance" (v6 core) or "iqr" (v7-v11)
     pub pricing_dist: String,             // "normal" (v12 TWAP lock-in default) or "student_t"
-    pub vol_model: String,                // "rv_60m" (v12 default), "har_unbiased", "short_term", or "har_floor"
+    pub vol_model: String,                // "short_term" (v12.1+ default), "rv_60m", "har_unbiased", or "har_floor"
     pub har_rv_floor: bool,               // Legacy override: true = max(HAR, short, fast)
     pub oracle_noise_usd: f64,
     pub oracle_noise_bps: f64,            // Proportional oracle noise bps (0.35bps verified on ETH 5m)
@@ -59,9 +139,9 @@ pub struct AppConfig {
     pub market_prior_alpha: f64,          // Weight on model vs Polymarket midpoint [0.10, 1.0]
     pub market_prior_mode: String,        // "logit" (v11 Bayesian log-odds pooling) or "linear" (legacy)
     pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
-    pub max_entry_spread: f64,            // Maximum Polymarket L2 spread allowed for Taker entry (v12 default $0.03)
+    pub max_entry_spread: f64,            // Maximum Polymarket L2 spread allowed for Taker entry (v12.2 default $0.06)
     pub entry_confirm_secs: f64,          // Consecutive seconds edge must persist before entry (v12 default 2.0s)
-    pub entry_min_obi: f64,               // Minimum top-of-book imbalance (bid-ask)/(bid+ask) to allow Taker entry (default -0.40)
+    pub entry_min_obi: f64,               // Minimum top-of-book imbalance (bid-ask)/(bid+ask) to allow Taker entry (default -0.75)
     pub entry_obi_min_depth: f64,         // Minimum combined top-of-book depth (shares) before enforcing OBI gate (default 10.0)
     pub max_ask_drop_2s: f64,             // Skip entry if target best_ask plunged > this in last 2s
     pub max_adverse_fill_drop: f64,       // Reject delayed fill if vwap crashed > this below best_ask_at_sig
@@ -73,9 +153,10 @@ pub struct AppConfig {
     pub retry_cooldown_secs: f64,         // Cooldown before re-evaluating same window:dir after skip
     pub est_slippage_base: f64,
     pub kelly_multiplier: f64,
-    pub max_exposure_pct: f64,            // Risk-parity cap for core band [$0.70, $0.80)
-    pub max_value_exposure_pct: f64,      // Risk-parity cap for value band [< $0.70)
-    pub max_high_price_exposure_pct: f64, // Tight risk-parity cap for high-skew band [>= $0.80]
+    pub max_exposure_pct: f64,            // Per-trade risk-parity cap for core band [$0.70, $0.80)
+    pub max_value_exposure_pct: f64,      // Per-trade risk-parity cap for value band [< $0.70)
+    pub max_high_price_exposure_pct: f64, // Per-trade risk-parity cap for high-skew band [>= $0.80]
+    pub max_bucket_exposure_pct: f64,     // Cross-asset concurrent exposure cap per 5m bucket (default 3.0% < 4% Launch Gate)
 
     // Post-Only Maker Shadow Ledger parameters (v10.4: paused by default via MAKER_ENABLED=false; history preserved)
     pub maker_enabled: bool,              // Master switch for passive Maker shadow quotes (false = zero quotes/latency noise)
@@ -192,11 +273,15 @@ impl AppConfig {
         let market_asset = env::var("MARKET_ASSET")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s == "eth" || s == "btc")
+            .filter(|s| asset_profile(s).is_some())
             .unwrap_or_else(|| "eth".to_string());
-        let default_fee_rate = if market_asset == "btc" { 0.05 } else { 0.01 };
-        let default_oracle_usd = if market_asset == "btc" { 2.2 } else { 0.04 };
-        let default_oracle_bps = if market_asset == "btc" { 0.5 } else { 0.35 };
+        let primary_prof = asset_profile(&market_asset).expect("validated asset profile");
+        let default_fee_rate = primary_prof.default_fee_rate;
+        let default_oracle_usd = primary_prof.default_oracle_usd;
+        let default_oracle_bps = primary_prof.default_oracle_bps;
+
+        let extra_raw = env::var("EXTRA_MARKET_ASSETS").unwrap_or_else(|_| "btc,sol".to_string());
+        let extra_market_assets = parse_extra_market_assets(&extra_raw, &market_asset);
 
         let cfg = Self {
             port: env_parse("PORT", 8080),
@@ -207,19 +292,21 @@ impl AppConfig {
                 .unwrap_or_else(|_| "./data/calibration.json".to_string()),
 
             market_asset,
+            extra_market_assets,
             taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
 
-            // v12.1-twap-lock verified window [26, 180]s (199/202 = 98.5%, ROI=+4.68%, p=0.0021, +8/8 datasets;
-            // 4x higher ETH trade frequency ~26.4/day vs rv_60m 6.8/day; excludes T<=25s PolyBolt Chainlink zone)
+            // v12.3-twap-lock-multi verified window [26, 180]s (2,642 real windows across 12 datasets:
+            // 98.4%-98.5% WR, ROI=+4.80%-4.84%, p=0.0004-0.0007, +12/12 datasets, CALM 7.2h: 27/27-30/30;
+            // excludes T<=25s PolyBolt Chainlink zone)
             window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 180.0),
-            // v12.1-twap-lock: model-verified [$0.90, $0.98] band (blind buying loses -1.3% to -1.6%)
+            // Model-verified [$0.90, $0.98] band (blind buying loses -1.3% to -1.6%)
             price_min: env_parse("PRICE_MIN", 0.90),
             price_max: env_parse("PRICE_MAX", 0.98),
 
-            // Short-term 10m multi-horizon vol (responsive in calm sessions) + Normal CDF (Student-t selectable)
+            // Short-term 10m multi-horizon vol + 0.25 bps calm floor (eliminates calm-session sigma clamping) + Normal CDF
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
-            sigma_min: env_parse("SIGMA_MIN", 0.000050),
+            sigma_min: env_parse("SIGMA_MIN", 0.000025),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
             student_t_scale_mode: env::var("STUDENT_T_SCALE_MODE")
                 .ok()
@@ -239,14 +326,14 @@ impl AppConfig {
                 })
                 .unwrap_or_else(|| "short_term".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps (verified across 960 ETH windows: MAE=$0.032, RMSE=$0.042); BTC $2.2 / 0.5bps
+            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps; BTC $2.20 / 0.50bps; SOL $0.002 / 0.35bps
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
-            // 0.8% net EV floor (+ 0.4c est_slippage_base = 1.2% above ask+fee; z=+3.13, p=0.0003 across 2,301w + 3/3 OOS)
-            base_edge: env_parse("BASE_EDGE", 0.008),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.008),
-            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.008),
+            // 1.0% net EV floor (+ 0.4c est_slippage_base = 1.4% above ask+fee; dominates 0.8% at smin=0.25bp with 35% lower DD)
+            base_edge: env_parse("BASE_EDGE", 0.010),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.010),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.010),
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
             // Raw verified model probability vs ask (alpha=1.0; shrinkage pulls $0.93/$0.99 down and kills lock-in edge)
             market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 1.0),
@@ -272,10 +359,11 @@ impl AppConfig {
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // Tight 1.0% ($2 max on $200 bankroll) risk-parity cap protecting against 19:1 negative skew at $0.90-$0.98
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.010),
-            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.010),
-            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.010),
+            // 2.0% ($4 max on $200 bankroll) per-trade cap + 3.0% ($6 max) cross-asset 5m bucket cap (strictly < 4% / $8 Launch Gate)
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.020),
+            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.020),
+            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.020),
+            max_bucket_exposure_pct: env_parse("MAX_BUCKET_EXPOSURE_PCT", 0.030),
 
             // Two-sided wide-spread (>=4c) fixed-share Perp-guarded Post-Only Maker shadow ledger (paused by default)
             maker_enabled: env_parse("MAKER_ENABLED", false),
@@ -374,8 +462,16 @@ impl AppConfig {
         if !self.initial_bankroll.is_finite() || self.initial_bankroll <= 0.0 {
             bail!("SHADOW_INITIAL_BANKROLL must be finite and positive");
         }
-        if self.market_asset != "eth" && self.market_asset != "btc" {
-            bail!("MARKET_ASSET must be 'eth' or 'btc'");
+        if asset_profile(&self.market_asset).is_none() {
+            bail!("MARKET_ASSET must be 'eth', 'btc', or 'sol'");
+        }
+        for ea in &self.extra_market_assets {
+            if asset_profile(ea).is_none() {
+                bail!("EXTRA_MARKET_ASSETS contains unsupported asset '{ea}'");
+            }
+            if ea == &self.market_asset {
+                bail!("EXTRA_MARKET_ASSETS must not duplicate primary MARKET_ASSET '{ea}'");
+            }
         }
         if !(0.0..=0.10).contains(&self.taker_fee_rate) {
             bail!("TAKER_FEE_RATE must be in [0.0, 0.10]");
@@ -486,6 +582,12 @@ impl AppConfig {
         }
         if !(0.005..=self.max_exposure_pct).contains(&self.max_high_price_exposure_pct) {
             bail!("MAX_HIGH_PRICE_EXPOSURE_PCT must be in [0.005, MAX_EXPOSURE_PCT]");
+        }
+        if !self.max_bucket_exposure_pct.is_finite()
+            || self.max_bucket_exposure_pct < self.max_exposure_pct
+            || self.max_bucket_exposure_pct > 0.10
+        {
+            bail!("MAX_BUCKET_EXPOSURE_PCT must be in [MAX_EXPOSURE_PCT, 0.10]");
         }
         if !(0.005..=0.20).contains(&self.maker_min_margin) {
             bail!("MAKER_MIN_MARGIN must be in [0.005, 0.20]");
@@ -683,36 +785,25 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn asset_profile(&self) -> AssetProfile {
+        asset_profile(&self.market_asset)
+            .unwrap_or_else(|| asset_profile("eth").expect("eth profile exists"))
+    }
+
     pub fn asset_upper(&self) -> &'static str {
-        if self.market_asset == "btc" {
-            "BTC"
-        } else {
-            "ETH"
-        }
+        self.asset_profile().upper
     }
 
     pub fn slug_prefix(&self) -> &'static str {
-        if self.market_asset == "btc" {
-            "btc-updown-5m"
-        } else {
-            "eth-updown-5m"
-        }
+        self.asset_profile().slug_prefix
     }
 
     pub fn binance_streams(&self) -> &'static str {
-        if self.market_asset == "btc" {
-            "btcusdt@bookTicker/btcusdc@bookTicker"
-        } else {
-            "ethusdt@bookTicker/ethusdc@bookTicker"
-        }
+        self.asset_profile().binance_streams
     }
 
     pub fn coinbase_product(&self) -> &'static str {
-        if self.market_asset == "btc" {
-            "BTC-USD"
-        } else {
-            "ETH-USD"
-        }
+        self.asset_profile().coinbase_product
     }
 
     /// Resolved Student-t scale factor for the configured mode (`variance` = 1.291 @ df=5, `iqr` = 1.077).
@@ -817,6 +908,34 @@ mod tests {
         // Non-Polymarket host fails
         cfg.pm_api_key = None;
         cfg.live_clob_host = "https://evil.example.com".to_string();
+        assert!(cfg.validate_invariants().is_err());
+    }
+
+    #[test]
+    fn multi_asset_config_parsing_and_bucket_cap_invariants() {
+        assert_eq!(
+            parse_extra_market_assets("BTC, sol, eth, btc, unknown, none", "eth"),
+            vec!["btc".to_string(), "sol".to_string()]
+        );
+        assert!(parse_extra_market_assets("", "eth").is_empty());
+        assert!(parse_extra_market_assets("none", "eth").is_empty());
+        assert!(parse_extra_market_assets("eth", "eth").is_empty());
+
+        let btc = asset_profile("btc").expect("btc profile");
+        assert_eq!(btc.slug_prefix, "btc-updown-5m");
+        assert!((btc.default_fee_rate - 0.05).abs() < 1e-12);
+        let sol = asset_profile("sol").expect("sol profile");
+        assert_eq!(sol.slug_prefix, "sol-updown-5m");
+        assert!((sol.default_fee_rate - 0.01).abs() < 1e-12);
+
+        let mut cfg = AppConfig::from_env().expect("default config valid");
+        assert_eq!(cfg.extra_market_assets, vec!["btc".to_string(), "sol".to_string()]);
+        // Bucket cap below per-trade cap must fail invariant
+        cfg.max_bucket_exposure_pct = 0.015;
+        assert!(cfg.validate_invariants().is_err());
+        // Duplicate primary asset in extra_market_assets must fail invariant
+        cfg.max_bucket_exposure_pct = 0.030;
+        cfg.extra_market_assets = vec!["eth".to_string()];
         assert!(cfg.validate_invariants().is_err());
     }
 }

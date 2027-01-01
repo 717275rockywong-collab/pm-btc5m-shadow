@@ -132,7 +132,9 @@ pub fn top_of_book_obi(
 struct PendingSignal {
     trade_uid: String,
     ledger_type: &'static str,
+    asset: String,
     window_id: String,
+    bucket_open_sec: i64,
     direction: &'static str,
     bucket_id: String,
     bucket_state_at_sig: String,
@@ -141,6 +143,8 @@ struct PendingSignal {
     spot_s_at_sig: f64,
     cex_spread_at_sig: f64,
     strike_k: f64,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
     sigma_ewma: f64,
     vol_quantile: f64,
     d2: f64,
@@ -154,6 +158,7 @@ struct PendingSignal {
     kelly_fraction: f64,
     w_k_at_sig: f64,
     target_notional_usd: f64,
+    reserved_bucket_usd: f64,
     latency_ms: u64,
     latency_breakdown: ExecutionLatencyBreakdown,
 }
@@ -249,6 +254,113 @@ fn execute_virtual_fill_batch(state: &AppState, batch: &[PendingSignal]) {
     }
 }
 
+/// Resolves asset-isolated book, spot, volatility, TWAP60, basis drift, and perp adverse moves
+/// for a delayed fill signal so primary and secondary assets never cross-contaminate.
+#[allow(clippy::type_complexity)]
+fn asset_fill_snapshot_locked(
+    inner: &InnerState,
+    cfg: &AppConfig,
+    sig: &PendingSignal,
+    fill_ts: f64,
+) -> (
+    Vec<BookLevel>,
+    Vec<BookLevel>,
+    Option<f64>,
+    f64,
+    f64,
+    f64,
+    Option<f64>,
+    f64,
+    (f64, f64),
+) {
+    let (_, btc_perp_adv) = inner.perp_adverse_move_bps(sig.direction, fill_ts, 0.6);
+    if sig.asset == cfg.market_asset {
+        let (asks, bids, close_ts_opt) = inner
+            .active_window
+            .as_ref()
+            .filter(|w| w.window_id == sig.window_id)
+            .map(|w| {
+                if sig.direction == "UP" {
+                    (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
+                } else {
+                    (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
+                }
+            })
+            .unwrap_or((Vec::new(), Vec::new(), None));
+        let sigma_now = inner
+            .vol_tracker
+            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
+        let tw_now = close_ts_opt
+            .and_then(|c| inner.twap_so_far(c.round() as i64, fill_ts.floor() as i64));
+        let perp_adv = inner.perp_adverse_move_bps(sig.direction, fill_ts, 0.6);
+        (
+            asks,
+            bids,
+            close_ts_opt,
+            inner.last_spot_mid,
+            inner.last_spot_spread,
+            sigma_now,
+            tw_now,
+            inner.basis_drift_usd(),
+            perp_adv,
+        )
+    } else if let Some(ea) = inner.extra_assets.get(&sig.asset) {
+        let (asks, bids, close_ts_opt) = ea
+            .active_window
+            .as_ref()
+            .filter(|w| w.window_id == sig.window_id)
+            .map(|w| {
+                if sig.direction == "UP" {
+                    (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
+                } else {
+                    (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
+                }
+            })
+            .unwrap_or((Vec::new(), Vec::new(), None));
+        let sigma_now = ea
+            .vol_tracker
+            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
+        let tw_now = close_ts_opt
+            .and_then(|c| ea.twap_so_far(c.round() as i64, fill_ts.floor() as i64));
+        let asset_perp_adv = if sig.asset == "btc" {
+            btc_perp_adv
+        } else {
+            ea.perp_adverse_move_bps(sig.direction, fill_ts, 0.6)
+        };
+        (
+            asks,
+            bids,
+            close_ts_opt,
+            ea.last_spot_mid,
+            ea.last_spot_spread,
+            sigma_now,
+            tw_now,
+            ea.basis_drift_usd(),
+            (asset_perp_adv, btc_perp_adv),
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            None,
+            0.0,
+            0.0,
+            sig.sigma_ewma,
+            None,
+            0.0,
+            (0.0, btc_perp_adv),
+        )
+    }
+}
+
+fn format_window_display(window_id: &str) -> String {
+    let asset = crate::state::extract_asset_from_window_id(window_id)
+        .map(|a| a.to_ascii_uppercase())
+        .unwrap_or_else(|| "5M".to_string());
+    let short_ts = window_id.rsplit('-').next().unwrap_or(window_id);
+    format!("{asset} {short_ts}")
+}
+
 fn execute_virtual_fill_locked(
     inner: &mut InnerState,
     cfg: &AppConfig,
@@ -258,21 +370,18 @@ fn execute_virtual_fill_locked(
     let price_min = cfg.price_min;
     let price_max = cfg.price_max;
 
-    let (latest_asks, latest_bids, close_ts_opt) = inner
-        .active_window
-        .as_ref()
-        .filter(|w| w.window_id == sig.window_id)
-        .map(|w| {
-            if sig.direction == "UP" {
-                (w.up_asks.clone(), w.up_bids.clone(), Some(w.close_ts))
-            } else {
-                (w.down_asks.clone(), w.down_bids.clone(), Some(w.close_ts))
-            }
-        })
-        .unwrap_or((Vec::new(), Vec::new(), None));
+    let (
+        latest_asks,
+        latest_bids,
+        close_ts_opt,
+        spot_at_fill,
+        spread_at_fill,
+        sigma_now,
+        tw_now,
+        drift,
+        (perp_a_adv, perp_b_adv),
+    ) = asset_fill_snapshot_locked(inner, cfg, sig, fill_ts);
 
-    let spot_at_fill = inner.last_spot_mid;
-    let spread_at_fill = inner.last_spot_spread;
     let (mid_now, sp_now) = book_mid_and_spread(&latest_bids, &latest_asks);
     let book_healthy = is_healthy_two_sided_book(mid_now, sp_now);
     let entry_spread_too_wide = sp_now
@@ -290,19 +399,14 @@ fn execute_virtual_fill_locked(
     }) {
         let rem_s = (close_ts - fill_ts).max(0.5);
         let eff_rem_s = (rem_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
-        let sigma_now = inner
-            .vol_tracker
-            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
-        let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
-        let drift = inner.basis_drift_usd();
         let (_, _, _, p_up_now) = twap60_fair_prob_mode(
             spot_at_fill,
             sig.strike_k,
             tw_now,
             sigma_now,
             eff_rem_s,
-            cfg.oracle_noise_usd,
-            cfg.oracle_noise_bps,
+            sig.oracle_noise_usd,
+            sig.oracle_noise_bps,
             drift,
             cfg.student_t_df,
             cfg.student_t_scale(),
@@ -344,9 +448,8 @@ fn execute_virtual_fill_locked(
     };
 
     let flight_perp_bad = if cfg.perp_guard_enabled {
-        let (a_adv, b_adv) = inner.perp_adverse_move_bps(sig.direction, fill_ts, 0.6);
-        if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
-            Some((a_adv, b_adv))
+        if perp_a_adv >= cfg.perp_cancel_bps_asset || perp_b_adv >= cfg.perp_cancel_bps_btc {
+            Some((perp_a_adv, perp_b_adv))
         } else {
             None
         }
@@ -456,16 +559,34 @@ fn execute_virtual_fill_locked(
         )
     };
 
-    // Release opposing-hedge reservation if the delayed fill missed
-    if outcome.status != "FILLED" && (sig.ledger_type == "plan_b" || sig.ledger_type == "plan_c") {
-        let win_key = format!("{}:{}", sig.ledger_type, sig.window_id);
-        if inner
-            .filled_window_dir
-            .get(&win_key)
-            .map(|d| d.as_str() == sig.direction)
-            .unwrap_or(false)
-        {
-            inner.filled_window_dir.remove(&win_key);
+    // Reconcile opposing-hedge lock and cross-asset 5m bucket exposure reservation
+    if sig.ledger_type == "plan_b" || sig.ledger_type == "plan_c" {
+        let bkt_key = format!("{}:{}", sig.ledger_type, sig.bucket_open_sec);
+        if outcome.status != "FILLED" {
+            let win_key = format!("{}:{}", sig.ledger_type, sig.window_id);
+            if inner
+                .filled_window_dir
+                .get(&win_key)
+                .map(|d| d.as_str() == sig.direction)
+                .unwrap_or(false)
+            {
+                inner.filled_window_dir.remove(&win_key);
+            }
+            if sig.reserved_bucket_usd > 0.0 {
+                if let Some(used) = inner.bucket_exposure_usd.get_mut(&bkt_key) {
+                    *used = (*used - sig.reserved_bucket_usd).max(0.0);
+                    if *used <= 1e-6 {
+                        inner.bucket_exposure_usd.remove(&bkt_key);
+                    }
+                }
+            }
+        } else if sig.reserved_bucket_usd > 0.0 {
+            let actual_notional = outcome.notional_usd.unwrap_or(sig.reserved_bucket_usd);
+            let delta = actual_notional - sig.reserved_bucket_usd;
+            if delta.abs() > 1e-6 {
+                let entry = inner.bucket_exposure_usd.entry(bkt_key).or_insert(0.0);
+                *entry = (*entry + delta).max(0.0);
+            }
         }
     }
 
@@ -566,14 +687,15 @@ fn execute_virtual_fill_locked(
                 lb.rtt_source
             );
             if sig.ledger_type == "plan_c" && inner.runtime_notify.notify_on_fill {
-                let short_win = sig.window_id.rsplit('-').next().unwrap_or(&sig.window_id);
+                let win_lbl = format_window_display(&sig.window_id);
+                let asset_lbl = sig.asset.to_ascii_uppercase();
                 let notional = outcome.notional_usd.unwrap_or(sig.target_notional_usd);
                 let ev_pct = outcome.ev_after_fill.unwrap_or(sig.ev_at_sig) * 100.0;
                 notify_msg = Some(NotifyMessage {
-                    title: format!("⚡ 方案 C 開倉 {} @ ${:.3}", sig.direction, fill_price),
+                    title: format!("⚡ 方案 C 開倉 {} {} @ ${:.3}", asset_lbl, sig.direction, fill_price),
                     body: format!(
                         "窗口: {} (T={:.0}s) | 桶: {}\n勝率預估: {:.1}% | EV: {:+.2}% | 注碼: ${:.2}\n延遲: {}ms (簽{}/送{}/排{}/尾{})",
-                        short_win,
+                        win_lbl,
                         sig.time_remaining_s,
                         sig.bucket_id,
                         p_true_at_fill * 100.0,
@@ -610,13 +732,44 @@ fn execute_virtual_fill_locked(
     notify_msg
 }
 
+/// Resolves the active window and live spot price for `win_id` across primary and extra assets.
+fn lookup_window_and_spot<'a>(
+    inner: &'a InnerState,
+    win_id: &str,
+) -> Option<(&'a ActiveWindow, f64)> {
+    if let Some(w) = inner.active_window.as_ref().filter(|w| w.window_id == win_id) {
+        return Some((w, inner.last_spot_mid));
+    }
+    for ea in inner.extra_assets.values() {
+        if let Some(w) = ea.active_window.as_ref().filter(|w| w.window_id == win_id) {
+            return Some((w, ea.last_spot_mid));
+        }
+    }
+    None
+}
+
+/// Resolves asset-isolated live spot and local TWAP60 fallback for `win_id` so secondary assets
+/// (e.g. BTC/SOL) can NEVER be settled using primary ETH spot/TWAP60.
+fn resolve_asset_spot_and_twap(
+    inner: &InnerState,
+    cfg: &AppConfig,
+    win_id: &str,
+    close_sec: i64,
+) -> (f64, Option<f64>) {
+    if win_id.starts_with(cfg.slug_prefix()) {
+        return (inner.last_spot_mid, inner.twap60_at(close_sec));
+    }
+    if let Some(asset_code) = crate::state::extract_asset_from_window_id(win_id) {
+        if let Some(ea) = inner.extra_assets.get(asset_code) {
+            return (ea.last_spot_mid, ea.twap60_at(close_sec));
+        }
+    }
+    (0.0, None)
+}
+
 fn update_markouts(state: &AppState, ts: f64) {
     let mut inner = state.inner.lock().unwrap();
     if !inner.pending_markouts {
-        return;
-    }
-    let spot_now = inner.last_spot_mid;
-    if spot_now <= 0.0 {
         return;
     }
 
@@ -662,24 +815,23 @@ fn update_markouts(state: &AppState, ts: f64) {
             continue;
         }
 
-        // Realizable exit price = best bid (never fabricate fill_price if the window rotated)
-        let Some(exit_px) = inner
-            .active_window
-            .as_ref()
-            .filter(|w| w.window_id == win_id)
-            .and_then(|w| {
-                let (bids, asks) = if dir == "UP" {
-                    (&w.up_bids, &w.up_asks)
-                } else {
-                    (&w.down_bids, &w.down_asks)
-                };
-                match (bids.first(), asks.first()) {
-                    (Some(b), _) => Some(b.price),
-                    (None, Some(a)) => Some((a.price - 0.01).max(0.0)),
-                    _ => None,
-                }
-            })
-        else {
+        // Realizable exit price & matching asset spot (never fabricate or cross-contaminate assets)
+        let Some((exit_px, spot_now)) = lookup_window_and_spot(&inner, &win_id).and_then(|(w, s)| {
+            if s <= 0.0 || !s.is_finite() {
+                return None;
+            }
+            let (bids, asks) = if dir == "UP" {
+                (&w.up_bids, &w.up_asks)
+            } else {
+                (&w.down_bids, &w.down_asks)
+            };
+            let px = match (bids.first(), asks.first()) {
+                (Some(b), _) => Some(b.price),
+                (None, Some(a)) => Some((a.price - 0.01).max(0.0)),
+                _ => None,
+            }?;
+            Some((px, s))
+        }) else {
             continue;
         };
 
@@ -707,12 +859,11 @@ fn update_markouts(state: &AppState, ts: f64) {
 }
 
 /// Settles closed windows using official Polymarket Gamma TWAP60 outcome when available,
-/// falling back to local TWAP60(close_ts) >= TWAP60(open_ts) only after 15 minutes.
+/// falling back to asset-isolated local TWAP60(close_ts) >= TWAP60(open_ts) only after 15 minutes.
 fn settle_closed_windows(state: &AppState, ts: f64) {
     let initial = state.cfg.initial_bankroll;
     let mut pending_alerts: Vec<NotifyMessage> = Vec::new();
     let mut inner = state.inner.lock().unwrap();
-    let spot_now = inner.last_spot_mid;
 
     let closable: Vec<(String, f64, Option<f64>, Option<i64>)> = {
         let Ok(mut stmt) = inner.db.prepare(
@@ -729,11 +880,13 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
     };
 
     for (win_id, close_ts, maybe_k, maybe_official) in closable {
+        let (asset_spot, asset_twap) =
+            resolve_asset_spot_and_twap(&inner, &state.cfg, &win_id, close_ts.round() as i64);
         let (outcome, settle_source, settle_px) = if let Some(off) = maybe_official {
-            (off, "GAMMA_OFFICIAL", spot_now)
+            (off, "GAMMA_OFFICIAL", asset_spot)
         } else {
-            let Some(tw_close) = inner.twap60_at(close_ts.round() as i64) else {
-                // Do not corrupt historical settlement using current live spot after a restart or >20m gap
+            let Some(tw_close) = asset_twap else {
+                // Do not corrupt historical settlement using mismatched asset or live spot after a gap
                 continue;
             };
             let k = maybe_k.unwrap_or(tw_close);
@@ -1004,7 +1157,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                 if inner.runtime_notify.notify_on_settle {
                     let m = db::compute_ledger_metrics(&inner.db, "plan_c", initial)
                         .unwrap_or_default();
-                    let short_win = win_id.rsplit('-').next().unwrap_or(&win_id);
+                    let win_lbl = format_window_display(&win_id);
                     let pnl_sign = if m.net_pnl >= 0.0 { "+" } else { "" };
                     let (icon, label, tag) = if won {
                         ("✅", "盈利", "white_check_mark")
@@ -1014,7 +1167,7 @@ fn settle_closed_windows(state: &AppState, ts: f64) {
                     pending_alerts.push(NotifyMessage {
                         title: format!("{icon} 方案 C 結算{label} {:+.2} USD", net_pnl),
                         body: format!(
-                            "窗口: {short_win} | 方向: {dir} | 歸因: {attribution}\n本金: ${:.2} (累計 {pnl_sign}${:.2}) | 回撤: ${:.2}\n勝率: {:.1}% (預測 {:.1}%) | 進度: {}/100 筆",
+                            "窗口: {win_lbl} | 方向: {dir} | 歸因: {attribution}\n本金: ${:.2} (累計 {pnl_sign}${:.2}) | 回撤: ${:.2}\n勝率: {:.1}% (預測 {:.1}%) | 進度: {}/100 筆",
                             m.bankroll,
                             m.net_pnl,
                             m.max_drawdown_usd,
@@ -1616,7 +1769,638 @@ pub fn update_edge_confirm_tracker(
     }
 }
 
-/// Evaluates Late-Window TWAP60 structural pricing signals and records live EvalTelemetry.
+struct AssetEvalSnapshot {
+    asset: String,
+    is_primary: bool,
+    win: ActiveWindow,
+    strike_k: f64,
+    spot_mid: f64,
+    spot_spread: f64,
+    basis_bn_cb: f64,
+    basis_drift: f64,
+    sigma: f64,
+    vol_shock: f64,
+    vol_q: f64,
+    tw_so_far_raw: Option<f64>,
+    cl_offset_opt: Option<f64>,
+    default_fee_rate: f64,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    adverse_spot_up: (f64, f64),
+    adverse_spot_dn: (f64, f64),
+    perp_adv_up: (f64, f64),
+    perp_adv_dn: (f64, f64),
+}
+
+struct EvalBatchOutputs {
+    signal_batches: Vec<(u64, Vec<PendingSignal>)>,
+    live_orders: Vec<crate::live_exec::LiveOrderRequest>,
+    blocked_signals: Vec<(PendingSignal, &'static str, String)>,
+}
+
+/// Evaluates Late-Window TWAP60 structural pricing signals for a single asset (primary or extra)
+/// using identical math, persistence, reversal, Perp, OBI, Bandit, Watchdog, and cross-asset
+/// 5m bucket exposure-cap guards.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_asset_taker_locked(
+    inner: &mut InnerState,
+    cfg: &AppConfig,
+    live_armed: bool,
+    ts: f64,
+    snap: AssetEvalSnapshot,
+    last_attempt_ts: &mut HashMap<String, (f64, f64)>,
+    blocked_window_keys: &mut HashMap<String, f64>,
+    edge_confirm_ts: &mut HashMap<String, (f64, f64, f64)>,
+    out: &mut EvalBatchOutputs,
+) -> EvalTelemetry {
+    let bankroll_c = inner.plan_c_bankroll;
+    let bankroll_b = inner.plan_b_bankroll;
+    let win = snap.win;
+    let strike_k = snap.strike_k;
+    let spot_mid = snap.spot_mid;
+    let spot_spread = snap.spot_spread;
+    let sigma = snap.sigma;
+    let vol_shock = snap.vol_shock;
+    let vol_q = snap.vol_q;
+    let time_remaining_s = (win.close_ts - ts).max(0.0);
+    let bucket_open_sec = win.open_ts.round() as i64;
+    let official_locked = win.official_strike_k.is_some();
+
+    // Exact same-coordinate TWAP60 fair probability aligned to +5s Chainlink lag (Normal or Student-t)
+    let eff_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
+    let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_mode(
+        spot_mid,
+        strike_k,
+        snap.tw_so_far_raw,
+        sigma,
+        eff_time_remaining_s,
+        snap.oracle_noise_usd,
+        snap.oracle_noise_bps,
+        snap.basis_drift,
+        cfg.student_t_df,
+        cfg.student_t_scale(),
+        &cfg.pricing_dist,
+    );
+    let p_fair_down = 1.0 - p_fair_up;
+
+    let up_best_ask = win.up_asks.first().map(|l| l.price);
+    let up_best_bid = win.up_bids.first().map(|l| l.price);
+    let dn_best_ask = win.down_asks.first().map(|l| l.price);
+    let dn_best_bid = win.down_bids.first().map(|l| l.price);
+    let (up_mid, up_sp) = book_mid_and_spread(&win.up_bids, &win.up_asks);
+    let (dn_mid, dn_sp) = book_mid_and_spread(&win.down_bids, &win.down_asks);
+
+    let p_cal_up = inner.calibration.apply(p_fair_up);
+    let p_cal_dn = inner.calibration.apply(p_fair_down);
+    let p_true_up = apply_market_prior_shrinkage_mode(
+        p_cal_up,
+        up_mid,
+        up_sp,
+        cfg.market_prior_alpha,
+        &cfg.market_prior_mode,
+    );
+    let p_true_dn = apply_market_prior_shrinkage_mode(
+        p_cal_dn,
+        dn_mid,
+        dn_sp,
+        cfg.market_prior_alpha,
+        &cfg.market_prior_mode,
+    );
+
+    let win_fee_rate = if win.taker_fee_rate.is_finite() && win.taker_fee_rate >= 0.0 {
+        win.taker_fee_rate
+    } else {
+        snap.default_fee_rate
+    };
+    let up_ev = up_best_ask.map(|ask| {
+        let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
+        net_ev(p_true_up, ask, fee, cfg.est_slippage_base)
+    });
+    let dn_ev = dn_best_ask.map(|ask| {
+        let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
+        net_ev(p_true_dn, ask, fee, cfg.est_slippage_base)
+    });
+
+    let mut status_reason = if time_remaining_s <= 15.0 {
+        "NO_ENTRY_FINAL_15S".to_string()
+    } else if time_remaining_s > cfg.window_max_secs {
+        format!(
+            "WAITING_ENTRY_WINDOW ({:.0}s > {:.0}s)",
+            time_remaining_s, cfg.window_max_secs
+        )
+    } else if time_remaining_s < cfg.window_min_secs {
+        "NO_ENTRY_BELOW_MIN_SECS".to_string()
+    } else if cfg.require_official_strike && !official_locked {
+        "WAITING_OFFICIAL_PRICE_TO_BEAT".to_string()
+    } else if cfg.require_exact_strike && !win.strike_k_is_exact {
+        "STRIKE_K_UNVERIFIED_FALLBACK".to_string()
+    } else if vol_shock > cfg.vol_shock_ratio_max {
+        format!(
+            "VOL_SHOCK_PAUSE ({:.2}x > {:.2}x)",
+            vol_shock, cfg.vol_shock_ratio_max
+        )
+    } else {
+        "SCANNING_PRICE_BAND".to_string()
+    };
+
+    let in_window = time_remaining_s > 15.0
+        && time_remaining_s <= cfg.window_max_secs
+        && time_remaining_s >= cfg.window_min_secs;
+    let gates_ok = (!cfg.require_official_strike || official_locked)
+        && (!cfg.require_exact_strike || win.strike_k_is_exact)
+        && vol_shock <= cfg.vol_shock_ratio_max;
+
+    // Parallel Post-Only Maker shadow ledger step runs on primary asset only (paused by default)
+    if snap.is_primary {
+        let maker_ctx = MakerStepCtx {
+            win: &win,
+            ts,
+            time_remaining_s,
+            spot_mid,
+            spot_spread,
+            strike_k,
+            sigma,
+            vol_q,
+            d2,
+            gates_ok,
+            up: MakerSideQuote {
+                dir: "UP",
+                p_fair: p_fair_up,
+                p_true: p_true_up,
+                best_bid: up_best_bid,
+                best_ask: up_best_ask,
+                mid: up_mid,
+                spread: up_sp,
+            },
+            dn: MakerSideQuote {
+                dir: "DOWN",
+                p_fair: p_fair_down,
+                p_true: p_true_dn,
+                best_bid: dn_best_bid,
+                best_ask: dn_best_ask,
+                mid: dn_mid,
+                spread: dn_sp,
+            },
+        };
+        step_maker_shadow_locked(inner, cfg, &maker_ctx, last_attempt_ts);
+    }
+
+    if !in_window || !gates_ok {
+        edge_confirm_ts.remove(&format!("{}:UP", win.window_id));
+        edge_confirm_ts.remove(&format!("{}:DOWN", win.window_id));
+    }
+
+    if in_window && gates_ok {
+        let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
+        if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
+            let candidates = [
+                ("UP", p_fair_up, p_cal_up, p_true_up, up_best_ask, up_mid, up_sp),
+                ("DOWN", p_fair_down, p_cal_dn, p_true_dn, dn_best_ask, dn_mid, dn_sp),
+            ];
+
+            let mut any_in_band = false;
+            let mut any_triggered = false;
+
+            for (dir, p_fair, p_cal, p_true, maybe_ask, maybe_mid, maybe_sp) in candidates {
+                let confirm_key = format!("{}:{}", win.window_id, dir);
+                let Some(best_ask) = maybe_ask else {
+                    edge_confirm_ts.remove(&confirm_key);
+                    continue;
+                };
+                if best_ask < cfg.price_min || best_ask > cfg.price_max {
+                    edge_confirm_ts.remove(&confirm_key);
+                    continue;
+                }
+                any_in_band = true;
+
+                // Anti-falling-knife #1: do not buy a contract whose best ask just plunged in the last 2s
+                let drop_2s = win.recent_ask_drop(dir, ts, 2.0, best_ask);
+                if drop_2s > cfg.max_ask_drop_2s {
+                    edge_confirm_ts.remove(&confirm_key);
+                    status_reason = format!(
+                        "{}_ASK_CRASHING_2S (-{:.2} > -{:.2})",
+                        dir, drop_2s, cfg.max_ask_drop_2s
+                    );
+                    continue;
+                }
+
+                // Anti-falling-knife #1b: reject entries when CEX spot just reversed sharply against dir (5s / 15s)
+                let (adv_5s, adv_15s) = if dir == "UP" {
+                    snap.adverse_spot_up
+                } else {
+                    snap.adverse_spot_dn
+                };
+                if let Some((win_lbl, mv, lim)) =
+                    cex_reversal_breach(adv_5s, adv_15s, spot_mid, sigma)
+                {
+                    edge_confirm_ts.remove(&confirm_key);
+                    status_reason = format!(
+                        "{}_CEX_REVERSAL_{}_SKIP (-${:.2} > ${:.2})",
+                        dir, win_lbl, mv, lim
+                    );
+                    continue;
+                }
+
+                // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books
+                if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
+                    edge_confirm_ts.remove(&confirm_key);
+                    status_reason = format!(
+                        "{}_WIDE_OR_ONE_SIDED_BOOK (sp={:?})",
+                        dir, maybe_sp
+                    );
+                    continue;
+                }
+                // Entry spread gate: never cross wide spreads (> max_entry_spread)
+                if let Some(sp) = maybe_sp {
+                    if sp > cfg.max_entry_spread + 1e-6 {
+                        edge_confirm_ts.remove(&confirm_key);
+                        status_reason = format!(
+                            "{}_ENTRY_SPREAD_WIDE ({:.3} > {:.3})",
+                            dir, sp, cfg.max_entry_spread
+                        );
+                        continue;
+                    }
+                }
+                if let Some(mid) = maybe_mid {
+                    if (p_cal - mid).abs() > cfg.max_model_market_divergence {
+                        edge_confirm_ts.remove(&confirm_key);
+                        status_reason = format!(
+                            "{}_DIVERGENCE_{:.0}PCT_SKIP",
+                            dir,
+                            (p_cal - mid).abs() * 100.0
+                        );
+                        continue;
+                    }
+                }
+
+                // First-principles negative-skew guard: no >=$0.82 entries before T <= high_price_max_secs
+                if best_ask >= 0.82 && time_remaining_s > cfg.high_price_max_secs {
+                    edge_confirm_ts.remove(&confirm_key);
+                    status_reason = format!(
+                        "{}_HIGH_PX_{:.2}_WAIT_T<={:.0}S",
+                        dir, best_ask, cfg.high_price_max_secs
+                    );
+                    continue;
+                }
+
+                // Time- and price-tiered honest edge
+                let band_base_edge = effective_min_edge_for_signal(best_ask, time_remaining_s, cfg);
+
+                let fee = dynamic_taker_fee_with_rate(best_ask, win_fee_rate);
+                let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
+                if ev <= band_base_edge {
+                    edge_confirm_ts.remove(&confirm_key);
+                    status_reason = format!(
+                        "{}_ASK_{:.2}_EV_{:+.3}_BELOW_EDGE_{:.3}",
+                        dir, best_ask, ev, band_base_edge
+                    );
+                    continue;
+                }
+
+                // v12.1+ persistence gate BEFORE execution-time microstructure guards (perp/OBI)
+                if cfg.entry_confirm_secs > 0.0 {
+                    let held_s = update_edge_confirm_tracker(
+                        edge_confirm_ts,
+                        &confirm_key,
+                        ts,
+                        win.close_ts,
+                        2.5,
+                    );
+                    if held_s < cfg.entry_confirm_secs {
+                        status_reason = format!(
+                            "{}_CONFIRMING_EDGE ({:.1}/{:.1}s, ask={:.2}, ev={:+.3})",
+                            dir, held_s, cfg.entry_confirm_secs, best_ask, ev
+                        );
+                        continue;
+                    }
+                }
+
+                // Execution-time microstructure guard #1: active 1.5s Perp adverse move (non-resetting)
+                if cfg.perp_guard_enabled {
+                    let (a_adv, b_adv) = if dir == "UP" {
+                        snap.perp_adv_up
+                    } else {
+                        snap.perp_adv_dn
+                    };
+                    if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
+                        status_reason = format!(
+                            "{}_PERP_ADVERSE_SKIP (a={:.2}bps b={:.2}bps)",
+                            dir, a_adv, b_adv
+                        );
+                        continue;
+                    }
+                }
+
+                // Execution-time microstructure guard #2: extreme informed ask wall OBI (non-resetting)
+                if cfg.entry_min_obi > -0.999 {
+                    let (side_bids, side_asks) = if dir == "UP" {
+                        (&win.up_bids, &win.up_asks)
+                    } else {
+                        (&win.down_bids, &win.down_asks)
+                    };
+                    if let Some(obi) =
+                        top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
+                    {
+                        if obi < cfg.entry_min_obi {
+                            status_reason = format!(
+                                "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
+                                dir, obi, cfg.entry_min_obi
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                any_triggered = true;
+                status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
+
+                // Risk-parity tiered cap + Common Random Numbers latency draw
+                let eff_cap = risk_parity_cap(best_ask, cfg);
+                let shared_latency = sample_execution_latency(
+                    cfg,
+                    OrderAction::NewOrder,
+                    inner.fresh_clob_rtt_ms(ts),
+                );
+                let shared_latency_ms = shared_latency.total_ms;
+                let mut dir_batch: Vec<PendingSignal> = Vec::new();
+
+                // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + 5m cross-asset bucket cap)
+                let win_key_b = format!("plan_b:{}", win.window_id);
+                let dir_key_b = format!("plan_b:{}:{}", win.window_id, dir);
+                let cooled_b = last_attempt_ts
+                    .get(&dir_key_b)
+                    .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
+                    .unwrap_or(true);
+                if !inner.filled_window_dir.contains_key(&win_key_b) && cooled_b {
+                    last_attempt_ts.insert(dir_key_b, (ts, win.close_ts));
+                    let all_in_cost = best_ask + fee + cfg.est_slippage_base;
+                    let (kf, raw_notional) = kelly_stake_usd(
+                        bankroll_b,
+                        p_true,
+                        all_in_cost,
+                        cfg.kelly_multiplier,
+                        eff_cap,
+                        1.0,
+                    );
+                    let bkt_key_b = format!("plan_b:{}", bucket_open_sec);
+                    let bkt_used_b = *inner.bucket_exposure_usd.get(&bkt_key_b).unwrap_or(&0.0);
+                    let bkt_rem_b = (bankroll_b * cfg.max_bucket_exposure_pct - bkt_used_b).max(0.0);
+                    let notional = raw_notional.min(bkt_rem_b);
+                    if notional >= 0.50 {
+                        inner
+                            .filled_window_dir
+                            .insert(win_key_b, dir.to_string());
+                        *inner.bucket_exposure_usd.entry(bkt_key_b).or_insert(0.0) += notional;
+                        dir_batch.push(PendingSignal {
+                            trade_uid: format!("b-{}", Uuid::new_v4()),
+                            ledger_type: "plan_b",
+                            asset: snap.asset.clone(),
+                            window_id: win.window_id.clone(),
+                            bucket_open_sec,
+                            direction: dir,
+                            bucket_id: bucket_id.clone(),
+                            bucket_state_at_sig: bucket.state.as_str().to_string(),
+                            signal_ts: ts,
+                            time_remaining_s,
+                            spot_s_at_sig: spot_mid,
+                            cex_spread_at_sig: spot_spread,
+                            strike_k,
+                            oracle_noise_usd: snap.oracle_noise_usd,
+                            oracle_noise_bps: snap.oracle_noise_bps,
+                            sigma_ewma: sigma,
+                            vol_quantile: vol_q,
+                            d2,
+                            p_fair,
+                            p_true,
+                            best_ask_at_sig: best_ask,
+                            taker_fee_rate: win_fee_rate,
+                            est_slippage: cfg.est_slippage_base,
+                            min_edge_used: band_base_edge,
+                            ev_at_sig: ev,
+                            kelly_fraction: kf,
+                            w_k_at_sig: bucket.w_k,
+                            target_notional_usd: notional,
+                            reserved_bucket_usd: notional,
+                            latency_ms: shared_latency_ms,
+                            latency_breakdown: shared_latency.clone(),
+                        });
+                    }
+                }
+
+                // 2. Main Ledger: Plan C (full Bandit + Watchdog + opposing-hedge lock + 5m cross-asset bucket cap)
+                let win_key_c = format!("plan_c:{}", win.window_id);
+                let dir_key_c = format!("plan_c:{}:{}", win.window_id, dir);
+                let cooled_c = last_attempt_ts
+                    .get(&dir_key_c)
+                    .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
+                    .unwrap_or(true);
+                if !inner.filled_window_dir.contains_key(&win_key_c) && cooled_c {
+                    let min_edge_k = inner
+                        .bandit
+                        .effective_min_edge(bucket.w_k, bucket.state)
+                        .max(band_base_edge);
+                    let throttle = inner.bandit.kelly_throttle_factor(&bucket_id);
+                    let all_in_cost = best_ask + fee + cfg.est_slippage_base;
+
+                    let base_sig = PendingSignal {
+                        trade_uid: format!("c-{}", Uuid::new_v4()),
+                        ledger_type: "plan_c",
+                        asset: snap.asset.clone(),
+                        window_id: win.window_id.clone(),
+                        bucket_open_sec,
+                        direction: dir,
+                        bucket_id: bucket_id.clone(),
+                        bucket_state_at_sig: bucket.state.as_str().to_string(),
+                        signal_ts: ts,
+                        time_remaining_s,
+                        spot_s_at_sig: spot_mid,
+                        cex_spread_at_sig: spot_spread,
+                        strike_k,
+                        oracle_noise_usd: snap.oracle_noise_usd,
+                        oracle_noise_bps: snap.oracle_noise_bps,
+                        sigma_ewma: sigma,
+                        vol_quantile: vol_q,
+                        d2,
+                        p_fair,
+                        p_true,
+                        best_ask_at_sig: best_ask,
+                        taker_fee_rate: win_fee_rate,
+                        est_slippage: cfg.est_slippage_base,
+                        min_edge_used: min_edge_k,
+                        ev_at_sig: ev,
+                        kelly_fraction: 0.0,
+                        w_k_at_sig: bucket.w_k,
+                        target_notional_usd: 0.0,
+                        reserved_bucket_usd: 0.0,
+                        latency_ms: shared_latency_ms,
+                        latency_breakdown: shared_latency.clone(),
+                    };
+
+                    if inner.watchdog.enabled && inner.watchdog.kill_switch_active {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            blocked_window_keys.entry(win_key_c)
+                        {
+                            e.insert(win.close_ts);
+                            let reason = inner
+                                .watchdog
+                                .trigger_reason
+                                .clone()
+                                .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
+                            out.blocked_signals.push((
+                                base_sig.clone(),
+                                "BLOCKED_WATCHDOG",
+                                reason,
+                            ));
+                            let mut probe_sig = base_sig;
+                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                            probe_sig.ledger_type = "probe";
+                            probe_sig.min_edge_used = band_base_edge;
+                            probe_sig.target_notional_usd =
+                                (cfg.initial_bankroll * 0.01).max(1.0);
+                            dir_batch.push(probe_sig);
+                        }
+                    } else if bucket.state == BucketState::SOFT_BAN {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            blocked_window_keys.entry(win_key_c)
+                        {
+                            e.insert(win.close_ts);
+                            out.blocked_signals.push((
+                                base_sig.clone(),
+                                "BLOCKED_SOFT_BAN",
+                                "SOFT_BAN_BLOCKED".to_string(),
+                            ));
+                            let mut probe_sig = base_sig;
+                            probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
+                            probe_sig.ledger_type = "probe";
+                            probe_sig.min_edge_used = band_base_edge;
+                            probe_sig.target_notional_usd =
+                                (cfg.initial_bankroll * 0.01).max(1.0);
+                            dir_batch.push(probe_sig);
+                        }
+                    } else if ev > min_edge_k {
+                        last_attempt_ts.insert(dir_key_c, (ts, win.close_ts));
+                        let (kf, raw_notional) = kelly_stake_usd(
+                            bankroll_c,
+                            p_true,
+                            all_in_cost,
+                            cfg.kelly_multiplier,
+                            eff_cap,
+                            throttle,
+                        );
+                        let bkt_key_c = format!("plan_c:{}", bucket_open_sec);
+                        let bkt_limit_c = bankroll_c * cfg.max_bucket_exposure_pct;
+                        let bkt_used_c = *inner.bucket_exposure_usd.get(&bkt_key_c).unwrap_or(&0.0);
+                        let bkt_rem_c = (bkt_limit_c - bkt_used_c).max(0.0);
+                        let notional = raw_notional.min(bkt_rem_c);
+                        if notional >= 0.50 {
+                            inner
+                                .filled_window_dir
+                                .insert(win_key_c, dir.to_string());
+                            *inner.bucket_exposure_usd.entry(bkt_key_c).or_insert(0.0) += notional;
+                            let mut sig = base_sig;
+                            sig.kelly_fraction = kf;
+                            sig.target_notional_usd = notional;
+                            sig.reserved_bucket_usd = notional;
+                            if live_armed {
+                                let (asset_id, is_v2_position) = if dir == "UP" {
+                                    match win.up_position_id.as_ref() {
+                                        Some(pid) => (pid.clone(), true),
+                                        None => (win.up_token_id.clone(), false),
+                                    }
+                                } else {
+                                    match win.down_position_id.as_ref() {
+                                        Some(pid) => (pid.clone(), true),
+                                        None => (win.down_token_id.clone(), false),
+                                    }
+                                };
+                                let all_gates_passed = db::compute_ledger_metrics(
+                                    &inner.db,
+                                    "plan_c",
+                                    cfg.initial_bankroll,
+                                )
+                                .map(|m| {
+                                    db::build_launch_gates(&m, cfg.initial_bankroll)
+                                        .iter()
+                                        .all(|g| g.passed)
+                                })
+                                .unwrap_or(false);
+                                out.live_orders.push(
+                                    crate::live_exec::LiveOrderRequest {
+                                        shadow_trade_uid: sig.trade_uid.clone(),
+                                        window_id: win.window_id.clone(),
+                                        direction: dir,
+                                        asset_id,
+                                        is_v2_position,
+                                        tick_size: if win.tick_size > 0.0 {
+                                            win.tick_size
+                                        } else {
+                                            0.001
+                                        },
+                                        market_min_size: if win.order_min_size > 0.0 {
+                                            win.order_min_size
+                                        } else {
+                                            cfg.live_min_order_shares
+                                        },
+                                        best_ask_at_sig: best_ask,
+                                        p_true,
+                                        min_edge_used: min_edge_k,
+                                        fee_rate: win_fee_rate,
+                                        target_notional_usd: notional,
+                                        all_gates_passed,
+                                        signal_ts: ts,
+                                    },
+                                );
+                            }
+                            dir_batch.push(sig);
+                        } else if raw_notional >= 0.50 {
+                            status_reason = format!(
+                                "{}_5M_BUCKET_CAP_REACHED (${:.2}/${:.2})",
+                                dir, bkt_used_c, bkt_limit_c
+                            );
+                        }
+                    }
+                }
+
+                if !dir_batch.is_empty() {
+                    inner.record_exec_latency(shared_latency);
+                    out.signal_batches.push((shared_latency_ms, dir_batch));
+                }
+            }
+
+            if !any_in_band && !any_triggered {
+                status_reason = format!(
+                    "ASK_OUT_OF_BAND (UP={:?}, DN={:?})",
+                    up_best_ask, dn_best_ask
+                );
+            }
+        }
+    }
+
+    EvalTelemetry {
+        eval_ts: ts,
+        window_id: win.window_id,
+        time_remaining_s,
+        spot_usd: spot_mid,
+        basis_bn_cb: snap.basis_bn_cb,
+        strike_k,
+        official_strike_locked: official_locked,
+        chainlink_basis_offset: snap.cl_offset_opt,
+        mu_twap,
+        t_eff_s,
+        sigma_eff: sigma,
+        vol_quantile: vol_q,
+        up_p_fair: p_fair_up,
+        up_best_ask,
+        up_ev,
+        dn_p_fair: p_fair_down,
+        dn_best_ask,
+        dn_ev,
+        status_reason,
+    }
+}
+
+/// Evaluates Late-Window TWAP60 structural pricing signals across primary + all configured extra
+/// assets with independent per-asset fail-closed health and shared cross-asset 5m risk limits.
 fn evaluate_once(
     state: &AppState,
     last_attempt_ts: &mut HashMap<String, (f64, f64)>,
@@ -1624,20 +2408,18 @@ fn evaluate_once(
     edge_confirm_ts: &mut HashMap<String, (f64, f64, f64)>,
 ) {
     let ts = now_sec();
+    let ts_sec = ts.floor() as i64;
     let health = state.feed_health();
-    if !health.all_healthy {
-        let mut inner = state.inner.lock().unwrap();
-        if let Some(ev) = inner.last_eval.as_mut() {
-            ev.eval_ts = ts;
-            ev.status_reason = format!("FEED_{}", health.status);
-        }
-        return;
-    }
-
     let cfg = &state.cfg;
-    let mut signal_batches_to_spawn: Vec<(u64, Vec<PendingSignal>)> = Vec::new();
-    let mut live_orders_to_spawn: Vec<crate::live_exec::LiveOrderRequest> = Vec::new();
-    let mut blocked_to_record: Vec<(PendingSignal, &'static str, String)> = Vec::new();
+    let live_armed = state.live_executor.is_armed();
+    let timeout_ms = cfg.feed_heartbeat_timeout_ms as i64;
+    let max_lag_ms = cfg.feed_max_clock_lag_ms as i64;
+
+    let mut out = EvalBatchOutputs {
+        signal_batches: Vec::new(),
+        live_orders: Vec::new(),
+        blocked_signals: Vec::new(),
+    };
 
     let mut auto_reset_alert: Option<NotifyMessage> = None;
     {
@@ -1681,619 +2463,213 @@ fn evaluate_once(
             state.notify(msg);
             inner = state.inner.lock().unwrap();
         }
-        let bankroll_c = inner.plan_c_bankroll;
-        let bankroll_b = inner.plan_b_bankroll;
 
-        if !inner.vol_tracker.is_warmed_up() {
-            return;
-        }
-
-        let Some(win) = inner.active_window.clone() else {
-            return;
-        };
-        let Some(strike_k) = win.strike_k else {
-            return;
-        };
-        if strike_k <= 0.0 || inner.last_spot_mid <= 0.0 {
-            return;
-        }
-
-        let time_remaining_s = (win.close_ts - ts).max(0.0);
-        let spot_mid = inner.last_spot_mid;
-        let spot_spread = inner.last_spot_spread;
-        let basis_bn_cb = inner.ema_basis_bn_cb.unwrap_or(0.0);
-        let basis_drift = inner.basis_drift_usd();
-        let sigma = inner
-            .vol_tracker
-            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
-        let vol_shock = inner.vol_tracker.vol_shock_ratio();
-        let vol_q = inner.vol_tracker.current_quantile();
-        let tw_so_far_raw = inner.twap_so_far(win.close_ts.round() as i64, ts.floor() as i64);
-
-        // Record official Chainlink PTB lock & EMA basis purely for telemetry (NEVER mix Chainlink K
-        // into CEX spot pricing; same-coordinate CEX space cancels CB-vs-Chainlink basis identically).
-        let official_locked = win.official_strike_k.is_some();
-        let cl_offset_opt = if official_locked && inner.ema_basis_cex_chainlink.is_some() {
-            Some(inner.effective_chainlink_offset())
-        } else {
-            None
-        };
-
-        // Exact same-coordinate TWAP60 fair probability aligned to +5s Chainlink lag (Normal or Student-t)
-        let eff_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
-        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_mode(
-            spot_mid,
-            strike_k,
-            tw_so_far_raw,
-            sigma,
-            eff_time_remaining_s,
-            cfg.oracle_noise_usd,
-            cfg.oracle_noise_bps,
-            basis_drift,
-            cfg.student_t_df,
-            cfg.student_t_scale(),
-            &cfg.pricing_dist,
-        );
-        let p_fair_down = 1.0 - p_fair_up;
-
-        let up_best_ask = win.up_asks.first().map(|l| l.price);
-        let up_best_bid = win.up_bids.first().map(|l| l.price);
-        let dn_best_ask = win.down_asks.first().map(|l| l.price);
-        let dn_best_bid = win.down_bids.first().map(|l| l.price);
-        let (up_mid, up_sp) = book_mid_and_spread(&win.up_bids, &win.up_asks);
-        let (dn_mid, dn_sp) = book_mid_and_spread(&win.down_bids, &win.down_asks);
-
-        let p_cal_up = inner.calibration.apply(p_fair_up);
-        let p_cal_dn = inner.calibration.apply(p_fair_down);
-        let p_true_up = apply_market_prior_shrinkage_mode(
-            p_cal_up,
-            up_mid,
-            up_sp,
-            cfg.market_prior_alpha,
-            &cfg.market_prior_mode,
-        );
-        let p_true_dn = apply_market_prior_shrinkage_mode(
-            p_cal_dn,
-            dn_mid,
-            dn_sp,
-            cfg.market_prior_alpha,
-            &cfg.market_prior_mode,
-        );
-
-        let win_fee_rate = if win.taker_fee_rate.is_finite() && win.taker_fee_rate >= 0.0 {
-            win.taker_fee_rate
-        } else {
-            cfg.taker_fee_rate
-        };
-        let up_ev = up_best_ask.map(|ask| {
-            let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
-            net_ev(p_true_up, ask, fee, cfg.est_slippage_base)
-        });
-        let dn_ev = dn_best_ask.map(|ask| {
-            let fee = dynamic_taker_fee_with_rate(ask, win_fee_rate);
-            net_ev(p_true_dn, ask, fee, cfg.est_slippage_base)
-        });
-
-        let mut status_reason = if time_remaining_s <= 15.0 {
-            "NO_ENTRY_FINAL_15S".to_string()
-        } else if time_remaining_s > cfg.window_max_secs {
-            format!(
-                "WAITING_ENTRY_WINDOW ({:.0}s > {:.0}s)",
-                time_remaining_s, cfg.window_max_secs
-            )
-        } else if time_remaining_s < cfg.window_min_secs {
-            "NO_ENTRY_BELOW_MIN_SECS".to_string()
-        } else if cfg.require_official_strike && !official_locked {
-            "WAITING_OFFICIAL_PRICE_TO_BEAT".to_string()
-        } else if cfg.require_exact_strike && !win.strike_k_is_exact {
-            "STRIKE_K_UNVERIFIED_FALLBACK".to_string()
-        } else if vol_shock > cfg.vol_shock_ratio_max {
-            format!(
-                "VOL_SHOCK_PAUSE ({:.2}x > {:.2}x)",
-                vol_shock, cfg.vol_shock_ratio_max
-            )
-        } else {
-            "SCANNING_PRICE_BAND".to_string()
-        };
-
-        let in_window = time_remaining_s > 15.0
-            && time_remaining_s <= cfg.window_max_secs
-            && time_remaining_s >= cfg.window_min_secs;
-        let gates_ok = (!cfg.require_official_strike || official_locked)
-            && (!cfg.require_exact_strike || win.strike_k_is_exact)
-            && vol_shock <= cfg.vol_shock_ratio_max;
-
-        // Parallel Post-Only Maker shadow ledger step (always runs so resting bids fill/cancel promptly)
-        let maker_ctx = MakerStepCtx {
-            win: &win,
-            ts,
-            time_remaining_s,
-            spot_mid,
-            spot_spread,
-            strike_k,
-            sigma,
-            vol_q,
-            d2,
-            gates_ok,
-            up: MakerSideQuote {
-                dir: "UP",
-                p_fair: p_fair_up,
-                p_true: p_true_up,
-                best_bid: up_best_bid,
-                best_ask: up_best_ask,
-                mid: up_mid,
-                spread: up_sp,
-            },
-            dn: MakerSideQuote {
-                dir: "DOWN",
-                p_fair: p_fair_down,
-                p_true: p_true_dn,
-                best_bid: dn_best_bid,
-                best_ask: dn_best_ask,
-                mid: dn_mid,
-                spread: dn_sp,
-            },
-        };
-        step_maker_shadow_locked(&mut inner, cfg, &maker_ctx, last_attempt_ts);
-
-        if !in_window || !gates_ok {
-            edge_confirm_ts.remove(&format!("{}:UP", win.window_id));
-            edge_confirm_ts.remove(&format!("{}:DOWN", win.window_id));
-        }
-
-        if in_window && gates_ok {
-            let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
-            if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
-                let candidates = [
-                    ("UP", p_fair_up, p_cal_up, p_true_up, up_best_ask, up_mid, up_sp),
-                    ("DOWN", p_fair_down, p_cal_dn, p_true_dn, dn_best_ask, dn_mid, dn_sp),
-                ];
-
-                let mut any_in_band = false;
-                let mut any_triggered = false;
-
-                for (dir, p_fair, p_cal, p_true, maybe_ask, maybe_mid, maybe_sp) in candidates {
-                    let confirm_key = format!("{}:{}", win.window_id, dir);
-                    let Some(best_ask) = maybe_ask else {
-                        edge_confirm_ts.remove(&confirm_key);
-                        continue;
-                    };
-                    if best_ask < cfg.price_min || best_ask > cfg.price_max {
-                        edge_confirm_ts.remove(&confirm_key);
-                        continue;
-                    }
-                    any_in_band = true;
-
-                    // Anti-falling-knife #1: do not buy a contract whose best ask just plunged in the last 2s
-                    let drop_2s = win.recent_ask_drop(dir, ts, 2.0, best_ask);
-                    if drop_2s > cfg.max_ask_drop_2s {
-                        edge_confirm_ts.remove(&confirm_key);
-                        status_reason = format!(
-                            "{}_ASK_CRASHING_2S (-{:.2} > -{:.2})",
-                            dir, drop_2s, cfg.max_ask_drop_2s
-                        );
-                        continue;
-                    }
-
-                    // Anti-falling-knife #1b: reject entries when CEX spot just reversed sharply against dir (5s / 15s)
-                    let ts_sec = ts.floor() as i64;
-                    let adv_5s = inner.recent_adverse_spot_move(dir, ts_sec, 5, spot_mid);
-                    let adv_15s = inner.recent_adverse_spot_move(dir, ts_sec, 15, spot_mid);
-                    if let Some((win_lbl, mv, lim)) =
-                        cex_reversal_breach(adv_5s, adv_15s, spot_mid, sigma)
-                    {
-                        edge_confirm_ts.remove(&confirm_key);
-                        status_reason = format!(
-                            "{}_CEX_REVERSAL_{}_SKIP (-${:.2} > ${:.2})",
-                            dir, win_lbl, mv, lim
-                        );
-                        continue;
-                    }
-
-                    // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books so
-                    // market-prior shrinkage and divergence guards are never bypassed (fixes 1798346700).
-                    if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
-                        edge_confirm_ts.remove(&confirm_key);
-                        status_reason = format!(
-                            "{}_WIDE_OR_ONE_SIDED_BOOK (sp={:?})",
-                            dir, maybe_sp
-                        );
-                        continue;
-                    }
-                    // Tight Taker entry spread gate: never cross wide spreads (> max_entry_spread, v12 default 3c)
-                    // that consume the structural late TWAP60 lock-in edge.
-                    if let Some(sp) = maybe_sp {
-                        if sp > cfg.max_entry_spread + 1e-6 {
-                            edge_confirm_ts.remove(&confirm_key);
-                            status_reason = format!(
-                                "{}_ENTRY_SPREAD_WIDE ({:.3} > {:.3})",
-                                dir, sp, cfg.max_entry_spread
-                            );
-                            continue;
-                        }
-                    }
-                    if let Some(mid) = maybe_mid {
-                        if (p_cal - mid).abs() > cfg.max_model_market_divergence {
-                            edge_confirm_ts.remove(&confirm_key);
-                            status_reason = format!(
-                                "{}_DIVERGENCE_{:.0}PCT_SKIP",
-                                dir,
-                                (p_cal - mid).abs() * 100.0
-                            );
-                            continue;
-                        }
-                    }
-
-                    // First-principles negative-skew guard: no >=$0.82 entries before T <= high_price_max_secs
-                    if best_ask >= 0.82 && time_remaining_s > cfg.high_price_max_secs {
-                        edge_confirm_ts.remove(&confirm_key);
-                        status_reason = format!(
-                            "{}_HIGH_PX_{:.2}_WAIT_T<={:.0}S",
-                            dir, best_ask, cfg.high_price_max_secs
-                        );
-                        continue;
-                    }
-
-                    // Time- and price-tiered honest edge
-                    let band_base_edge = effective_min_edge_for_signal(best_ask, time_remaining_s, cfg);
-
-                    let fee = dynamic_taker_fee_with_rate(best_ask, win_fee_rate);
-                    let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
-                    if ev <= band_base_edge {
-                        edge_confirm_ts.remove(&confirm_key);
-                        status_reason = format!(
-                            "{}_ASK_{:.2}_EV_{:+.3}_BELOW_EDGE_{:.3}",
-                            dir, best_ask, ev, band_base_edge
-                        );
-                        continue;
-                    }
-
-                    // v12.1 persistence gate: eliminate transient 1-tick stale-quote / spot-glitch mirages
-                    // BEFORE execution-time microstructure guards (perp/OBI) so 40Hz bid-ask bounce never
-                    // wipes the 2.0s edge persistence timer back to zero.
-                    if cfg.entry_confirm_secs > 0.0 {
-                        let held_s = update_edge_confirm_tracker(
-                            edge_confirm_ts,
-                            &confirm_key,
-                            ts,
-                            win.close_ts,
-                            2.5,
-                        );
-                        if held_s < cfg.entry_confirm_secs {
-                            status_reason = format!(
-                                "{}_CONFIRMING_EDGE ({:.1}/{:.1}s, ask={:.2}, ev={:+.3})",
-                                dir, held_s, cfg.entry_confirm_secs, best_ask, ev
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Execution-time microstructure guard #1: block firing during an active 1.5s Perp move against dir
-                    // (does not reset edge_confirm_ts so transient 0.4bp noise doesn't starve entries).
-                    if cfg.perp_guard_enabled {
-                        let (a_adv, b_adv) = inner.perp_adverse_move_bps(dir, ts, 1.5);
-                        if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
-                            status_reason = format!(
-                                "{}_PERP_ADVERSE_SKIP (a={:.2}bps b={:.2}bps)",
-                                dir, a_adv, b_adv
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Execution-time microstructure guard #2: block firing directly into an extreme informed ask wall
-                    // (does not reset edge_confirm_ts).
-                    if cfg.entry_min_obi > -0.999 {
-                        let (side_bids, side_asks) = if dir == "UP" {
-                            (&win.up_bids, &win.up_asks)
+        // 1. Primary asset evaluation (e.g. ETH)
+        if !health.all_healthy {
+            if let Some(ev) = inner.last_eval.as_mut() {
+                ev.eval_ts = ts;
+                ev.status_reason = format!("FEED_{}", health.status);
+            }
+        } else if inner.vol_tracker.is_warmed_up() && inner.last_spot_mid > 0.0 {
+            if let Some(win) = inner.active_window.clone() {
+                if let Some(strike_k) = win.strike_k.filter(|&k| k > 0.0) {
+                    let spot_mid = inner.last_spot_mid;
+                    let official_locked = win.official_strike_k.is_some();
+                    let cl_offset_opt =
+                        if official_locked && inner.ema_basis_cex_chainlink.is_some() {
+                            Some(inner.effective_chainlink_offset())
                         } else {
-                            (&win.down_bids, &win.down_asks)
+                            None
                         };
-                        if let Some(obi) =
-                            top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
-                        {
-                            if obi < cfg.entry_min_obi {
-                                status_reason = format!(
-                                    "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
-                                    dir, obi, cfg.entry_min_obi
-                                );
-                                continue;
-                            }
-                        }
-                    }
-
-                    any_triggered = true;
-                    status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
-
-                    // Risk-parity tiered cap
-                    let eff_cap = risk_parity_cap(best_ask, cfg);
-                    // Common Random Numbers: all ledgers on the same signal share one 3-stage latency & book snapshot
-                    let shared_latency = sample_execution_latency(
+                    let snap = AssetEvalSnapshot {
+                        asset: cfg.market_asset.clone(),
+                        is_primary: true,
+                        tw_so_far_raw: inner.twap_so_far(win.close_ts.round() as i64, ts_sec),
+                        win,
+                        strike_k,
+                        spot_mid,
+                        spot_spread: inner.last_spot_spread,
+                        basis_bn_cb: inner.ema_basis_bn_cb.unwrap_or(0.0),
+                        basis_drift: inner.basis_drift_usd(),
+                        sigma: inner
+                            .vol_tracker
+                            .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor),
+                        vol_shock: inner.vol_tracker.vol_shock_ratio(),
+                        vol_q: inner.vol_tracker.current_quantile(),
+                        cl_offset_opt,
+                        default_fee_rate: cfg.taker_fee_rate,
+                        oracle_noise_usd: cfg.oracle_noise_usd,
+                        oracle_noise_bps: cfg.oracle_noise_bps,
+                        adverse_spot_up: (
+                            inner.recent_adverse_spot_move("UP", ts_sec, 5, spot_mid),
+                            inner.recent_adverse_spot_move("UP", ts_sec, 15, spot_mid),
+                        ),
+                        adverse_spot_dn: (
+                            inner.recent_adverse_spot_move("DOWN", ts_sec, 5, spot_mid),
+                            inner.recent_adverse_spot_move("DOWN", ts_sec, 15, spot_mid),
+                        ),
+                        perp_adv_up: inner.perp_adverse_move_bps("UP", ts, 1.5),
+                        perp_adv_dn: inner.perp_adverse_move_bps("DOWN", ts, 1.5),
+                    };
+                    let eval_tel = evaluate_asset_taker_locked(
+                        &mut inner,
                         cfg,
-                        OrderAction::NewOrder,
-                        inner.fresh_clob_rtt_ms(ts),
+                        live_armed,
+                        ts,
+                        snap,
+                        last_attempt_ts,
+                        blocked_window_keys,
+                        edge_confirm_ts,
+                        &mut out,
                     );
-                    let shared_latency_ms = shared_latency.total_ms;
-                    let mut dir_batch: Vec<PendingSignal> = Vec::new();
-
-                    // 1. Control Ledger: Plan B (no bandit / watchdog; opposing-hedge lock + retry cooldown)
-                    let win_key_b = format!("plan_b:{}", win.window_id);
-                    let dir_key_b = format!("plan_b:{}:{}", win.window_id, dir);
-                    let cooled_b = last_attempt_ts
-                        .get(&dir_key_b)
-                        .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
-                        .unwrap_or(true);
-                    if !inner.filled_window_dir.contains_key(&win_key_b) && cooled_b {
-                        last_attempt_ts.insert(dir_key_b, (ts, win.close_ts));
-                        let all_in_cost = best_ask + fee + cfg.est_slippage_base;
-                        let (kf, notional) = kelly_stake_usd(
-                            bankroll_b,
-                            p_true,
-                            all_in_cost,
-                            cfg.kelly_multiplier,
-                            eff_cap,
-                            1.0,
-                        );
-                        if notional >= 0.50 {
-                            inner
-                                .filled_window_dir
-                                .insert(win_key_b, dir.to_string());
-                            dir_batch.push(PendingSignal {
-                                trade_uid: format!("b-{}", Uuid::new_v4()),
-                                ledger_type: "plan_b",
-                                window_id: win.window_id.clone(),
-                                direction: dir,
-                                bucket_id: bucket_id.clone(),
-                                bucket_state_at_sig: bucket.state.as_str().to_string(),
-                                signal_ts: ts,
-                                time_remaining_s,
-                                spot_s_at_sig: spot_mid,
-                                cex_spread_at_sig: spot_spread,
-                                strike_k,
-                                sigma_ewma: sigma,
-                                vol_quantile: vol_q,
-                                d2,
-                                p_fair,
-                                p_true,
-                                best_ask_at_sig: best_ask,
-                                taker_fee_rate: win_fee_rate,
-                                est_slippage: cfg.est_slippage_base,
-                                min_edge_used: band_base_edge,
-                                ev_at_sig: ev,
-                                kelly_fraction: kf,
-                                w_k_at_sig: bucket.w_k,
-                                target_notional_usd: notional,
-                                latency_ms: shared_latency_ms,
-                                latency_breakdown: shared_latency.clone(),
-                            });
-                        }
-                    }
-
-                    // 2. Main Ledger: Plan C (full Bandit soft-ban + Hard Watchdog + opposing-hedge lock)
-                    let win_key_c = format!("plan_c:{}", win.window_id);
-                    let dir_key_c = format!("plan_c:{}:{}", win.window_id, dir);
-                    let cooled_c = last_attempt_ts
-                        .get(&dir_key_c)
-                        .map(|&(prev_ts, _)| (ts - prev_ts) >= cfg.retry_cooldown_secs)
-                        .unwrap_or(true);
-                    if !inner.filled_window_dir.contains_key(&win_key_c) && cooled_c {
-                        let min_edge_k = inner
-                            .bandit
-                            .effective_min_edge(bucket.w_k, bucket.state)
-                            .max(band_base_edge);
-                        let throttle = inner.bandit.kelly_throttle_factor(&bucket_id);
-                        let all_in_cost = best_ask + fee + cfg.est_slippage_base;
-
-                        let base_sig = PendingSignal {
-                            trade_uid: format!("c-{}", Uuid::new_v4()),
-                            ledger_type: "plan_c",
-                            window_id: win.window_id.clone(),
-                            direction: dir,
-                            bucket_id: bucket_id.clone(),
-                            bucket_state_at_sig: bucket.state.as_str().to_string(),
-                            signal_ts: ts,
-                            time_remaining_s,
-                            spot_s_at_sig: spot_mid,
-                            cex_spread_at_sig: spot_spread,
-                            strike_k,
-                            sigma_ewma: sigma,
-                            vol_quantile: vol_q,
-                            d2,
-                            p_fair,
-                            p_true,
-                            best_ask_at_sig: best_ask,
-                            taker_fee_rate: win_fee_rate,
-                            est_slippage: cfg.est_slippage_base,
-                            min_edge_used: min_edge_k,
-                            ev_at_sig: ev,
-                            kelly_fraction: 0.0,
-                            w_k_at_sig: bucket.w_k,
-                            target_notional_usd: 0.0,
-                            latency_ms: shared_latency_ms,
-                            latency_breakdown: shared_latency.clone(),
-                        };
-
-                        if inner.watchdog.enabled && inner.watchdog.kill_switch_active {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                blocked_window_keys.entry(win_key_c)
-                            {
-                                e.insert(win.close_ts);
-                                let reason = inner
-                                    .watchdog
-                                    .trigger_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "WATCHDOG_LOCKED".to_string());
-                                blocked_to_record.push((
-                                    base_sig.clone(),
-                                    "BLOCKED_WATCHDOG",
-                                    reason,
-                                ));
-                                let mut probe_sig = base_sig;
-                                probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                                probe_sig.ledger_type = "probe";
-                                probe_sig.min_edge_used = band_base_edge;
-                                probe_sig.target_notional_usd =
-                                    (cfg.initial_bankroll * 0.01).max(1.0);
-                                dir_batch.push(probe_sig);
-                            }
-                        } else if bucket.state == BucketState::SOFT_BAN {
-                            if let std::collections::hash_map::Entry::Vacant(e) =
-                                blocked_window_keys.entry(win_key_c)
-                            {
-                                e.insert(win.close_ts);
-                                blocked_to_record.push((
-                                    base_sig.clone(),
-                                    "BLOCKED_SOFT_BAN",
-                                    "SOFT_BAN_BLOCKED".to_string(),
-                                ));
-                                let mut probe_sig = base_sig;
-                                probe_sig.trade_uid = format!("p-{}", Uuid::new_v4());
-                                probe_sig.ledger_type = "probe";
-                                probe_sig.min_edge_used = band_base_edge;
-                                probe_sig.target_notional_usd =
-                                    (cfg.initial_bankroll * 0.01).max(1.0);
-                                dir_batch.push(probe_sig);
-                            }
-                        } else if ev > min_edge_k {
-                            last_attempt_ts.insert(dir_key_c, (ts, win.close_ts));
-                            let (kf, notional) = kelly_stake_usd(
-                                bankroll_c,
-                                p_true,
-                                all_in_cost,
-                                cfg.kelly_multiplier,
-                                eff_cap,
-                                throttle,
-                            );
-                            if notional >= 0.50 {
-                                inner
-                                    .filled_window_dir
-                                    .insert(win_key_c, dir.to_string());
-                                let mut sig = base_sig;
-                                sig.kelly_fraction = kf;
-                                sig.target_notional_usd = notional;
-                                if state.live_executor.is_armed() {
-                                    let (asset_id, is_v2_position) = if dir == "UP" {
-                                        match win.up_position_id.as_ref() {
-                                            Some(pid) => (pid.clone(), true),
-                                            None => (win.up_token_id.clone(), false),
-                                        }
-                                    } else {
-                                        match win.down_position_id.as_ref() {
-                                            Some(pid) => (pid.clone(), true),
-                                            None => (win.down_token_id.clone(), false),
-                                        }
-                                    };
-                                    let all_gates_passed = db::compute_ledger_metrics(
-                                        &inner.db,
-                                        "plan_c",
-                                        cfg.initial_bankroll,
-                                    )
-                                    .map(|m| {
-                                        db::build_launch_gates(&m, cfg.initial_bankroll)
-                                            .iter()
-                                            .all(|g| g.passed)
-                                    })
-                                    .unwrap_or(false);
-                                    live_orders_to_spawn.push(
-                                        crate::live_exec::LiveOrderRequest {
-                                            shadow_trade_uid: sig.trade_uid.clone(),
-                                            window_id: win.window_id.clone(),
-                                            direction: dir,
-                                            asset_id,
-                                            is_v2_position,
-                                            tick_size: if win.tick_size > 0.0 {
-                                                win.tick_size
-                                            } else {
-                                                0.001
-                                            },
-                                            market_min_size: if win.order_min_size > 0.0 {
-                                                win.order_min_size
-                                            } else {
-                                                cfg.live_min_order_shares
-                                            },
-                                            best_ask_at_sig: best_ask,
-                                            p_true,
-                                            min_edge_used: min_edge_k,
-                                            fee_rate: win_fee_rate,
-                                            target_notional_usd: notional,
-                                            all_gates_passed,
-                                            signal_ts: ts,
-                                        },
-                                    );
-                                }
-                                dir_batch.push(sig);
-                            }
-                        }
-                    }
-
-                    if !dir_batch.is_empty() {
-                        inner.record_exec_latency(shared_latency);
-                        signal_batches_to_spawn.push((shared_latency_ms, dir_batch));
-                    }
-                }
-
-                if !any_in_band && !any_triggered {
-                    status_reason = format!(
-                        "ASK_OUT_OF_BAND (UP={:?}, DN={:?})",
-                        up_best_ask, dn_best_ask
-                    );
+                    inner.last_eval = Some(eval_tel);
                 }
             }
         }
 
-        inner.last_eval = Some(EvalTelemetry {
-            eval_ts: ts,
-            window_id: win.window_id,
-            time_remaining_s,
-            spot_usd: spot_mid,
-            basis_bn_cb,
-            strike_k,
-            official_strike_locked: official_locked,
-            chainlink_basis_offset: cl_offset_opt,
-            mu_twap,
-            t_eff_s,
-            sigma_eff: sigma,
-            vol_quantile: vol_q,
-            up_p_fair: p_fair_up,
-            up_best_ask,
-            up_ev,
-            dn_p_fair: p_fair_down,
-            dn_best_ask,
-            dn_ev,
-            status_reason,
-        });
+        // 2. Simultaneous secondary assets evaluation (e.g. BTC, SOL) with independent fail-closed health
+        let (_, btc_perp_up) = inner.perp_adverse_move_bps("UP", ts, 1.5);
+        let (_, btc_perp_dn) = inner.perp_adverse_move_bps("DOWN", ts, 1.5);
+
+        for asset_code in &cfg.extra_market_assets {
+            let Some(prof) = crate::config::asset_profile(asset_code) else {
+                continue;
+            };
+            let maybe_snap: Option<AssetEvalSnapshot> = {
+                if let Some(ea) = inner.extra_assets.get_mut(asset_code) {
+                    if !ea.is_healthy(ts, timeout_ms, max_lag_ms) {
+                        if let Some(ev) = ea.last_eval.as_mut() {
+                            ev.eval_ts = ts;
+                            ev.status_reason = "FEED_WARMING_UP_OR_STALE".to_string();
+                        }
+                        None
+                    } else if !ea.vol_tracker.is_warmed_up() || ea.last_spot_mid <= 0.0 {
+                        None
+                    } else if let Some(win) = ea.active_window.clone() {
+                        if let Some(strike_k) = win.strike_k.filter(|&k| k > 0.0) {
+                            let spot_mid = ea.last_spot_mid;
+                            let official_locked = win.official_strike_k.is_some();
+                            let cl_offset_opt =
+                                if official_locked && ea.ema_basis_cex_chainlink.is_some() {
+                                    Some(ea.effective_chainlink_offset())
+                                } else {
+                                    None
+                                };
+                            let a_perp_up = if asset_code == "btc" {
+                                btc_perp_up
+                            } else {
+                                ea.perp_adverse_move_bps("UP", ts, 1.5)
+                            };
+                            let a_perp_dn = if asset_code == "btc" {
+                                btc_perp_dn
+                            } else {
+                                ea.perp_adverse_move_bps("DOWN", ts, 1.5)
+                            };
+                            Some(AssetEvalSnapshot {
+                                asset: asset_code.clone(),
+                                is_primary: false,
+                                tw_so_far_raw: ea.twap_so_far(win.close_ts.round() as i64, ts_sec),
+                                win,
+                                strike_k,
+                                spot_mid,
+                                spot_spread: ea.last_spot_spread,
+                                basis_bn_cb: 0.0,
+                                basis_drift: ea.basis_drift_usd(),
+                                sigma: ea
+                                    .vol_tracker
+                                    .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor),
+                                vol_shock: ea.vol_tracker.vol_shock_ratio(),
+                                vol_q: ea.vol_tracker.current_quantile(),
+                                cl_offset_opt,
+                                default_fee_rate: prof.default_fee_rate,
+                                oracle_noise_usd: prof.default_oracle_usd,
+                                oracle_noise_bps: prof.default_oracle_bps,
+                                adverse_spot_up: (
+                                    ea.recent_adverse_spot_move("UP", ts_sec, 5, spot_mid),
+                                    ea.recent_adverse_spot_move("UP", ts_sec, 15, spot_mid),
+                                ),
+                                adverse_spot_dn: (
+                                    ea.recent_adverse_spot_move("DOWN", ts_sec, 5, spot_mid),
+                                    ea.recent_adverse_spot_move("DOWN", ts_sec, 15, spot_mid),
+                                ),
+                                perp_adv_up: (a_perp_up, btc_perp_up),
+                                perp_adv_dn: (a_perp_dn, btc_perp_dn),
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(snap) = maybe_snap {
+                let eval_tel = evaluate_asset_taker_locked(
+                    &mut inner,
+                    cfg,
+                    live_armed,
+                    ts,
+                    snap,
+                    last_attempt_ts,
+                    blocked_window_keys,
+                    edge_confirm_ts,
+                    &mut out,
+                );
+                if let Some(ea) = inner.extra_assets.get_mut(asset_code) {
+                    ea.last_eval = Some(eval_tel);
+                }
+            }
+        }
     }
 
-    for (sig, status, reason) in blocked_to_record {
+    for (sig, status, reason) in out.blocked_signals {
         record_blocked_signal(state, &sig, status, &reason);
     }
 
-    for live_req in live_orders_to_spawn {
+    for live_req in out.live_orders {
         tokio::spawn(crate::live_exec::submit_plan_c_order(
             state.clone(),
             live_req,
         ));
     }
 
-    for (latency_ms, batch) in signal_batches_to_spawn {
+    for (latency_ms, batch) in out.signal_batches {
         spawn_delayed_fill_batch(state.clone(), latency_ms, batch);
     }
 }
 
 pub async fn run_shadow_orchestrator(state: AppState) {
+    let extra_label = if state.cfg.extra_market_assets.is_empty() {
+        "none".to_string()
+    } else {
+        state
+            .cfg
+            .extra_market_assets
+            .iter()
+            .map(|a| a.to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join("+")
+    };
     info!(
-        "Shadow orchestrator {} (asset={} fee={:.2}% epoch={}, vol={} dist={} prior={}:{:.2} edge={:.3} sp<={:.2} confirm={:.1}s div<={:.2} perp_guard={}, maker_enabled={} Window {:.0}–{:.0}s Price [{:.2},{:.2}]) started",
+        "Shadow orchestrator {} (asset={} extra={} fee={:.2}% epoch={}, vol={} smin={:.2}bp dist={} prior={}:{:.2} edge={:.3} sp<={:.2} confirm={:.1}s cap={:.1}%/bkt={:.1}% div<={:.2} perp_guard={}, maker_enabled={} Window {:.0}–{:.0}s Price [{:.2},{:.2}]) started",
         crate::state::STRATEGY_VERSION,
         state.cfg.asset_upper(),
+        extra_label,
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
         state.cfg.vol_model,
+        state.cfg.sigma_min * 10_000.0,
         state.cfg.pricing_dist,
         state.cfg.market_prior_mode,
         state.cfg.market_prior_alpha,
         state.cfg.base_edge,
         state.cfg.max_entry_spread,
         state.cfg.entry_confirm_secs,
+        state.cfg.max_exposure_pct * 100.0,
+        state.cfg.max_bucket_exposure_pct * 100.0,
         state.cfg.max_model_market_divergence,
         state.cfg.perp_guard_enabled,
         state.cfg.maker_enabled,
@@ -2349,12 +2725,20 @@ pub async fn run_shadow_orchestrator(state: AppState) {
                 last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
                 blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
                 edge_confirm_ts.retain(|_, &mut (_, _, close_ts)| close_ts + 60.0 >= ts);
-                let active_win_id = {
+                {
                     let mut inner = state.inner.lock().unwrap();
-                    let cur = inner.active_window.as_ref().map(|w| w.window_id.clone());
+                    let mut active_ids: Vec<String> = Vec::new();
+                    if let Some(ref w) = inner.active_window {
+                        active_ids.push(w.window_id.clone());
+                    }
+                    for ea in inner.extra_assets.values() {
+                        if let Some(ref w) = ea.active_window {
+                            active_ids.push(w.window_id.clone());
+                        }
+                    }
                     inner.filled_window_dir.retain(|k, _| {
                         let win_part = k.split_once(':').map(|(_, w)| w).unwrap_or(k);
-                        if cur.as_deref() == Some(win_part) {
+                        if active_ids.iter().any(|id| id == win_part) {
                             return true;
                         }
                         win_part
@@ -2364,9 +2748,13 @@ pub async fn run_shadow_orchestrator(state: AppState) {
                             .map(|open_ts| open_ts + 3600.0 >= ts)
                             .unwrap_or(false)
                     });
-                    cur
-                };
-                let _ = active_win_id;
+                    inner.bucket_exposure_usd.retain(|k, _| {
+                        k.split_once(':')
+                            .and_then(|(_, sec)| sec.parse::<f64>().ok())
+                            .map(|open_ts| open_ts + 3600.0 >= ts)
+                            .unwrap_or(false)
+                    });
+                }
             }
         }
     }
@@ -2382,10 +2770,10 @@ mod tests {
     #[test]
     fn risk_parity_cap_tightens_high_price_skew() {
         let mut cfg = AppConfig::from_env().unwrap();
-        // v12.0 defaults enforce a uniform tight 1.0% ($2 max on $200) cap across all bands
-        assert!((risk_parity_cap(0.60, &cfg) - 0.010).abs() < 1e-12);
-        assert!((risk_parity_cap(0.75, &cfg) - 0.010).abs() < 1e-12);
-        assert!((risk_parity_cap(0.93, &cfg) - 0.010).abs() < 1e-12);
+        // v12.3 defaults enforce a uniform 2.0% ($4 max on $200) per-trade cap + 3.0% ($6) 5m bucket cap
+        assert!((risk_parity_cap(0.60, &cfg) - 0.020).abs() < 1e-12);
+        assert!((risk_parity_cap(0.75, &cfg) - 0.020).abs() < 1e-12);
+        assert!((risk_parity_cap(0.93, &cfg) - 0.020).abs() < 1e-12);
 
         // When configured with tiered caps, >= $0.80 enforces the tighter high-price cap
         cfg.max_high_price_exposure_pct = 0.006;
@@ -2430,7 +2818,7 @@ mod tests {
             binance_usdc: None,
             coinbase: None,
             active_window: Some(ActiveWindow {
-                window_id: "eth-updown-5m-test".to_string(),
+                window_id: "eth-updown-5m-1000".to_string(),
                 open_ts: 1000.0,
                 close_ts: 1300.0,
                 taker_fee_rate: 0.01,
@@ -2488,12 +2876,16 @@ mod tests {
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,
+            extra_assets: HashMap::new(),
+            bucket_exposure_usd: HashMap::new(),
         };
 
         let make_sig = |uid: &str, ledger: &'static str| PendingSignal {
             trade_uid: uid.to_string(),
             ledger_type: ledger,
-            window_id: "eth-updown-5m-test".to_string(),
+            asset: "eth".to_string(),
+            window_id: "eth-updown-5m-1000".to_string(),
+            bucket_open_sec: 1000,
             direction: "UP",
             bucket_id: "MID_LATE".to_string(),
             bucket_state_at_sig: "ALLOW".to_string(),
@@ -2502,6 +2894,8 @@ mod tests {
             spot_s_at_sig: 50030.0,
             cex_spread_at_sig: 0.1,
             strike_k: 50000.0,
+            oracle_noise_usd: 0.04,
+            oracle_noise_bps: 0.35,
             sigma_ewma: 0.00006,
             vol_quantile: 0.5,
             d2: 2.5,
@@ -2512,9 +2906,10 @@ mod tests {
             est_slippage: 0.004,
             min_edge_used: 0.010,
             ev_at_sig: 0.059,
-            kelly_fraction: 0.01,
+            kelly_fraction: 0.02,
             w_k_at_sig: 1.0,
-            target_notional_usd: 2.5,
+            target_notional_usd: 5.0,
+            reserved_bucket_usd: 4.0,
             latency_ms: 190,
             latency_breakdown: ExecutionLatencyBreakdown {
                 action: OrderAction::NewOrder,
@@ -2548,12 +2943,13 @@ mod tests {
         assert_eq!(rows[1].1, "FILLED");
         assert_eq!(rows[0].2, rows[1].2);
         assert_eq!(rows[0].3, rows[1].3);
-        // Post-latency risk_parity_cap re-clamps target $2.50 down to bankroll * max_exposure_pct ($2.00 + tiny fee)
-        assert!(rows[0].4.unwrap() <= 2.05);
-        assert!(rows[1].4.unwrap() <= 2.05);
+        // Post-latency risk_parity_cap re-clamps target $5.00 down to bankroll * max_exposure_pct ($4.00 + tiny fee)
+        assert!(rows[0].4.unwrap() <= 4.05);
+        assert!(rows[1].4.unwrap() <= 4.05);
 
         // Moderately wide spread (8c > max_entry_spread=6c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
         inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.85, size: 100.0 }];
+        inner.bucket_exposure_usd.insert("plan_c:1000".to_string(), 4.0);
         let sig_entry_wide = make_sig("c-entry-wide", "plan_c");
         execute_virtual_fill_locked(&mut inner, &cfg, &sig_entry_wide, fill_ts + 2.0);
         let (status_ew, reason_ew): (String, Option<String>) = inner
@@ -2566,6 +2962,8 @@ mod tests {
             .unwrap();
         assert_eq!(status_ew, "MISSED_SLIPPAGE");
         assert!(reason_ew.unwrap().contains("WIDE_ENTRY_SPREAD"));
+        // Missed fill must refund its reserved 5m bucket exposure cleanly
+        assert!(!inner.bucket_exposure_usd.contains_key("plan_c:1000"));
 
         // Wide book (>12c spread) rejects fill cleanly as WIDE_OR_ONE_SIDED_BOOK
         inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.45, size: 100.0 }];
@@ -2588,6 +2986,220 @@ mod tests {
     }
 
     #[test]
+    fn multi_asset_fill_markout_and_settlement_isolation() {
+        let cfg = AppConfig::from_env().unwrap();
+        let dir = format!("/tmp/pm_multi_iso_test_{}", Uuid::new_v4());
+        let mut tcfg = cfg.clone();
+        tcfg.data_dir = dir.clone();
+        tcfg.calibration_file = format!("{dir}/calibration.json");
+        let (state, _rx) = AppState::new(tcfg).unwrap();
+        let mut inner = state.inner.lock().unwrap();
+
+        // Primary ETH sits at $1,620; extra BTC sits at $49,540 (completely different scale)
+        inner.last_spot_mid = 1620.0;
+        inner.last_spot_spread = 0.05;
+        for s in 1236..=1295 {
+            inner.record_price_1s(s, 1620.0);
+        }
+        {
+            let btc = inner.extra_assets.get_mut("btc").expect("btc extra asset initialized");
+            btc.last_spot_mid = 49540.0;
+            btc.last_spot_spread = 0.05;
+            for s in 1236..=1295 {
+                btc.record_price_1s(s, 49540.0);
+            }
+            btc.active_window = Some(ActiveWindow {
+                window_id: "btc-updown-5m-1000".to_string(),
+                open_ts: 1000.0,
+                close_ts: 1300.0,
+                taker_fee_rate: 0.05,
+                maker_rebate_rate: 0.20,
+                strike_k: Some(49500.0),
+                strike_k_is_exact: true,
+                up_bids: vec![BookLevel { price: 0.93, size: 80.0 }],
+                up_asks: vec![BookLevel { price: 0.94, size: 80.0 }],
+                last_book_ts: 1240.0,
+                ..Default::default()
+            });
+        }
+
+        // 1. Markout lookup finds BTC book + BTC spot ($49,540), never ETH ($1,620)
+        let (w_ref, spot_ref) =
+            lookup_window_and_spot(&inner, "btc-updown-5m-1000").expect("btc window found");
+        assert_eq!(w_ref.window_id, "btc-updown-5m-1000");
+        assert!((spot_ref - 49540.0).abs() < 1e-6);
+
+        // 2. Settlement fallback strictly routes to BTC TWAP60, never leaks ETH into BTC or unknown asset
+        let (btc_spot, btc_tw) =
+            resolve_asset_spot_and_twap(&inner, &state.cfg, "btc-updown-5m-1000", 1300);
+        assert!((btc_spot - 49540.0).abs() < 1e-6);
+        assert!((btc_tw.unwrap() - 49540.0).abs() < 1e-6);
+
+        let (eth_spot, eth_tw) =
+            resolve_asset_spot_and_twap(&inner, &state.cfg, "eth-updown-5m-1000", 1300);
+        assert!((eth_spot - 1620.0).abs() < 1e-6);
+        assert!((eth_tw.unwrap() - 1620.0).abs() < 1e-6);
+
+        let (unk_spot, unk_tw) =
+            resolve_asset_spot_and_twap(&inner, &state.cfg, "xrp-updown-5m-1000", 1300);
+        assert_eq!(unk_spot, 0.0);
+        assert!(unk_tw.is_none());
+
+        // 3. Delayed fill on BTC evaluates against BTC book/spot/oracle and records BTC spot in markouts
+        let btc_sig = PendingSignal {
+            trade_uid: "c-btc-iso".to_string(),
+            ledger_type: "plan_c",
+            asset: "btc".to_string(),
+            window_id: "btc-updown-5m-1000".to_string(),
+            bucket_open_sec: 1000,
+            direction: "UP",
+            bucket_id: "MID_LATE".to_string(),
+            bucket_state_at_sig: "ALLOW".to_string(),
+            signal_ts: 1240.0,
+            time_remaining_s: 60.0,
+            spot_s_at_sig: 49540.0,
+            cex_spread_at_sig: 0.05,
+            strike_k: 49500.0,
+            oracle_noise_usd: 2.20,
+            oracle_noise_bps: 0.50,
+            sigma_ewma: 0.00004,
+            vol_quantile: 0.4,
+            d2: 3.1,
+            p_fair: 0.998,
+            p_true: 0.998,
+            best_ask_at_sig: 0.94,
+            taker_fee_rate: 0.05,
+            est_slippage: 0.004,
+            min_edge_used: 0.010,
+            ev_at_sig: 0.051,
+            kelly_fraction: 0.02,
+            w_k_at_sig: 1.0,
+            target_notional_usd: 4.0,
+            reserved_bucket_usd: 4.0,
+            latency_ms: 180,
+            latency_breakdown: ExecutionLatencyBreakdown {
+                action: OrderAction::NewOrder,
+                sign_ms: 5,
+                submit_ms: 125,
+                queue_ms: 50,
+                tail_ms: 0,
+                total_ms: 180,
+                live_rtt_ms: Some(40),
+                rtt_source: "LIVE_CLOB_GET_TIME".to_string(),
+            },
+        };
+        execute_virtual_fill_locked(&mut inner, &state.cfg, &btc_sig, 1240.18);
+        let (st, m_spot): (String, f64) = inner
+            .db
+            .query_row(
+                "SELECT t.fill_status, m.spot_at_fill FROM paper_trades t JOIN markouts m ON m.trade_uid = t.trade_uid WHERE t.trade_uid = 'c-btc-iso'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "FILLED");
+        assert!((m_spot - 49540.0).abs() < 1e-6, "BTC markout must store BTC spot, got {m_spot}");
+
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_asset_5m_bucket_exposure_cap_protects_launch_gate() {
+        let dir = format!("/tmp/pm_bkt_cap_test_{}", Uuid::new_v4());
+        let mut cfg = AppConfig::from_env().unwrap();
+        cfg.data_dir = dir.clone();
+        cfg.calibration_file = format!("{dir}/calibration.json");
+        cfg.entry_confirm_secs = 0.0; // instant trigger for deterministic unit test
+        cfg.perp_guard_enabled = false;
+        let (state, _rx) = AppState::new(cfg.clone()).unwrap();
+        let mut inner = state.inner.lock().unwrap();
+
+        let mk_snap = |asset: &str, win_id: &str, spot: f64, strike: f64, fee: f64, on_usd: f64, on_bps: f64| {
+            AssetEvalSnapshot {
+                asset: asset.to_string(),
+                is_primary: asset == "eth",
+                win: ActiveWindow {
+                    window_id: win_id.to_string(),
+                    open_ts: 1000.0,
+                    close_ts: 1300.0,
+                    taker_fee_rate: fee,
+                    maker_rebate_rate: 0.20,
+                    strike_k: Some(strike),
+                    strike_k_is_exact: true,
+                    up_bids: vec![BookLevel { price: 0.93, size: 100.0 }],
+                    up_asks: vec![BookLevel { price: 0.94, size: 100.0 }],
+                    down_bids: vec![BookLevel { price: 0.05, size: 100.0 }],
+                    down_asks: vec![BookLevel { price: 0.06, size: 100.0 }],
+                    last_book_ts: 1245.0,
+                    ..Default::default()
+                },
+                strike_k: strike,
+                spot_mid: spot,
+                spot_spread: 0.02,
+                basis_bn_cb: 0.0,
+                basis_drift: 0.0,
+                sigma: 0.000030,
+                vol_shock: 1.0,
+                vol_q: 0.4,
+                tw_so_far_raw: Some(spot),
+                cl_offset_opt: None,
+                default_fee_rate: fee,
+                oracle_noise_usd: on_usd,
+                oracle_noise_bps: on_bps,
+                adverse_spot_up: (0.0, 0.0),
+                adverse_spot_dn: (0.0, 0.0),
+                perp_adv_up: (0.0, 0.0),
+                perp_adv_dn: (0.0, 0.0),
+            }
+        };
+
+        let mut last_attempt = HashMap::new();
+        let mut blocked = HashMap::new();
+        let mut confirm = HashMap::new();
+        let mut out = EvalBatchOutputs {
+            signal_batches: Vec::new(),
+            live_orders: Vec::new(),
+            blocked_signals: Vec::new(),
+        };
+
+        // 1st coin (ETH) in bucket 1000 takes full 2.0% = $4.00
+        let _ = evaluate_asset_taker_locked(
+            &mut inner, &cfg, false, 1245.0,
+            mk_snap("eth", "eth-updown-5m-1000", 1622.5, 1620.0, 0.01, 0.04, 0.35),
+            &mut last_attempt, &mut blocked, &mut confirm, &mut out,
+        );
+        // 2nd coin (BTC) in SAME bucket 1000 gets remaining 1.0% = $2.00 (total 3.0% = $6.00 < $8 Launch Gate)
+        let _ = evaluate_asset_taker_locked(
+            &mut inner, &cfg, false, 1245.0,
+            mk_snap("btc", "btc-updown-5m-1000", 49580.0, 49500.0, 0.05, 2.20, 0.50),
+            &mut last_attempt, &mut blocked, &mut confirm, &mut out,
+        );
+        // 3rd coin (SOL) in SAME bucket 1000 is blocked by 3.0% cross-asset 5m bucket cap
+        let sol_ev = evaluate_asset_taker_locked(
+            &mut inner, &cfg, false, 1245.0,
+            mk_snap("sol", "sol-updown-5m-1000", 61.15, 61.00, 0.01, 0.002, 0.35),
+            &mut last_attempt, &mut blocked, &mut confirm, &mut out,
+        );
+
+        let plan_c_sigs: Vec<&PendingSignal> = out
+            .signal_batches
+            .iter()
+            .flat_map(|(_, b)| b.iter())
+            .filter(|s| s.ledger_type == "plan_c")
+            .collect();
+        assert_eq!(plan_c_sigs.len(), 2, "only 2 coins fit inside 3.0% 5m bucket budget");
+        assert!((plan_c_sigs[0].target_notional_usd - 4.0).abs() < 1e-6);
+        assert!((plan_c_sigs[1].target_notional_usd - 2.0).abs() < 1e-6);
+        let total_bkt = *inner.bucket_exposure_usd.get("plan_c:1000").unwrap_or(&0.0);
+        assert!((total_bkt - 6.0).abs() < 1e-6);
+        assert!(sol_ev.status_reason.contains("5M_BUCKET_CAP_REACHED"));
+
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cex_reversal_guard_blocks_5s_and_15s_falling_knives_but_passes_steady_moves() {
         let spot = 48900.0;
         let sigma = 0.00006; // realistic 60s sigma on BTC
@@ -2605,12 +3217,14 @@ mod tests {
     fn v12_twap_lock_defaults_and_tiered_edge_behavior() {
         let mut cfg = AppConfig::from_env().unwrap();
         assert_eq!(cfg.market_asset, "eth");
+        assert_eq!(cfg.extra_market_assets, vec!["btc".to_string(), "sol".to_string()]);
         assert!((cfg.taker_fee_rate - 0.01).abs() < 1e-12);
         assert_eq!(cfg.slug_prefix(), "eth-updown-5m");
         assert_eq!(cfg.coinbase_product(), "ETH-USD");
         assert_eq!(cfg.student_t_scale_mode, "iqr");
         assert_eq!(cfg.pricing_dist, "normal");
         assert_eq!(cfg.vol_model, "short_term");
+        assert!((cfg.sigma_min - 0.000025).abs() < 1e-12);
         assert_eq!(cfg.market_prior_mode, "logit");
         assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
         assert!((cfg.window_max_secs - 180.0).abs() < 1e-9);
@@ -2618,16 +3232,17 @@ mod tests {
         assert!((cfg.price_max - 0.98).abs() < 1e-9);
         assert!((cfg.high_price_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.market_prior_alpha - 1.0).abs() < 1e-9);
-        assert!((cfg.base_edge - 0.008).abs() < 1e-9);
-        assert!((cfg.pre_twap_min_edge - 0.008).abs() < 1e-9);
-        assert!((cfg.value_min_edge - 0.008).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.010).abs() < 1e-9);
+        assert!((cfg.pre_twap_min_edge - 0.010).abs() < 1e-9);
+        assert!((cfg.value_min_edge - 0.010).abs() < 1e-9);
         assert!((cfg.max_entry_spread - 0.06).abs() < 1e-9);
         assert!((cfg.entry_confirm_secs - 2.0).abs() < 1e-9);
         assert!((cfg.entry_min_obi - (-0.75)).abs() < 1e-9);
         assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
-        assert!((cfg.max_exposure_pct - 0.010).abs() < 1e-9);
-        assert!((cfg.max_high_price_exposure_pct - 0.010).abs() < 1e-9);
+        assert!((cfg.max_exposure_pct - 0.020).abs() < 1e-9);
+        assert!((cfg.max_high_price_exposure_pct - 0.020).abs() < 1e-9);
+        assert!((cfg.max_bucket_exposure_pct - 0.030).abs() < 1e-9);
         assert!(!cfg.watchdog_enabled, "WATCHDOG_ENABLED must default to false");
         assert_eq!(cfg.watchdog_max_consec_losses, 6);
 

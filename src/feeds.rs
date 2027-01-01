@@ -265,15 +265,24 @@ pub async fn run_binance_feed(state: AppState) {
     }
 }
 
-/// Read-only Binance Futures Perp combined bookTicker WS feed (`ETHUSDT` + `BTCUSDT`).
+/// Read-only Binance Futures Perp combined bookTicker WS feed (`ETHUSDT` + `BTCUSDT` + any extra assets).
 /// Empirically leads Spot & Polymarket CLOB by 1-3s (5-6x tick frequency). Used strictly as a
 /// leading adverse-selection entry block and fast Maker cancel trigger — never alters feed_health.
 pub async fn run_binance_perp_feed(state: AppState) {
-    let streams = if state.cfg.market_asset == "btc" {
-        "btcusdt@bookTicker"
-    } else {
-        "ethusdt@bookTicker/btcusdt@bookTicker"
-    };
+    let primary_asset = state.cfg.market_asset.clone();
+    let mut stream_list: Vec<&'static str> = Vec::new();
+    stream_list.push(state.cfg.asset_profile().perp_stream);
+    if !stream_list.contains(&"btcusdt@bookTicker") {
+        stream_list.push("btcusdt@bookTicker");
+    }
+    for ea in &state.cfg.extra_market_assets {
+        if let Some(prof) = crate::config::asset_profile(ea) {
+            if !stream_list.contains(&prof.perp_stream) {
+                stream_list.push(prof.perp_stream);
+            }
+        }
+    }
+    let streams = stream_list.join("/");
     let url = format!("wss://fstream.binance.com/stream?streams={}", streams);
     loop {
         info!("Connecting read-only Binance Futures Perp WS (TCP_NODELAY): {}", url);
@@ -303,22 +312,45 @@ pub async fn run_binance_perp_feed(state: AppState) {
                                 } else {
                                     (v["s"].as_str().unwrap_or(""), &v)
                                 };
-                                let is_btc = stream_s.to_ascii_lowercase().starts_with("btc");
+                                let s_low = stream_s.to_ascii_lowercase();
+                                let tick_asset = if s_low.starts_with("btc") {
+                                    "btc"
+                                } else if s_low.starts_with("eth") {
+                                    "eth"
+                                } else if s_low.starts_with("sol") {
+                                    "sol"
+                                } else {
+                                    ""
+                                };
                                 let bid = data["b"].as_str().and_then(|s| s.parse::<f64>().ok());
                                 let ask = data["a"].as_str().and_then(|s| s.parse::<f64>().ok());
-                                if let (Some(b), Some(a)) = (bid, ask) {
-                                    if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
-                                        let recv = now_sec();
-                                        let mid = (b + a) * 0.5;
-                                        let wake = {
-                                            let mut inner = state.inner.lock().unwrap();
-                                            inner.record_perp_tick(is_btc, recv, mid);
-                                            let (u_a, u_b) = inner.perp_adverse_move_bps("UP", recv, 0.45);
-                                            let (d_a, d_b) = inner.perp_adverse_move_bps("DOWN", recv, 0.45);
-                                            u_a >= 0.25 || d_a >= 0.25 || u_b >= 0.22 || d_b >= 0.22
-                                        };
-                                        if wake {
-                                            state.eval_notify.notify_one();
+                                if !tick_asset.is_empty() {
+                                    if let (Some(b), Some(a)) = (bid, ask) {
+                                        if b.is_finite() && a.is_finite() && b > 0.0 && a >= b {
+                                            let recv = now_sec();
+                                            let mid = (b + a) * 0.5;
+                                            let wake = {
+                                                let mut inner = state.inner.lock().unwrap();
+                                                if tick_asset == primary_asset {
+                                                    inner.record_perp_tick(false, recv, mid);
+                                                }
+                                                if tick_asset == "btc" {
+                                                    inner.record_perp_tick(true, recv, mid);
+                                                }
+                                                let mut ea_wake = false;
+                                                if let Some(ea) = inner.extra_assets.get_mut(tick_asset) {
+                                                    ea.record_perp_tick(recv, mid);
+                                                    let eu = ea.perp_adverse_move_bps("UP", recv, 0.45);
+                                                    let ed = ea.perp_adverse_move_bps("DOWN", recv, 0.45);
+                                                    ea_wake = eu >= 0.25 || ed >= 0.25;
+                                                }
+                                                let (u_a, u_b) = inner.perp_adverse_move_bps("UP", recv, 0.45);
+                                                let (d_a, d_b) = inner.perp_adverse_move_bps("DOWN", recv, 0.45);
+                                                ea_wake || u_a >= 0.25 || d_a >= 0.25 || u_b >= 0.22 || d_b >= 0.22
+                                            };
+                                            if wake {
+                                                state.eval_notify.notify_one();
+                                            }
                                         }
                                     }
                                 }
@@ -456,7 +488,7 @@ pub async fn run_coinbase_feed(state: AppState) {
     }
 }
 
-fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
+pub(crate) fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
     let mut out = Vec::new();
     if let Some(items) = arr {
         for item in items {
@@ -478,7 +510,7 @@ fn parse_levels(arr: Option<&Vec<Value>>, sort_asc: bool) -> Vec<BookLevel> {
     out
 }
 
-fn extract_official_price_to_beat(ev: &Value) -> Option<f64> {
+pub(crate) fn extract_official_price_to_beat(ev: &Value) -> Option<f64> {
     let v = &ev["eventMetadata"]["priceToBeat"];
     let parsed = v
         .as_f64()
@@ -524,7 +556,7 @@ fn lock_official_strike_locked(
     (raw_off_opt, stored_offset)
 }
 
-fn parse_string_list_field(v: &Value) -> Vec<String> {
+pub(crate) fn parse_string_list_field(v: &Value) -> Vec<String> {
     if let Some(arr) = v.as_array() {
         return arr
             .iter()
@@ -541,7 +573,7 @@ fn parse_string_list_field(v: &Value) -> Vec<String> {
     Vec::new()
 }
 
-fn parse_f64_field(v: &Value) -> Option<f64> {
+pub(crate) fn parse_f64_field(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
@@ -911,7 +943,7 @@ fn tick_to_price(tick: i64) -> f64 {
 }
 
 #[derive(Default)]
-struct TickBookSide {
+pub(crate) struct TickBookSide {
     bids: std::collections::BTreeMap<i64, f64>,
     asks: std::collections::BTreeMap<i64, f64>,
     last_seq: Option<i64>,
@@ -964,7 +996,7 @@ impl TickBookSide {
         }
     }
 
-    fn top_bids(&self, limit: usize) -> Vec<BookLevel> {
+    pub(crate) fn top_bids(&self, limit: usize) -> Vec<BookLevel> {
         self.bids
             .iter()
             .rev()
@@ -976,7 +1008,7 @@ impl TickBookSide {
             .collect()
     }
 
-    fn top_asks(&self, limit: usize) -> Vec<BookLevel> {
+    pub(crate) fn top_asks(&self, limit: usize) -> Vec<BookLevel> {
         self.asks
             .iter()
             .take(limit)
@@ -988,7 +1020,7 @@ impl TickBookSide {
     }
 }
 
-fn process_clob_event_sides(
+pub(crate) fn process_clob_event_sides(
     event: &Value,
     up_id: &str,
     dn_id: &str,
@@ -1283,7 +1315,7 @@ pub async fn run_settlement_poller(state: AppState) {
         let pending: Vec<String> = {
             let inner = state.inner.lock().unwrap();
             let res = match inner.db.prepare(
-                "SELECT window_id FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND outcome IS NULL ORDER BY close_ts DESC LIMIT 10",
+                "SELECT window_id FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND outcome IS NULL ORDER BY close_ts DESC LIMIT 20",
             ) {
                 Ok(mut stmt) => stmt
                     .query_map(rusqlite::params![now], |r| r.get(0))
@@ -1850,6 +1882,8 @@ mod tests {
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,
+            extra_assets: std::collections::HashMap::new(),
+            bucket_exposure_usd: std::collections::HashMap::new(),
         };
 
         update_spot_composite_locked(&mut inner, 1000.0);

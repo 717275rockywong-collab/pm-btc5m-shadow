@@ -1198,16 +1198,16 @@ mod tests {
     }
 
     #[test]
-    fn sigma_min_default_floors_calm_regime_at_0_50_bps() {
+    fn sigma_min_default_floors_calm_regime_at_0_25_bps() {
         let cfg = crate::config::AppConfig::from_env().expect("default config");
-        assert!((cfg.sigma_min - 0.000050).abs() < 1e-12);
+        assert!((cfg.sigma_min - 0.000025).abs() < 1e-12);
         let mut vt = EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min);
         for t in 0..=120 {
             vt.update_1s(1650.0, 20_000 + t);
         }
         assert!(
-            vt.pricing_sigma(cfg.har_rv_floor) >= 0.000050 - 1e-12,
-            "calm sigma must stay floored at 0.50 bps/sqrt(s)"
+            vt.pricing_sigma(cfg.har_rv_floor) >= 0.000025 - 1e-12,
+            "calm sigma must stay floored at 0.25 bps/sqrt(s)"
         );
     }
 

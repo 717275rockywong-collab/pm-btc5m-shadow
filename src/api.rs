@@ -15,6 +15,7 @@ use tower_http::cors::{Any, CorsLayer};
 #[derive(Serialize)]
 struct ActiveConfigSummary {
     market_asset: String,
+    extra_market_assets: Vec<String>,
     taker_fee_rate: f64,
     window_min_secs: f64,
     window_max_secs: f64,
@@ -48,6 +49,7 @@ struct ActiveConfigSummary {
     max_exposure_pct: f64,
     max_value_exposure_pct: f64,
     max_high_price_exposure_pct: f64,
+    max_bucket_exposure_pct: f64,
     maker_enabled: bool,
     maker_min_margin: f64,
     maker_max_secs: f64,
@@ -91,6 +93,7 @@ impl ActiveConfigSummary {
     fn from_cfg(cfg: &crate::config::AppConfig) -> Self {
         Self {
             market_asset: cfg.market_asset.clone(),
+            extra_market_assets: cfg.extra_market_assets.clone(),
             taker_fee_rate: cfg.taker_fee_rate,
             window_min_secs: cfg.window_min_secs,
             window_max_secs: cfg.window_max_secs,
@@ -124,6 +127,7 @@ impl ActiveConfigSummary {
             max_exposure_pct: cfg.max_exposure_pct,
             max_value_exposure_pct: cfg.max_value_exposure_pct,
             max_high_price_exposure_pct: cfg.max_high_price_exposure_pct,
+            max_bucket_exposure_pct: cfg.max_bucket_exposure_pct,
             maker_enabled: cfg.maker_enabled,
             maker_min_margin: cfg.maker_min_margin,
             maker_max_secs: cfg.maker_max_secs,
@@ -186,6 +190,7 @@ struct PaperSnapshotResponse {
     vol_quantile: f64,
     active_window: Option<WindowSummary>,
     last_eval: Option<EvalTelemetry>,
+    extra_assets: Vec<crate::state::ExtraAssetSummary>,
     watchdog: crate::defense::HardWatchdog,
     gates: Vec<db::GateStatus>,
     all_gates_passed: bool,
@@ -302,6 +307,13 @@ async fn paper_json_handler(
             down_best_ask: w.down_asks.first().map(|l| l.price),
         });
 
+        let extra_assets = state
+            .cfg
+            .extra_market_assets
+            .iter()
+            .filter_map(|a| inner.extra_assets.get(a).map(|ea| ea.summary(now_ts, &state.cfg)))
+            .collect();
+
         PaperSnapshotResponse {
             mode: state.live_executor.mode_label(),
             strategy_version: STRATEGY_VERSION,
@@ -324,6 +336,7 @@ async fn paper_json_handler(
             vol_quantile: inner.vol_tracker.current_quantile(),
             active_window,
             last_eval: inner.last_eval.clone(),
+            extra_assets,
             watchdog: inner.watchdog.clone(),
             gates,
             all_gates_passed,
@@ -398,12 +411,14 @@ async function refresh(){
   const r = await fetch('/paper.json');
   const d = await r.json();
   const asset = ((d.active_config && d.active_config.market_asset) || 'eth').toUpperCase();
+  const extras = ((d.active_config && d.active_config.extra_market_assets) || []).map(a => a.toUpperCase());
+  const assetGroup = extras.length ? `${asset}+${extras.join('+')}` : asset;
   const feePct = (((d.active_config && d.active_config.taker_fee_rate) ?? 0.01) * 100).toFixed(1);
   const makerState = d.active_config && d.active_config.maker_enabled === false ? ' · Maker 已停用' : '';
   const modeEl = document.getElementById('mode');
   modeEl.textContent = d.mode || 'SHADOW_READ_ONLY';
   modeEl.className = `badge ${d.mode === 'LIVE_ARMED' ? 'fail' : d.mode === 'LIVE_DISARMED' ? 'warn' : 'pass'}`;
-  document.getElementById('title').textContent = `Polymarket ${asset} 5m 執行監控（${d.strategy_version || 'v10'} · Fee ${feePct}%${makerState}）`;
+  document.getElementById('title').textContent = `Polymarket ${assetGroup} 5m 執行監控（${d.strategy_version || 'v12.3'} · Fee ${feePct}%${makerState}）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';

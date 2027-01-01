@@ -14,11 +14,380 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v12.2-twap-lock";
+pub const STRATEGY_VERSION: &str = "plan-c-v12.3-twap-lock-multi";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
 pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
+
+/// Extracts the canonical lowercase asset code (`"eth" | "btc" | "sol"`) from a Polymarket 5m window ID.
+pub fn extract_asset_from_window_id(window_id: &str) -> Option<&'static str> {
+    if window_id.starts_with("eth-updown-5m-") {
+        Some("eth")
+    } else if window_id.starts_with("btc-updown-5m-") {
+        Some("btc")
+    } else if window_id.starts_with("sol-updown-5m-") {
+        Some("sol")
+    } else {
+        None
+    }
+}
+
+/// Parses the 5-minute bucket open unix timestamp from a slug such as `"btc-updown-5m-1798809000"`.
+pub fn bucket_sec_from_window_id(window_id: &str) -> Option<i64> {
+    window_id.rsplit('-').next()?.parse::<i64>().ok()
+}
+
+/// Lightweight live status summary for each simultaneous secondary 5m asset exposed in `/paper.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraAssetSummary {
+    pub asset: String,
+    pub healthy: bool,
+    pub spot_mid: f64,
+    pub spot_spread: f64,
+    pub sigma_ewma: f64,
+    pub vol_quantile: f64,
+    pub window_id: Option<String>,
+    pub strike_k: Option<f64>,
+    pub official_strike_locked: bool,
+    pub time_remaining_s: f64,
+    pub up_best_ask: Option<f64>,
+    pub down_best_ask: Option<f64>,
+    pub last_eval: Option<EvalTelemetry>,
+}
+
+/// Isolated per-asset spot, volatility, perp, and Polymarket L2 state for simultaneous secondary assets.
+pub struct ExtraAssetState {
+    pub asset: String,
+    pub binance: Option<CexQuote>,
+    pub binance_usdc: Option<CexQuote>,
+    pub ema_basis_usdt_usdc: Option<f64>,
+    pub last_inst_basis_usdt_usdc: Option<f64>,
+    pub last_usdt_usdc_basis_sec: Option<i64>,
+    pub ema_basis_cex_chainlink: Option<f64>,
+    pub last_spot_mid: f64,
+    pub last_spot_spread: f64,
+    pub price_history_1s: VecDeque<(i64, f64)>,
+    pub candle_twap_fallback: BTreeMap<i64, f64>,
+    pub vol_tracker: EwmaVolTracker,
+    pub perp_hist: VecDeque<(f64, f64)>,
+    pub active_window: Option<ActiveWindow>,
+    pub last_eval: Option<EvalTelemetry>,
+}
+
+impl ExtraAssetState {
+    pub fn new(asset: String, ewma_lambda: f64, sigma_min: f64) -> Self {
+        Self {
+            asset,
+            binance: None,
+            binance_usdc: None,
+            ema_basis_usdt_usdc: None,
+            last_inst_basis_usdt_usdc: None,
+            last_usdt_usdc_basis_sec: None,
+            ema_basis_cex_chainlink: None,
+            last_spot_mid: 0.0,
+            last_spot_spread: 0.0,
+            price_history_1s: VecDeque::with_capacity(1200),
+            candle_twap_fallback: BTreeMap::new(),
+            vol_tracker: EwmaVolTracker::new(ewma_lambda, sigma_min),
+            perp_hist: VecDeque::with_capacity(600),
+            active_window: None,
+            last_eval: None,
+        }
+    }
+
+    /// Basis-neutral 50/50 Binance USDT + USDC composite spot update (identical to primary asset).
+    pub fn update_spot_composite(&mut self, ts: f64) {
+        let sec = ts.floor() as i64;
+        if let (Some(bt), Some(bc)) = (&self.binance, &self.binance_usdc) {
+            if (ts - bt.recv_ts) < 1.5
+                && (ts - bc.recv_ts) < 1.5
+                && bt.mid.is_finite()
+                && bc.mid.is_finite()
+                && bt.mid > 0.0
+                && bc.mid > 0.0
+            {
+                let inst = bt.mid - bc.mid;
+                self.last_inst_basis_usdt_usdc = Some(inst);
+                if self.last_usdt_usdc_basis_sec.map(|s| sec > s).unwrap_or(true) {
+                    let next = match self.ema_basis_usdt_usdc {
+                        Some(prev) => 0.9995 * prev + 0.0005 * inst,
+                        None => inst,
+                    };
+                    self.ema_basis_usdt_usdc = Some(next);
+                    self.last_usdt_usdc_basis_sec = Some(sec);
+                }
+            }
+        }
+
+        let bt_fresh = self
+            .binance
+            .as_ref()
+            .filter(|q| (ts - q.recv_ts) < 2.5 && q.mid.is_finite() && q.mid > 0.0);
+        let bc_fresh = self
+            .binance_usdc
+            .as_ref()
+            .filter(|q| (ts - q.recv_ts) < 2.5 && q.mid.is_finite() && q.mid > 0.0);
+
+        let (mid, spread) = match (bt_fresh, bc_fresh) {
+            (Some(bt), Some(bc)) => {
+                let slow_b = self.ema_basis_usdt_usdc.unwrap_or(bt.mid - bc.mid);
+                let bt_norm = bt.mid - slow_b;
+                (0.50 * bt_norm + 0.50 * bc.mid, 0.50 * bt.spread + 0.50 * bc.spread)
+            }
+            (Some(bt), None) => {
+                let basis = self.ema_basis_usdt_usdc.unwrap_or(0.0);
+                (bt.mid - basis, bt.spread)
+            }
+            (None, Some(bc)) => (bc.mid, bc.spread),
+            (None, None) => return,
+        };
+
+        if !mid.is_finite() || mid <= 0.0 || !spread.is_finite() {
+            return;
+        }
+        self.last_spot_mid = mid;
+        self.last_spot_spread = spread.max(0.0);
+        self.record_price_1s(sec, mid);
+        self.vol_tracker.update_1s(mid, sec);
+    }
+
+    pub fn record_price_1s(&mut self, sec: i64, price: f64) {
+        if price <= 0.0 {
+            return;
+        }
+        if let Some((last_sec, last_p)) = self.price_history_1s.back_mut() {
+            if *last_sec == sec {
+                *last_p = price;
+                return;
+            }
+        }
+        self.price_history_1s.push_back((sec, price));
+        while self.price_history_1s.len() > 1200 {
+            self.price_history_1s.pop_front();
+        }
+    }
+
+    pub fn recent_adverse_spot_move(
+        &self,
+        dir: &str,
+        now_sec: i64,
+        lookback_secs: i64,
+        spot_now: f64,
+    ) -> f64 {
+        if spot_now <= 0.0 || lookback_secs <= 0 {
+            return 0.0;
+        }
+        let target = now_sec - lookback_secs;
+        let min_sec = target - 5;
+        let mut ref_px: Option<f64> = None;
+        for &(ts, px) in self.price_history_1s.iter().rev() {
+            if ts > target {
+                continue;
+            }
+            if ts < min_sec {
+                break;
+            }
+            ref_px = Some(px);
+            break;
+        }
+        let Some(past) = ref_px else {
+            return 0.0;
+        };
+        if dir == "UP" {
+            (past - spot_now).max(0.0)
+        } else {
+            (spot_now - past).max(0.0)
+        }
+    }
+
+    pub fn record_perp_tick(&mut self, ts: f64, mid: f64) {
+        if !mid.is_finite() || mid <= 0.0 {
+            return;
+        }
+        let q = &mut self.perp_hist;
+        if let Some((last_ts, last_mid)) = q.back_mut() {
+            if (ts - *last_ts) < 0.015 {
+                *last_ts = ts;
+                *last_mid = mid;
+                return;
+            }
+        }
+        q.push_back((ts, mid));
+        while let Some(&(t0, _)) = q.front() {
+            if ts - t0 > 5.0 || q.len() > 600 {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn perp_adverse_move_bps(&self, dir: &str, now_ts: f64, win_s: f64) -> f64 {
+        let q = &self.perp_hist;
+        let Some(&(t_now, p_now)) = q.back() else {
+            return 0.0;
+        };
+        if now_ts - t_now > 2.0 || p_now <= 0.0 {
+            return 0.0;
+        }
+        let target = t_now - win_s;
+        let mut ref_p: Option<f64> = None;
+        for &(t, p) in q.iter().rev() {
+            if t <= target {
+                ref_p = Some(p);
+                break;
+            }
+        }
+        let Some(p_old) = ref_p.or_else(|| {
+            q.front()
+                .filter(|&&(t, _)| t_now - t >= win_s * 0.6)
+                .map(|x| x.1)
+        }) else {
+            return 0.0;
+        };
+        if p_old <= 0.0 {
+            return 0.0;
+        }
+        let ret_bps = (p_now - p_old) / p_old * 10_000.0;
+        if dir == "UP" {
+            (-ret_bps).max(0.0)
+        } else {
+            ret_bps.max(0.0)
+        }
+    }
+
+    pub fn twap60_at_with_exactness(&self, end_sec: i64) -> (Option<f64>, bool) {
+        let aligned_end = end_sec - CHAINLINK_TWAP_LAG_SECS;
+        let start = aligned_end - 59;
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &(ts, p) in self.price_history_1s.iter().rev() {
+            if ts < start {
+                break;
+            }
+            if ts <= aligned_end {
+                sum += p;
+                cnt += 1;
+            }
+        }
+        if cnt >= 25 {
+            return (Some(sum / cnt as f64), true);
+        }
+        let minute_key = ((end_sec - 60) / 60) * 60;
+        (self.candle_twap_fallback.get(&minute_key).copied(), false)
+    }
+
+    pub fn twap60_at(&self, end_sec: i64) -> Option<f64> {
+        self.twap60_at_with_exactness(end_sec).0
+    }
+
+    pub fn twap_so_far(&self, close_sec: i64, now_sec: i64) -> Option<f64> {
+        let aligned_end = close_sec - CHAINLINK_TWAP_LAG_SECS;
+        let start = aligned_end - 59;
+        let eff_now = now_sec.min(aligned_end);
+        if eff_now < start {
+            return None;
+        }
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &(ts, p) in self.price_history_1s.iter().rev() {
+            if ts < start {
+                break;
+            }
+            if ts <= eff_now {
+                sum += p;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            Some(sum / cnt as f64)
+        } else {
+            None
+        }
+    }
+
+    pub fn effective_chainlink_offset(&self) -> f64 {
+        self.ema_basis_cex_chainlink
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-CHAINLINK_BASIS_MAX_CLAMP_USD, CHAINLINK_BASIS_MAX_CLAMP_USD))
+            .unwrap_or(0.0)
+    }
+
+    pub fn basis_drift_usd(&self) -> f64 {
+        match (self.last_inst_basis_usdt_usdc, self.ema_basis_usdt_usdc) {
+            (Some(inst), Some(ema)) => (inst - ema).abs() * 0.5,
+            _ => 0.0,
+        }
+    }
+
+    /// Independent fail-closed health check for a secondary asset (Binance spot fresh + Polymarket L2 book fresh).
+    pub fn is_healthy(&self, now_ts: f64, timeout_ms: i64, max_lag_ms: i64) -> bool {
+        let quote_ok = |q_opt: &Option<CexQuote>| -> bool {
+            match q_opt {
+                Some(q) => {
+                    let age = ((now_ts - q.recv_ts) * 1000.0) as i64;
+                    let lag_ok = q
+                        .exchange_ts
+                        .map(|ex| ((q.recv_ts - ex).abs() * 1000.0) as i64 <= max_lag_ms * 4)
+                        .unwrap_or(true);
+                    age <= timeout_ms && lag_ok && q.mid.is_finite() && q.mid > 0.0
+                }
+                None => false,
+            }
+        };
+        let spot_ok = quote_ok(&self.binance) || quote_ok(&self.binance_usdc);
+        let book_ok = match &self.active_window {
+            Some(w) if w.last_book_ts > 0.0 => {
+                let age = ((now_ts - w.last_book_ts) * 1000.0) as i64;
+                age <= timeout_ms * 2
+            }
+            _ => false,
+        };
+        spot_ok && book_ok && self.last_spot_mid > 0.0
+    }
+
+    pub fn summary(&self, now_ts: f64, cfg: &AppConfig) -> ExtraAssetSummary {
+        let healthy = self.is_healthy(
+            now_ts,
+            cfg.feed_heartbeat_timeout_ms as i64,
+            cfg.feed_max_clock_lag_ms as i64,
+        );
+        ExtraAssetSummary {
+            asset: self.asset.clone(),
+            healthy,
+            spot_mid: self.last_spot_mid,
+            spot_spread: self.last_spot_spread,
+            sigma_ewma: self
+                .vol_tracker
+                .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor),
+            vol_quantile: self.vol_tracker.current_quantile(),
+            window_id: self.active_window.as_ref().map(|w| w.window_id.clone()),
+            strike_k: self.active_window.as_ref().and_then(|w| w.strike_k),
+            official_strike_locked: self
+                .active_window
+                .as_ref()
+                .map(|w| w.official_strike_k.is_some())
+                .unwrap_or(false),
+            time_remaining_s: self
+                .active_window
+                .as_ref()
+                .map(|w| (w.close_ts - now_ts).max(0.0))
+                .unwrap_or(0.0),
+            up_best_ask: self
+                .active_window
+                .as_ref()
+                .and_then(|w| w.up_asks.first())
+                .map(|l| l.price),
+            down_best_ask: self
+                .active_window
+                .as_ref()
+                .and_then(|w| w.down_asks.first())
+                .map(|l| l.price),
+            last_eval: self.last_eval.clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct CachedApiMetrics {
@@ -295,6 +664,10 @@ pub struct InnerState {
     pub pending_markouts: bool,
     pub metrics_cache: Option<CachedApiMetrics>,
     pub started_at_ts: f64,
+    /// Isolated per-asset state for simultaneous secondary 5m markets (e.g. "btc", "sol")
+    pub extra_assets: HashMap<String, ExtraAssetState>,
+    /// Committed/in-flight USD exposure per "{ledger_type}:{bucket_open_sec}" across all assets
+    pub bucket_exposure_usd: HashMap<String, f64>,
 }
 
 impl InnerState {
@@ -563,6 +936,7 @@ pub struct AppState {
     pub live_executor: Arc<crate::live_exec::LiveExecutor>,
     pub eval_notify: Arc<Notify>,
     pub window_notify: Arc<Notify>,
+    pub extra_window_notify: Arc<Notify>,
     pub notify_tx: mpsc::Sender<NotifyMessage>,
     pub notify_config_notify: Arc<Notify>,
 }
@@ -615,18 +989,28 @@ impl AppState {
             .unwrap_or(false);
 
         let mut filled_window_dir = HashMap::new();
+        let mut bucket_exposure_usd: HashMap<String, f64> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT ledger_type, window_id, direction FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c') AND (settled_ts IS NULL OR signal_ts >= ?1)",
+            "SELECT ledger_type, window_id, direction, COALESCE(notional_usd, 0.0), settled_ts FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c') AND (settled_ts IS NULL OR signal_ts >= ?1)",
         ) {
             if let Ok(rows) = stmt.query_map(rusqlite::params![now_ts - 3600.0], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
                 ))
             }) {
                 for row in rows.flatten() {
                     filled_window_dir.insert(format!("{}:{}", row.0, row.1), row.2);
+                    if row.4.is_none() && row.3.is_finite() && row.3 > 0.0 {
+                        if let Some(open_sec) = bucket_sec_from_window_id(&row.1) {
+                            *bucket_exposure_usd
+                                .entry(format!("{}:{}", row.0, open_sec))
+                                .or_insert(0.0) += row.3;
+                        }
+                    }
                 }
             }
         }
@@ -677,6 +1061,14 @@ impl AppState {
         }
         let vol_tracker = EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min);
 
+        let mut extra_assets = HashMap::new();
+        for asset_code in &cfg.extra_market_assets {
+            extra_assets.insert(
+                asset_code.clone(),
+                ExtraAssetState::new(asset_code.clone(), cfg.ewma_lambda, cfg.sigma_min),
+            );
+        }
+
         if let Some(ref arch) = archived_from {
             db::log_event(
                 &conn,
@@ -690,18 +1082,30 @@ impl AppState {
             );
         }
 
+        let extra_label = if cfg.extra_market_assets.is_empty() {
+            "none".to_string()
+        } else {
+            cfg.extra_market_assets
+                .iter()
+                .map(|a| a.to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+
         db::log_event(
             &conn,
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine {} (asset={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + vol={} + dist={}({}) + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, sp<={:.2}, confirm={:.1}s, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
+                "Shadow engine {} (asset={}, extra={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + vol={} + smin={:.2}bp + dist={}({}) + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, sp<={:.2}, confirm={:.1}s, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}% (5m_bkt<={:.2}%), maker=[{:.2},{:.2}]<={:.0}s",
                 STRATEGY_VERSION,
                 cfg.asset_upper(),
+                extra_label,
                 cfg.taker_fee_rate * 100.0,
                 cfg.ledger_epoch,
                 CHAINLINK_TWAP_LAG_SECS,
                 cfg.vol_model,
+                cfg.sigma_min * 10_000.0,
                 cfg.pricing_dist,
                 cfg.student_t_scale_mode,
                 cfg.sign_latency_min_ms,
@@ -727,6 +1131,7 @@ impl AppState {
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
+                cfg.max_bucket_exposure_pct * 100.0,
                 cfg.maker_price_min,
                 cfg.maker_price_max,
                 cfg.maker_max_secs,
@@ -745,6 +1150,7 @@ impl AppState {
                 live_executor,
                 eval_notify: Arc::new(Notify::new()),
                 window_notify: Arc::new(Notify::new()),
+                extra_window_notify: Arc::new(Notify::new()),
                 notify_tx,
                 notify_config_notify: Arc::new(Notify::new()),
                 inner: Arc::new(Mutex::new(InnerState {
@@ -793,6 +1199,8 @@ impl AppState {
                     pending_markouts,
                     metrics_cache: None,
                     started_at_ts: now_ts,
+                    extra_assets,
+                    bucket_exposure_usd,
                 })),
             },
             notify_rx,
@@ -980,6 +1388,8 @@ mod tests {
             pending_markouts: false,
             metrics_cache: None,
             started_at_ts: 0.0,
+            extra_assets: HashMap::new(),
+            bucket_exposure_usd: HashMap::new(),
         };
 
         // Populate [1000 - 64 ..= 1000 - 5] with 50000.0 (verified +5s Chainlink lag) and
