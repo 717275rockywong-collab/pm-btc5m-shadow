@@ -243,10 +243,10 @@ impl AppConfig {
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
-            // 1.0% net EV floor (+ 0.4c est_slippage_base = 1.4% above ask+fee)
-            base_edge: env_parse("BASE_EDGE", 0.010),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.010),
-            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.010),
+            // 0.8% net EV floor (+ 0.4c est_slippage_base = 1.2% above ask+fee; z=+3.13, p=0.0003 across 2,301w + 3/3 OOS)
+            base_edge: env_parse("BASE_EDGE", 0.008),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.008),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.008),
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
             // Raw verified model probability vs ask (alpha=1.0; shrinkage pulls $0.93/$0.99 down and kills lock-in edge)
             market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 1.0),
@@ -255,9 +255,9 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "logit" || s == "linear")
                 .unwrap_or_else(|| "logit".to_string()),
-            // Fail-closed extreme divergence cap (20%) + <=3c spread (live $0.90-$0.98 p50=3c) + 2s persistence + extreme ask-wall OBI gate
+            // Hold-to-settlement [$0.90,$0.98] never pays exit spread -> allow <=6c entry spread (+ 2s persistence + extreme ask-wall OBI gate)
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.20),
-            max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.03),
+            max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.06),
             entry_confirm_secs: env_parse("ENTRY_CONFIRM_SECS", 2.0),
             entry_min_obi: env_parse("ENTRY_MIN_OBI", -0.75),
             entry_obi_min_depth: env_parse("ENTRY_OBI_MIN_DEPTH", 10.0),
@@ -425,8 +425,8 @@ impl AppConfig {
         {
             bail!("ORACLE_NOISE_BPS_UNANCHORED must be in [ORACLE_NOISE_BPS, 20.0]");
         }
-        if !(0.010..=0.06).contains(&self.base_edge) {
-            bail!("BASE_EDGE must be in [0.010, 0.06]");
+        if !(0.005..=0.06).contains(&self.base_edge) {
+            bail!("BASE_EDGE must be in [0.005, 0.06]");
         }
         if !(self.base_edge..=0.12).contains(&self.pre_twap_min_edge) {
             bail!("PRE_TWAP_MIN_EDGE must be in [BASE_EDGE, 0.12]");

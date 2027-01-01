@@ -2552,8 +2552,8 @@ mod tests {
         assert!(rows[0].4.unwrap() <= 2.05);
         assert!(rows[1].4.unwrap() <= 2.05);
 
-        // Moderately wide spread (4c > max_entry_spread=3c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
-        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.89, size: 100.0 }];
+        // Moderately wide spread (8c > max_entry_spread=6c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
+        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.85, size: 100.0 }];
         let sig_entry_wide = make_sig("c-entry-wide", "plan_c");
         execute_virtual_fill_locked(&mut inner, &cfg, &sig_entry_wide, fill_ts + 2.0);
         let (status_ew, reason_ew): (String, Option<String>) = inner
@@ -2618,10 +2618,10 @@ mod tests {
         assert!((cfg.price_max - 0.98).abs() < 1e-9);
         assert!((cfg.high_price_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.market_prior_alpha - 1.0).abs() < 1e-9);
-        assert!((cfg.base_edge - 0.010).abs() < 1e-9);
-        assert!((cfg.pre_twap_min_edge - 0.010).abs() < 1e-9);
-        assert!((cfg.value_min_edge - 0.010).abs() < 1e-9);
-        assert!((cfg.max_entry_spread - 0.03).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.008).abs() < 1e-9);
+        assert!((cfg.pre_twap_min_edge - 0.008).abs() < 1e-9);
+        assert!((cfg.value_min_edge - 0.008).abs() < 1e-9);
+        assert!((cfg.max_entry_spread - 0.06).abs() < 1e-9);
         assert!((cfg.entry_confirm_secs - 2.0).abs() < 1e-9);
         assert!((cfg.entry_min_obi - (-0.75)).abs() < 1e-9);
         assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
