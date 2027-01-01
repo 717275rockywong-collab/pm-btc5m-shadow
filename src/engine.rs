@@ -4,7 +4,7 @@ use crate::defense::{classify_attribution_vol, classify_bucket, BucketState};
 use crate::notifier::{NotifyMessage, NotifyPriority};
 use crate::pricing::{
     apply_market_prior_shrinkage_mode, dynamic_taker_fee_with_rate, kelly_stake_usd,
-    maker_rebate_per_share_with_rate, net_ev, twap60_fair_prob_scaled,
+    maker_rebate_per_share_with_rate, net_ev, twap60_fair_prob_mode,
 };
 use crate::simulator::{
     sample_execution_latency, walk_asks_for_fill_guarded_with_fee, BookLevel,
@@ -295,7 +295,7 @@ fn execute_virtual_fill_locked(
             .pricing_sigma_for_mode(&cfg.vol_model, cfg.har_rv_floor);
         let tw_now = inner.twap_so_far(close_ts.round() as i64, fill_ts.floor() as i64);
         let drift = inner.basis_drift_usd();
-        let (_, _, _, p_up_now) = twap60_fair_prob_scaled(
+        let (_, _, _, p_up_now) = twap60_fair_prob_mode(
             spot_at_fill,
             sig.strike_k,
             tw_now,
@@ -306,6 +306,7 @@ fn execute_virtual_fill_locked(
             drift,
             cfg.student_t_df,
             cfg.student_t_scale(),
+            &cfg.pricing_dist,
         );
         let p_raw = if sig.direction == "UP" {
             p_up_now
@@ -1592,11 +1593,35 @@ fn step_maker_shadow_locked(
     }
 }
 
+/// Updates the per-`window:dir` edge persistence timer.
+/// Resets the timer if the previous qualifying tick is older than `max_gap_secs` (stale feed gap).
+/// Returns elapsed consecutive seconds that the edge has remained continuously valid.
+pub fn update_edge_confirm_tracker(
+    tracker: &mut HashMap<String, (f64, f64, f64)>,
+    key: &str,
+    ts: f64,
+    close_ts: f64,
+    max_gap_secs: f64,
+) -> f64 {
+    match tracker.get_mut(key) {
+        Some((first_ts, last_ts, win_close)) if (ts - *last_ts) <= max_gap_secs && ts >= *first_ts => {
+            *last_ts = ts;
+            *win_close = close_ts;
+            (ts - *first_ts).max(0.0)
+        }
+        _ => {
+            tracker.insert(key.to_string(), (ts, ts, close_ts));
+            0.0
+        }
+    }
+}
+
 /// Evaluates Late-Window TWAP60 structural pricing signals and records live EvalTelemetry.
 fn evaluate_once(
     state: &AppState,
     last_attempt_ts: &mut HashMap<String, (f64, f64)>,
     blocked_window_keys: &mut HashMap<String, f64>,
+    edge_confirm_ts: &mut HashMap<String, (f64, f64, f64)>,
 ) {
     let ts = now_sec();
     let health = state.feed_health();
@@ -1694,9 +1719,9 @@ fn evaluate_once(
             None
         };
 
-        // Exact same-coordinate Student-t TWAP60 fair probability aligned to +5s Chainlink lag
+        // Exact same-coordinate TWAP60 fair probability aligned to +5s Chainlink lag (Normal or Student-t)
         let eff_time_remaining_s = (time_remaining_s - CHAINLINK_TWAP_LAG_SECS as f64).max(0.5);
-        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_scaled(
+        let (mu_twap, t_eff_s, d2, p_fair_up) = twap60_fair_prob_mode(
             spot_mid,
             strike_k,
             tw_so_far_raw,
@@ -1707,6 +1732,7 @@ fn evaluate_once(
             basis_drift,
             cfg.student_t_df,
             cfg.student_t_scale(),
+            &cfg.pricing_dist,
         );
         let p_fair_down = 1.0 - p_fair_up;
 
@@ -1810,6 +1836,11 @@ fn evaluate_once(
         };
         step_maker_shadow_locked(&mut inner, cfg, &maker_ctx, last_attempt_ts);
 
+        if !in_window || !gates_ok {
+            edge_confirm_ts.remove(&format!("{}:UP", win.window_id));
+            edge_confirm_ts.remove(&format!("{}:DOWN", win.window_id));
+        }
+
         if in_window && gates_ok {
             let (_, _, bucket_id) = classify_bucket(vol_q, time_remaining_s);
             if let Some(bucket) = inner.bandit.buckets.get(&bucket_id).cloned() {
@@ -1822,10 +1853,13 @@ fn evaluate_once(
                 let mut any_triggered = false;
 
                 for (dir, p_fair, p_cal, p_true, maybe_ask, maybe_mid, maybe_sp) in candidates {
+                    let confirm_key = format!("{}:{}", win.window_id, dir);
                     let Some(best_ask) = maybe_ask else {
+                        edge_confirm_ts.remove(&confirm_key);
                         continue;
                     };
                     if best_ask < cfg.price_min || best_ask > cfg.price_max {
+                        edge_confirm_ts.remove(&confirm_key);
                         continue;
                     }
                     any_in_band = true;
@@ -1833,6 +1867,7 @@ fn evaluate_once(
                     // Anti-falling-knife #1: do not buy a contract whose best ask just plunged in the last 2s
                     let drop_2s = win.recent_ask_drop(dir, ts, 2.0, best_ask);
                     if drop_2s > cfg.max_ask_drop_2s {
+                        edge_confirm_ts.remove(&confirm_key);
                         status_reason = format!(
                             "{}_ASK_CRASHING_2S (-{:.2} > -{:.2})",
                             dir, drop_2s, cfg.max_ask_drop_2s
@@ -1847,6 +1882,7 @@ fn evaluate_once(
                     if let Some((win_lbl, mv, lim)) =
                         cex_reversal_breach(adv_5s, adv_15s, spot_mid, sigma)
                     {
+                        edge_confirm_ts.remove(&confirm_key);
                         status_reason = format!(
                             "{}_CEX_REVERSAL_{}_SKIP (-${:.2} > ${:.2})",
                             dir, win_lbl, mv, lim
@@ -1859,6 +1895,7 @@ fn evaluate_once(
                     if cfg.perp_guard_enabled {
                         let (a_adv, b_adv) = inner.perp_adverse_move_bps(dir, ts, 1.5);
                         if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
+                            edge_confirm_ts.remove(&confirm_key);
                             status_reason = format!(
                                 "{}_PERP_ADVERSE_SKIP (a={:.2}bps b={:.2}bps)",
                                 dir, a_adv, b_adv
@@ -1870,16 +1907,18 @@ fn evaluate_once(
                     // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books so
                     // market-prior shrinkage and divergence guards are never bypassed (fixes 1798346700).
                     if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
+                        edge_confirm_ts.remove(&confirm_key);
                         status_reason = format!(
                             "{}_WIDE_OR_ONE_SIDED_BOOK (sp={:?})",
                             dir, maybe_sp
                         );
                         continue;
                     }
-                    // Tight Taker entry spread gate: never cross wide spreads (> max_entry_spread, default 2c)
-                    // that immediately consume the +1.5–2.5c structural vol-mean-reversion edge.
+                    // Tight Taker entry spread gate: never cross wide spreads (> max_entry_spread, v12 default 3c)
+                    // that consume the structural late TWAP60 lock-in edge.
                     if let Some(sp) = maybe_sp {
                         if sp > cfg.max_entry_spread + 1e-6 {
+                            edge_confirm_ts.remove(&confirm_key);
                             status_reason = format!(
                                 "{}_ENTRY_SPREAD_WIDE ({:.3} > {:.3})",
                                 dir, sp, cfg.max_entry_spread
@@ -1899,6 +1938,7 @@ fn evaluate_once(
                             top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
                         {
                             if obi < cfg.entry_min_obi {
+                                edge_confirm_ts.remove(&confirm_key);
                                 status_reason = format!(
                                     "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
                                     dir, obi, cfg.entry_min_obi
@@ -1909,6 +1949,7 @@ fn evaluate_once(
                     }
                     if let Some(mid) = maybe_mid {
                         if (p_cal - mid).abs() > cfg.max_model_market_divergence {
+                            edge_confirm_ts.remove(&confirm_key);
                             status_reason = format!(
                                 "{}_DIVERGENCE_{:.0}PCT_SKIP",
                                 dir,
@@ -1920,6 +1961,7 @@ fn evaluate_once(
 
                     // First-principles negative-skew guard: no >=$0.82 entries before T <= high_price_max_secs
                     if best_ask >= 0.82 && time_remaining_s > cfg.high_price_max_secs {
+                        edge_confirm_ts.remove(&confirm_key);
                         status_reason = format!(
                             "{}_HIGH_PX_{:.2}_WAIT_T<={:.0}S",
                             dir, best_ask, cfg.high_price_max_secs
@@ -1933,12 +1975,34 @@ fn evaluate_once(
                     let fee = dynamic_taker_fee_with_rate(best_ask, win_fee_rate);
                     let ev = net_ev(p_true, best_ask, fee, cfg.est_slippage_base);
                     if ev <= band_base_edge {
+                        edge_confirm_ts.remove(&confirm_key);
                         status_reason = format!(
                             "{}_ASK_{:.2}_EV_{:+.3}_BELOW_EDGE_{:.3}",
                             dir, best_ask, ev, band_base_edge
                         );
                         continue;
                     }
+
+                    // v12.0 persistence gate: eliminate transient 1-tick stale-quote / spot-glitch mirages
+                    // (across 2,301 real windows, confirm=2s turned 149/156 +0.58% into 57/57 +5.92% on rv_60m
+                    // and 141/143 +4.19% on short_term even with 1s-stale spot).
+                    if cfg.entry_confirm_secs > 0.0 {
+                        let held_s = update_edge_confirm_tracker(
+                            edge_confirm_ts,
+                            &confirm_key,
+                            ts,
+                            win.close_ts,
+                            2.5,
+                        );
+                        if held_s < cfg.entry_confirm_secs {
+                            status_reason = format!(
+                                "{}_CONFIRMING_EDGE ({:.1}/{:.1}s, ask={:.2}, ev={:+.3})",
+                                dir, held_s, cfg.entry_confirm_secs, best_ask, ev
+                            );
+                            continue;
+                        }
+                    }
+
                     any_triggered = true;
                     status_reason = format!("SIGNAL_{}_ASK_{:.2}_EV_{:+.3}", dir, best_ask, ev);
 
@@ -2219,24 +2283,29 @@ fn evaluate_once(
 
 pub async fn run_shadow_orchestrator(state: AppState) {
     info!(
-        "Shadow orchestrator {} (asset={} fee={:.2}% epoch={}, vol={} prior={}:{:.2} edge={:.3} sp<={:.2} div<={:.2} perp_guard={}, maker_enabled={} Window {:.0}–{:.0}s) started",
+        "Shadow orchestrator {} (asset={} fee={:.2}% epoch={}, vol={} dist={} prior={}:{:.2} edge={:.3} sp<={:.2} confirm={:.1}s div<={:.2} perp_guard={}, maker_enabled={} Window {:.0}–{:.0}s Price [{:.2},{:.2}]) started",
         crate::state::STRATEGY_VERSION,
         state.cfg.asset_upper(),
         state.cfg.taker_fee_rate * 100.0,
         state.cfg.ledger_epoch,
         state.cfg.vol_model,
+        state.cfg.pricing_dist,
         state.cfg.market_prior_mode,
         state.cfg.market_prior_alpha,
         state.cfg.base_edge,
         state.cfg.max_entry_spread,
+        state.cfg.entry_confirm_secs,
         state.cfg.max_model_market_divergence,
         state.cfg.perp_guard_enabled,
         state.cfg.maker_enabled,
         state.cfg.window_min_secs,
-        state.cfg.window_max_secs
+        state.cfg.window_max_secs,
+        state.cfg.price_min,
+        state.cfg.price_max
     );
     let mut last_attempt_ts: HashMap<String, (f64, f64)> = HashMap::new();
     let mut blocked_window_keys: HashMap<String, f64> = HashMap::new();
+    let mut edge_confirm_ts: HashMap<String, (f64, f64, f64)> = HashMap::new();
     let mut last_eval_inst = std::time::Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
@@ -2257,7 +2326,12 @@ pub async fn run_shadow_orchestrator(state: AppState) {
         }
 
         let eval_start = std::time::Instant::now();
-        evaluate_once(&state, &mut last_attempt_ts, &mut blocked_window_keys);
+        evaluate_once(
+            &state,
+            &mut last_attempt_ts,
+            &mut blocked_window_keys,
+            &mut edge_confirm_ts,
+        );
         let eval_us = eval_start.elapsed().as_micros() as u64;
         last_eval_inst = std::time::Instant::now();
         {
@@ -2275,6 +2349,7 @@ pub async fn run_shadow_orchestrator(state: AppState) {
             if maint_count.is_multiple_of(60) {
                 last_attempt_ts.retain(|_, &mut (_, close_ts)| close_ts + 60.0 >= ts);
                 blocked_window_keys.retain(|_, &mut close_ts| close_ts + 60.0 >= ts);
+                edge_confirm_ts.retain(|_, &mut (_, _, close_ts)| close_ts + 60.0 >= ts);
                 let active_win_id = {
                     let mut inner = state.inner.lock().unwrap();
                     let cur = inner.active_window.as_ref().map(|w| w.window_id.clone());
@@ -2307,7 +2382,14 @@ mod tests {
 
     #[test]
     fn risk_parity_cap_tightens_high_price_skew() {
-        let cfg = AppConfig::from_env().unwrap();
+        let mut cfg = AppConfig::from_env().unwrap();
+        // v12.0 defaults enforce a uniform tight 1.0% ($2 max on $200) cap across all bands
+        assert!((risk_parity_cap(0.60, &cfg) - 0.010).abs() < 1e-12);
+        assert!((risk_parity_cap(0.75, &cfg) - 0.010).abs() < 1e-12);
+        assert!((risk_parity_cap(0.93, &cfg) - 0.010).abs() < 1e-12);
+
+        // When configured with tiered caps, >= $0.80 enforces the tighter high-price cap
+        cfg.max_high_price_exposure_pct = 0.006;
         let cap_val = risk_parity_cap(0.60, &cfg);
         let cap_core = risk_parity_cap(0.75, &cfg);
         let cap_hi = risk_parity_cap(0.85, &cfg);
@@ -2358,8 +2440,8 @@ mod tests {
                 strike_k_is_exact: true,
                 official_strike_k: Some(50000.0),
                 chainlink_basis_offset: Some(0.0),
-                up_bids: vec![BookLevel { price: 0.74, size: 100.0 }],
-                up_asks: vec![BookLevel { price: 0.75, size: 100.0 }],
+                up_bids: vec![BookLevel { price: 0.92, size: 100.0 }],
+                up_asks: vec![BookLevel { price: 0.93, size: 100.0 }],
                 ..Default::default()
             }),
             vol_tracker: EwmaVolTracker::new(cfg.ewma_lambda, cfg.sigma_min),
@@ -2372,7 +2454,7 @@ mod tests {
             ),
             db: conn,
             last_feed_healthy: true,
-            last_spot_mid: 50018.0,
+            last_spot_mid: 50030.0,
             last_spot_spread: 0.1,
             ema_basis_bn_cb: Some(40.0),
             last_inst_basis: Some(40.0),
@@ -2414,26 +2496,26 @@ mod tests {
             ledger_type: ledger,
             window_id: "eth-updown-5m-test".to_string(),
             direction: "UP",
-            bucket_id: "MID_MIDLATE".to_string(),
+            bucket_id: "MID_LATE".to_string(),
             bucket_state_at_sig: "ALLOW".to_string(),
             signal_ts: 1240.0,
             time_remaining_s: 60.0,
-            spot_s_at_sig: 50018.0,
+            spot_s_at_sig: 50030.0,
             cex_spread_at_sig: 0.1,
             strike_k: 50000.0,
             sigma_ewma: 0.00006,
             vol_quantile: 0.5,
-            d2: 1.0,
-            p_fair: 0.86,
-            p_true: 0.81,
-            best_ask_at_sig: 0.75,
+            d2: 2.5,
+            p_fair: 0.994,
+            p_true: 0.994,
+            best_ask_at_sig: 0.93,
             taker_fee_rate: 0.01,
             est_slippage: 0.004,
-            min_edge_used: 0.03,
-            ev_at_sig: 0.047,
+            min_edge_used: 0.010,
+            ev_at_sig: 0.059,
             kelly_fraction: 0.01,
             w_k_at_sig: 1.0,
-            target_notional_usd: 2.0,
+            target_notional_usd: 2.5,
             latency_ms: 190,
             latency_breakdown: ExecutionLatencyBreakdown {
                 action: OrderAction::NewOrder,
@@ -2467,12 +2549,12 @@ mod tests {
         assert_eq!(rows[1].1, "FILLED");
         assert_eq!(rows[0].2, rows[1].2);
         assert_eq!(rows[0].3, rows[1].3);
-        // Post-latency risk_parity_cap re-clamps target $2.00 down to bankroll * max_exposure_pct ($1.60 + tiny 1% fee)
-        assert!(rows[0].4.unwrap() <= 1.65);
-        assert!(rows[1].4.unwrap() <= 1.65);
+        // Post-latency risk_parity_cap re-clamps target $2.50 down to bankroll * max_exposure_pct ($2.00 + tiny fee)
+        assert!(rows[0].4.unwrap() <= 2.05);
+        assert!(rows[1].4.unwrap() <= 2.05);
 
-        // Moderately wide spread (4c > max_entry_spread=2c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
-        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.71, size: 100.0 }];
+        // Moderately wide spread (4c > max_entry_spread=3c, <= 12c healthy book) rejects fill as WIDE_ENTRY_SPREAD
+        inner.active_window.as_mut().unwrap().up_bids = vec![BookLevel { price: 0.89, size: 100.0 }];
         let sig_entry_wide = make_sig("c-entry-wide", "plan_c");
         execute_virtual_fill_locked(&mut inner, &cfg, &sig_entry_wide, fill_ts + 2.0);
         let (status_ew, reason_ew): (String, Option<String>) = inner
@@ -2521,27 +2603,32 @@ mod tests {
     }
 
     #[test]
-    fn v9_eth5m_defaults_and_tiered_edge_behavior() {
+    fn v12_twap_lock_defaults_and_tiered_edge_behavior() {
         let mut cfg = AppConfig::from_env().unwrap();
         assert_eq!(cfg.market_asset, "eth");
         assert!((cfg.taker_fee_rate - 0.01).abs() < 1e-12);
         assert_eq!(cfg.slug_prefix(), "eth-updown-5m");
         assert_eq!(cfg.coinbase_product(), "ETH-USD");
         assert_eq!(cfg.student_t_scale_mode, "iqr");
-        assert_eq!(cfg.vol_model, "har_unbiased");
+        assert_eq!(cfg.pricing_dist, "normal");
+        assert_eq!(cfg.vol_model, "rv_60m");
         assert_eq!(cfg.market_prior_mode, "logit");
         assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
-        assert!((cfg.window_max_secs - 220.0).abs() < 1e-9);
-        assert!((cfg.price_min - 0.28).abs() < 1e-9);
-        assert!((cfg.price_max - 0.80).abs() < 1e-9);
-        assert!((cfg.market_prior_alpha - 0.22).abs() < 1e-9);
-        assert!((cfg.base_edge - 0.015).abs() < 1e-9);
-        assert!((cfg.pre_twap_min_edge - 0.015).abs() < 1e-9);
-        assert!((cfg.value_min_edge - 0.015).abs() < 1e-9);
-        assert!((cfg.max_entry_spread - 0.02).abs() < 1e-9);
+        assert!((cfg.window_max_secs - 120.0).abs() < 1e-9);
+        assert!((cfg.price_min - 0.90).abs() < 1e-9);
+        assert!((cfg.price_max - 0.98).abs() < 1e-9);
+        assert!((cfg.high_price_max_secs - 120.0).abs() < 1e-9);
+        assert!((cfg.market_prior_alpha - 1.0).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.010).abs() < 1e-9);
+        assert!((cfg.pre_twap_min_edge - 0.010).abs() < 1e-9);
+        assert!((cfg.value_min_edge - 0.010).abs() < 1e-9);
+        assert!((cfg.max_entry_spread - 0.03).abs() < 1e-9);
+        assert!((cfg.entry_confirm_secs - 2.0).abs() < 1e-9);
         assert!((cfg.entry_min_obi - (-0.40)).abs() < 1e-9);
         assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
+        assert!((cfg.max_exposure_pct - 0.010).abs() < 1e-9);
+        assert!((cfg.max_high_price_exposure_pct - 0.010).abs() < 1e-9);
         assert!(!cfg.watchdog_enabled, "WATCHDOG_ENABLED must default to false");
         assert_eq!(cfg.watchdog_max_consec_losses, 6);
 
@@ -2552,6 +2639,17 @@ mod tests {
         let e_pre = effective_min_edge_for_signal(0.70, 70.0, &cfg);
         assert!((e_twap - 0.025).abs() < 1e-12);
         assert!((e_pre - 0.050).abs() < 1e-12);
+    }
+
+    #[test]
+    fn edge_confirm_tracker_enforces_persistence_and_gap_reset() {
+        let mut tracker = HashMap::new();
+        let k = "win-1:UP";
+        assert!((update_edge_confirm_tracker(&mut tracker, k, 100.0, 200.0, 2.5) - 0.0).abs() < 1e-9);
+        assert!((update_edge_confirm_tracker(&mut tracker, k, 101.2, 200.0, 2.5) - 1.2).abs() < 1e-9);
+        assert!((update_edge_confirm_tracker(&mut tracker, k, 102.1, 200.0, 2.5) - 2.1).abs() < 1e-9);
+        // Feed gap > 2.5s resets timer
+        assert!((update_edge_confirm_tracker(&mut tracker, k, 105.0, 200.0, 2.5) - 0.0).abs() < 1e-9);
     }
 
     #[test]

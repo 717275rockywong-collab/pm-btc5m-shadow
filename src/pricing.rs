@@ -357,6 +357,24 @@ impl EwmaVolTracker {
         eff_var.max(floor_var).sqrt()
     }
 
+    /// Pure 60-minute realized variance sigma with breakout-gated fast vol defense.
+    /// Matches the TWAP60 horizon across ETH/SOL/BTC (57/57 = 100.0%, p=0.0391 at T=[26,120]s,
+    /// [$0.90, $0.98], confirm=2s, edge>=1.0% + 0.4c slip), avoiding calm-10m-pocket overconfidence.
+    /// Falls back to `har_unbiased_sigma()` until at least 10 1m bars exist.
+    pub fn rv_60m_sigma(&self) -> f64 {
+        let floor_var = self.sigma_min * self.sigma_min;
+        let Some(v60m) = self.baseline_60m_var() else {
+            return self.har_unbiased_sigma();
+        };
+        let mh_var = self.realized_10m_multi_horizon_var();
+        let eff_var = if self.fast_ewma_var > 2.25 * mh_var.max(floor_var) {
+            v60m.max(0.50 * v60m + 0.50 * self.fast_ewma_var)
+        } else {
+            v60m
+        };
+        eff_var.max(floor_var).sqrt()
+    }
+
     /// Sigma used by the pricing engine (legacy boolean selector preserved for backwards compatibility).
     pub fn pricing_sigma(&self, har_floor: bool) -> f64 {
         if har_floor {
@@ -366,13 +384,15 @@ impl EwmaVolTracker {
         }
     }
 
-    /// Mode-aware sigma selector (`"har_unbiased"` v11 default, `"short_term"` v9/v10, `"har_floor"` v8).
+    /// Mode-aware sigma selector (`"rv_60m"` v12 default, `"har_unbiased"` v11, `"short_term"` v9/v10, `"har_floor"` v8).
     /// Setting legacy `har_floor = true` still overrides to `current_sigma()` for backwards compatibility.
     pub fn pricing_sigma_for_mode(&self, vol_model: &str, har_floor: bool) -> f64 {
         if har_floor || vol_model.eq_ignore_ascii_case("har_floor") {
             self.current_sigma()
         } else if vol_model.eq_ignore_ascii_case("short_term") {
             self.short_term_sigma()
+        } else if vol_model.eq_ignore_ascii_case("rv_60m") {
+            self.rv_60m_sigma()
         } else {
             self.har_unbiased_sigma()
         }
@@ -502,6 +522,67 @@ pub fn twap60_fair_prob_scaled(
     df: f64,
     t_scale: f64,
 ) -> (f64, f64, f64, f64) {
+    twap60_fair_prob_scaled_inner(
+        spot,
+        strike_k,
+        twap_so_far,
+        sigma_per_sqrt_sec,
+        time_remaining_s,
+        oracle_noise_usd,
+        oracle_noise_bps,
+        basis_drift_usd,
+        df,
+        t_scale,
+        "student_t",
+    )
+}
+
+/// TWAP60 Asian-option pricing core with an explicit distribution mode (`"normal"` v12 default,
+/// or `"student_t"` with `t_scale` scaling).
+/// Returns (mu_twap, t_eff_s, d2, p_fair_up).
+#[allow(clippy::too_many_arguments)]
+pub fn twap60_fair_prob_mode(
+    spot: f64,
+    strike_k: f64,
+    twap_so_far: Option<f64>,
+    sigma_per_sqrt_sec: f64,
+    time_remaining_s: f64,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    basis_drift_usd: f64,
+    df: f64,
+    t_scale: f64,
+    pricing_dist: &str,
+) -> (f64, f64, f64, f64) {
+    twap60_fair_prob_scaled_inner(
+        spot,
+        strike_k,
+        twap_so_far,
+        sigma_per_sqrt_sec,
+        time_remaining_s,
+        oracle_noise_usd,
+        oracle_noise_bps,
+        basis_drift_usd,
+        df,
+        t_scale,
+        pricing_dist,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn twap60_fair_prob_scaled_inner(
+    spot: f64,
+    strike_k: f64,
+    twap_so_far: Option<f64>,
+    sigma_per_sqrt_sec: f64,
+    time_remaining_s: f64,
+    oracle_noise_usd: f64,
+    oracle_noise_bps: f64,
+    basis_drift_usd: f64,
+    df: f64,
+    t_scale: f64,
+    pricing_dist: &str,
+) -> (f64, f64, f64, f64) {
     const W: f64 = 60.0;
     if !spot.is_finite() || !strike_k.is_finite() || spot <= 0.0 || strike_k <= 0.0 {
         return (strike_k.max(0.0), 0.0, 0.0, 0.5);
@@ -543,8 +624,12 @@ pub fn twap60_fair_prob_scaled(
         return (mu_twap, t_eff, 0.0, 0.5);
     }
 
-    let scale = if t_scale.is_finite() && t_scale > 0.0 { t_scale } else { 1.0 };
-    let p_up = student_t_cdf(d2 * scale, df);
+    let p_up = if pricing_dist.eq_ignore_ascii_case("normal") {
+        normal_cdf(d2)
+    } else {
+        let scale = if t_scale.is_finite() && t_scale > 0.0 { t_scale } else { 1.0 };
+        student_t_cdf(d2 * scale, df)
+    };
     if !p_up.is_finite() {
         return (mu_twap, t_eff, d2, 0.5);
     }
@@ -712,6 +797,28 @@ pub fn kelly_stake_usd(
     let scaled_f = (f_star * kelly_multiplier * w_k_throttle_factor).clamp(0.0, max_exposure_pct);
     let notional = (bankroll * scaled_f).max(0.0);
     (scaled_f, notional)
+}
+
+/// Standard normal CDF Phi(x) via Abramowitz-Stegun 7.1.26 erf approximation (max err <= 1.5e-7).
+pub fn normal_cdf(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() { 1.0 } else { 0.0 };
+    }
+    if x >= 8.0 {
+        return 1.0;
+    }
+    if x <= -8.0 {
+        return 0.0;
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let z = x.abs() * std::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+            + 0.254829592)
+            * t
+            * (-z * z).exp();
+    (0.5 * (1.0 + sign * y)).clamp(0.0, 1.0)
 }
 
 /// Student-t CDF F_{t, nu}(x) computed via regularized incomplete beta function.
@@ -1185,5 +1292,37 @@ mod tests {
         // Mode dispatcher routes linear vs logit cleanly
         assert!((apply_market_prior_shrinkage_mode(0.40, Some(0.25), Some(0.01), 0.22, "linear") - p_lin).abs() < 1e-12);
         assert!((apply_market_prior_shrinkage_mode(0.40, Some(0.25), Some(0.01), 0.22, "logit") - p_up).abs() < 1e-12);
+    }
+
+    #[test]
+    fn normal_cdf_accuracy_and_rv_60m_mode_selector() {
+        assert!((normal_cdf(0.0) - 0.5).abs() < 1e-6);
+        assert!((normal_cdf(1.6448536) - 0.95).abs() < 1e-5);
+        assert!((normal_cdf(-1.959964) - 0.025).abs() < 1e-5);
+        assert!((normal_cdf(1.5) + normal_cdf(-1.5) - 1.0).abs() < 1e-7);
+
+        let mut vt = EwmaVolTracker::new(0.96, 0.000050);
+        let mut closes = Vec::with_capacity(241);
+        let mut px = 1650.0;
+        closes.push(px);
+        for m in 1..=240 {
+            let step = if m <= 230 { 1.20 } else { 0.05 };
+            px += if m % 2 == 0 { step } else { -step };
+            closes.push(px);
+        }
+        vt.seed_from_1m_closes(&closes);
+        let rv60 = vt.rv_60m_sigma();
+        assert!(rv60 > vt.short_term_sigma() * 1.2);
+        assert!((vt.pricing_sigma_for_mode("rv_60m", false) - rv60).abs() < 1e-15);
+
+        let (_, _, d2_n, p_n) = twap60_fair_prob_mode(
+            1652.0, 1650.0, Some(1651.5), 0.00008, 45.0, 0.04, 0.35, 0.0, 5.0, 1.077388, "normal",
+        );
+        let (_, _, d2_t, p_t) = twap60_fair_prob_mode(
+            1652.0, 1650.0, Some(1651.5), 0.00008, 45.0, 0.04, 0.35, 0.0, 5.0, 1.077388, "student_t",
+        );
+        assert!((d2_n - d2_t).abs() < 1e-12);
+        assert!((p_n - normal_cdf(d2_n)).abs() < 1e-12);
+        assert!(p_n > p_t, "normal CDF ({p_n:.5}) should exceed fat-tailed Student-t ({p_t:.5}) deep in-the-money");
     }
 }

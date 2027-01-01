@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v11.1-winrate-obi";
+pub const STRATEGY_VERSION: &str = "plan-c-v12.0-twap-lock";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -695,12 +695,14 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine {} (asset={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + unbiased 15s/60s vol + {} Student-t + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
+                "Shadow engine {} (asset={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + vol={} + dist={}({}) + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, sp<={:.2}, confirm={:.1}s, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}%, maker=[{:.2},{:.2}]<={:.0}s",
                 STRATEGY_VERSION,
                 cfg.asset_upper(),
                 cfg.taker_fee_rate * 100.0,
                 cfg.ledger_epoch,
                 CHAINLINK_TWAP_LAG_SECS,
+                cfg.vol_model,
+                cfg.pricing_dist,
                 cfg.student_t_scale_mode,
                 cfg.sign_latency_min_ms,
                 cfg.sign_latency_max_ms,
@@ -719,6 +721,8 @@ impl AppState {
                 cfg.base_edge,
                 cfg.pre_twap_min_edge,
                 cfg.market_prior_alpha,
+                cfg.max_entry_spread,
+                cfg.entry_confirm_secs,
                 cfg.max_adverse_fill_slippage,
                 cfg.max_exposure_pct * 100.0,
                 cfg.max_value_exposure_pct * 100.0,
