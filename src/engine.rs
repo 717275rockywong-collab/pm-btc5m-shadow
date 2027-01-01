@@ -1890,20 +1890,6 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // Anti-falling-knife #1c: block entries when leading Binance Futures Perp (ETH/BTC)
-                    // already broke against dir over the trailing 1.5s while Spot sat frozen.
-                    if cfg.perp_guard_enabled {
-                        let (a_adv, b_adv) = inner.perp_adverse_move_bps(dir, ts, 1.5);
-                        if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
-                            edge_confirm_ts.remove(&confirm_key);
-                            status_reason = format!(
-                                "{}_PERP_ADVERSE_SKIP (a={:.2}bps b={:.2}bps)",
-                                dir, a_adv, b_adv
-                            );
-                            continue;
-                        }
-                    }
-
                     // Anti-falling-knife #2: fail-closed on wide (>12c) or one-sided pulled books so
                     // market-prior shrinkage and divergence guards are never bypassed (fixes 1798346700).
                     if !is_healthy_two_sided_book(maybe_mid, maybe_sp) {
@@ -1924,27 +1910,6 @@ fn evaluate_once(
                                 dir, sp, cfg.max_entry_spread
                             );
                             continue;
-                        }
-                    }
-                    // L2 top-of-book order-book imbalance guard (3/3 ms captures monotonic):
-                    // never cross the ask directly into a heavy informed ask wall (OBI < entry_min_obi, default -0.40).
-                    if cfg.entry_min_obi > -0.999 {
-                        let (side_bids, side_asks) = if dir == "UP" {
-                            (&win.up_bids, &win.up_asks)
-                        } else {
-                            (&win.down_bids, &win.down_asks)
-                        };
-                        if let Some(obi) =
-                            top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
-                        {
-                            if obi < cfg.entry_min_obi {
-                                edge_confirm_ts.remove(&confirm_key);
-                                status_reason = format!(
-                                    "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
-                                    dir, obi, cfg.entry_min_obi
-                                );
-                                continue;
-                            }
                         }
                     }
                     if let Some(mid) = maybe_mid {
@@ -1983,9 +1948,9 @@ fn evaluate_once(
                         continue;
                     }
 
-                    // v12.0 persistence gate: eliminate transient 1-tick stale-quote / spot-glitch mirages
-                    // (across 2,301 real windows, confirm=2s turned 149/156 +0.58% into 57/57 +5.92% on rv_60m
-                    // and 141/143 +4.19% on short_term even with 1s-stale spot).
+                    // v12.1 persistence gate: eliminate transient 1-tick stale-quote / spot-glitch mirages
+                    // BEFORE execution-time microstructure guards (perp/OBI) so 40Hz bid-ask bounce never
+                    // wipes the 2.0s edge persistence timer back to zero.
                     if cfg.entry_confirm_secs > 0.0 {
                         let held_s = update_edge_confirm_tracker(
                             edge_confirm_ts,
@@ -2000,6 +1965,40 @@ fn evaluate_once(
                                 dir, held_s, cfg.entry_confirm_secs, best_ask, ev
                             );
                             continue;
+                        }
+                    }
+
+                    // Execution-time microstructure guard #1: block firing during an active 1.5s Perp move against dir
+                    // (does not reset edge_confirm_ts so transient 0.4bp noise doesn't starve entries).
+                    if cfg.perp_guard_enabled {
+                        let (a_adv, b_adv) = inner.perp_adverse_move_bps(dir, ts, 1.5);
+                        if a_adv >= cfg.perp_cancel_bps_asset || b_adv >= cfg.perp_cancel_bps_btc {
+                            status_reason = format!(
+                                "{}_PERP_ADVERSE_SKIP (a={:.2}bps b={:.2}bps)",
+                                dir, a_adv, b_adv
+                            );
+                            continue;
+                        }
+                    }
+
+                    // Execution-time microstructure guard #2: block firing directly into an extreme informed ask wall
+                    // (does not reset edge_confirm_ts).
+                    if cfg.entry_min_obi > -0.999 {
+                        let (side_bids, side_asks) = if dir == "UP" {
+                            (&win.up_bids, &win.up_asks)
+                        } else {
+                            (&win.down_bids, &win.down_asks)
+                        };
+                        if let Some(obi) =
+                            top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
+                        {
+                            if obi < cfg.entry_min_obi {
+                                status_reason = format!(
+                                    "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
+                                    dir, obi, cfg.entry_min_obi
+                                );
+                                continue;
+                            }
                         }
                     }
 
@@ -2611,20 +2610,20 @@ mod tests {
         assert_eq!(cfg.coinbase_product(), "ETH-USD");
         assert_eq!(cfg.student_t_scale_mode, "iqr");
         assert_eq!(cfg.pricing_dist, "normal");
-        assert_eq!(cfg.vol_model, "rv_60m");
+        assert_eq!(cfg.vol_model, "short_term");
         assert_eq!(cfg.market_prior_mode, "logit");
         assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
-        assert!((cfg.window_max_secs - 120.0).abs() < 1e-9);
+        assert!((cfg.window_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.price_min - 0.90).abs() < 1e-9);
         assert!((cfg.price_max - 0.98).abs() < 1e-9);
-        assert!((cfg.high_price_max_secs - 120.0).abs() < 1e-9);
+        assert!((cfg.high_price_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.market_prior_alpha - 1.0).abs() < 1e-9);
         assert!((cfg.base_edge - 0.010).abs() < 1e-9);
         assert!((cfg.pre_twap_min_edge - 0.010).abs() < 1e-9);
         assert!((cfg.value_min_edge - 0.010).abs() < 1e-9);
         assert!((cfg.max_entry_spread - 0.03).abs() < 1e-9);
         assert!((cfg.entry_confirm_secs - 2.0).abs() < 1e-9);
-        assert!((cfg.entry_min_obi - (-0.40)).abs() < 1e-9);
+        assert!((cfg.entry_min_obi - (-0.75)).abs() < 1e-9);
         assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
         assert!((cfg.max_exposure_pct - 0.010).abs() < 1e-9);

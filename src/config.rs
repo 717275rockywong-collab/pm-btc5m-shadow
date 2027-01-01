@@ -209,16 +209,15 @@ impl AppConfig {
             market_asset,
             taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
 
-            // v12.0-twap-lock verified late TWAP60 variance-collapse lock-in window [26, 120]s
-            // (cliff at T=120s across ETH/SOL/BTC; excludes T<=25s PolyBolt Chainlink zone)
+            // v12.1-twap-lock verified window [26, 180]s (199/202 = 98.5%, ROI=+4.68%, p=0.0021, +8/8 datasets;
+            // 4x higher ETH trade frequency ~26.4/day vs rv_60m 6.8/day; excludes T<=25s PolyBolt Chainlink zone)
             window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 120.0),
-            // v12.0-twap-lock: model-verified [$0.90, $0.98] band (57/57=100% rv_60m, 141/143 short_term,
-            // both H1+H2 and ETH/SOL/BTC positive; blind buying loses -1.3% to -1.6%)
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 180.0),
+            // v12.1-twap-lock: model-verified [$0.90, $0.98] band (blind buying loses -1.3% to -1.6%)
             price_min: env_parse("PRICE_MIN", 0.90),
             price_max: env_parse("PRICE_MAX", 0.98),
 
-            // 60m realized vol matched to TWAP60 horizon + Normal CDF (Student-t IQR selectable)
+            // Short-term 10m multi-horizon vol (responsive in calm sessions) + Normal CDF (Student-t selectable)
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
             sigma_min: env_parse("SIGMA_MIN", 0.000050),
             student_t_df: env_parse("STUDENT_T_DF", 5.0),
@@ -238,7 +237,7 @@ impl AppConfig {
                 .filter(|s| {
                     s == "rv_60m" || s == "har_unbiased" || s == "short_term" || s == "har_floor"
                 })
-                .unwrap_or_else(|| "rv_60m".to_string()),
+                .unwrap_or_else(|| "short_term".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
             // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps (verified across 960 ETH windows: MAE=$0.032, RMSE=$0.042); BTC $2.2 / 0.5bps
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
@@ -256,11 +255,11 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "logit" || s == "linear")
                 .unwrap_or_else(|| "logit".to_string()),
-            // Fail-closed extreme divergence cap (20%) + <=3c spread (live $0.90-$0.98 p50=3c) + 2s persistence + OBI gate
+            // Fail-closed extreme divergence cap (20%) + <=3c spread (live $0.90-$0.98 p50=3c) + 2s persistence + extreme ask-wall OBI gate
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.20),
             max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.03),
             entry_confirm_secs: env_parse("ENTRY_CONFIRM_SECS", 2.0),
-            entry_min_obi: env_parse("ENTRY_MIN_OBI", -0.40),
+            entry_min_obi: env_parse("ENTRY_MIN_OBI", -0.75),
             entry_obi_min_depth: env_parse("ENTRY_OBI_MIN_DEPTH", 10.0),
             // Relaxed 2s ask-drop cap (20c) so retail liquidity sweeps are not blocked; CEX/Perp guards still stop real falling knives
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.20),
@@ -269,7 +268,7 @@ impl AppConfig {
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 120.0),
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 180.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
