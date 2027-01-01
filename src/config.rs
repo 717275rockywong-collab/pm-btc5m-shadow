@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub market_prior_mode: String,        // "logit" (v11 Bayesian log-odds pooling) or "linear" (legacy)
     pub max_model_market_divergence: f64, // Fail-closed when |p_cal - market_mid| exceeds threshold
     pub max_entry_spread: f64,            // Maximum Polymarket L2 spread allowed for Taker entry (default $0.02)
+    pub entry_min_obi: f64,               // Minimum top-of-book imbalance (bid-ask)/(bid+ask) to allow Taker entry (default -0.40)
+    pub entry_obi_min_depth: f64,         // Minimum combined top-of-book depth (shares) before enforcing OBI gate (default 10.0)
     pub max_ask_drop_2s: f64,             // Skip entry if target best_ask plunged > this in last 2s
     pub max_adverse_fill_drop: f64,       // Reject delayed fill if vwap crashed > this below best_ask_at_sig
     pub max_adverse_fill_slippage: f64,   // Reject delayed fill if vwap jumped > this above best_ask_at_sig (no chasing)
@@ -208,8 +210,9 @@ impl AppConfig {
             // v11-har-logit verified zero-lookahead entry window [26, 220]s (excludes T<=25s PolyBolt Chainlink zone)
             window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 220.0),
-            // Positive-skew value & mid band [$0.20, $0.80] (blocks >$0.80 negative-skew blowups; Kelly scales <$0.30 stakes down)
-            price_min: env_parse("PRICE_MIN", 0.20),
+            // v11.1-winrate-obi: sweet-spot positive-EV & higher-WR band [$0.28, $0.80]
+            // (cuts <$0.28 low-WR tail that dragged live WR to 22-25%; blocks >$0.80 negative-skew blowups)
+            price_min: env_parse("PRICE_MIN", 0.28),
             price_max: env_parse("PRICE_MAX", 0.80),
 
             // Unbiased HAR-RV (35% 10m + 45% 60m + 20% 4h) + breakout guard + IQR-matched Student-t df=5.0
@@ -231,10 +234,10 @@ impl AppConfig {
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
-            // Calibrated 1.8% net EV floor for Bayesian logit-shrunk HAR-RV (verified across 1,623 windows @ 0s/200ms/1s/2s latency)
-            base_edge: env_parse("BASE_EDGE", 0.018),
-            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.018),
-            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.018),
+            // Calibrated 1.5% net EV floor matching the broad pm=0.28..0.30 x edge=0.015..0.016 plateau
+            base_edge: env_parse("BASE_EDGE", 0.015),
+            pre_twap_min_edge: env_parse("PRE_TWAP_MIN_EDGE", 0.015),
+            value_min_edge: env_parse("VALUE_MIN_EDGE", 0.015),
             min_roi_pct: env_parse("MIN_ROI_PCT", 0.0),
             // Bayesian log-odds shrinkage alpha=0.22 (flat OOS plateau 0.20..0.25 across ETH5m/DEC31/SOL5m/ETH15m)
             market_prior_alpha: env_parse("MARKET_PRIOR_ALPHA", 0.22),
@@ -243,9 +246,11 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "logit" || s == "linear")
                 .unwrap_or_else(|| "logit".to_string()),
-            // Fail-closed extreme divergence cap (20%) + tight <=2c Taker entry spread gate
+            // Fail-closed extreme divergence cap (20%) + tight <=2c Taker entry spread + L2 ask-wall OBI gate
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.20),
             max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.02),
+            entry_min_obi: env_parse("ENTRY_MIN_OBI", -0.40),
+            entry_obi_min_depth: env_parse("ENTRY_OBI_MIN_DEPTH", 10.0),
             // Relaxed 2s ask-drop cap (20c) so retail liquidity sweeps are not blocked; CEX/Perp guards still stop real falling knives
             max_ask_drop_2s: env_parse("MAX_ASK_DROP_2S", 0.20),
             max_adverse_fill_drop: env_parse("MAX_ADVERSE_FILL_DROP", 0.03),
@@ -427,6 +432,12 @@ impl AppConfig {
         }
         if !(0.01..=0.12).contains(&self.max_entry_spread) {
             bail!("MAX_ENTRY_SPREAD must be in [0.01, 0.12]");
+        }
+        if !(-1.0..=0.50).contains(&self.entry_min_obi) {
+            bail!("ENTRY_MIN_OBI must be in [-1.0, 0.50]");
+        }
+        if !(0.0..=500.0).contains(&self.entry_obi_min_depth) {
+            bail!("ENTRY_OBI_MIN_DEPTH must be in [0.0, 500.0]");
         }
         if !(0.01..=0.25).contains(&self.max_ask_drop_2s) {
             bail!("MAX_ASK_DROP_2S must be in [0.01, 0.25]");

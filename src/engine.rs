@@ -107,6 +107,27 @@ fn book_mid_and_spread(bids: &[BookLevel], asks: &[BookLevel]) -> (Option<f64>, 
     }
 }
 
+/// Top-of-book L2 order-book imbalance `(bid_sz - ask_sz) / (bid_sz + ask_sz)` in `[-1.0, 1.0]`.
+/// Returns `None` if either side is missing or combined depth is below `min_depth_shares`
+/// so thin dust quotes never falsely block valid signals.
+pub fn top_of_book_obi(
+    bids: &[BookLevel],
+    asks: &[BookLevel],
+    min_depth_shares: f64,
+) -> Option<f64> {
+    let (Some(b), Some(a)) = (bids.first(), asks.first()) else {
+        return None;
+    };
+    if !b.size.is_finite() || !a.size.is_finite() || b.size < 0.0 || a.size < 0.0 {
+        return None;
+    }
+    let total = b.size + a.size;
+    if total < min_depth_shares.max(1e-6) {
+        return None;
+    }
+    Some(((b.size - a.size) / total).clamp(-1.0, 1.0))
+}
+
 #[derive(Debug, Clone)]
 struct PendingSignal {
     trade_uid: String,
@@ -1856,7 +1877,7 @@ fn evaluate_once(
                         continue;
                     }
                     // Tight Taker entry spread gate: never cross wide spreads (> max_entry_spread, default 2c)
-                    // that immediately consume the +1.8–2.5c structural vol-mean-reversion edge.
+                    // that immediately consume the +1.5–2.5c structural vol-mean-reversion edge.
                     if let Some(sp) = maybe_sp {
                         if sp > cfg.max_entry_spread + 1e-6 {
                             status_reason = format!(
@@ -1864,6 +1885,26 @@ fn evaluate_once(
                                 dir, sp, cfg.max_entry_spread
                             );
                             continue;
+                        }
+                    }
+                    // L2 top-of-book order-book imbalance guard (3/3 ms captures monotonic):
+                    // never cross the ask directly into a heavy informed ask wall (OBI < entry_min_obi, default -0.40).
+                    if cfg.entry_min_obi > -0.999 {
+                        let (side_bids, side_asks) = if dir == "UP" {
+                            (&win.up_bids, &win.up_asks)
+                        } else {
+                            (&win.down_bids, &win.down_asks)
+                        };
+                        if let Some(obi) =
+                            top_of_book_obi(side_bids, side_asks, cfg.entry_obi_min_depth)
+                        {
+                            if obi < cfg.entry_min_obi {
+                                status_reason = format!(
+                                    "{}_ADVERSE_ASK_WALL_OBI ({:+.2} < {:+.2})",
+                                    dir, obi, cfg.entry_min_obi
+                                );
+                                continue;
+                            }
                         }
                     }
                     if let Some(mid) = maybe_mid {
@@ -2491,11 +2532,15 @@ mod tests {
         assert_eq!(cfg.market_prior_mode, "logit");
         assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
         assert!((cfg.window_max_secs - 220.0).abs() < 1e-9);
-        assert!((cfg.price_min - 0.20).abs() < 1e-9);
+        assert!((cfg.price_min - 0.28).abs() < 1e-9);
         assert!((cfg.price_max - 0.80).abs() < 1e-9);
         assert!((cfg.market_prior_alpha - 0.22).abs() < 1e-9);
-        assert!((cfg.base_edge - 0.018).abs() < 1e-9);
+        assert!((cfg.base_edge - 0.015).abs() < 1e-9);
+        assert!((cfg.pre_twap_min_edge - 0.015).abs() < 1e-9);
+        assert!((cfg.value_min_edge - 0.015).abs() < 1e-9);
         assert!((cfg.max_entry_spread - 0.02).abs() < 1e-9);
+        assert!((cfg.entry_min_obi - (-0.40)).abs() < 1e-9);
+        assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);
         assert!(!cfg.watchdog_enabled, "WATCHDOG_ENABLED must default to false");
         assert_eq!(cfg.watchdog_max_consec_losses, 6);
@@ -2507,6 +2552,31 @@ mod tests {
         let e_pre = effective_min_edge_for_signal(0.70, 70.0, &cfg);
         assert!((e_twap - 0.025).abs() < 1e-12);
         assert!((e_pre - 0.050).abs() < 1e-12);
+    }
+
+    #[test]
+    fn obi_guard_computes_imbalance_and_ignores_thin_dust_quotes() {
+        // Heavy ask wall: 20 bid vs 80 ask -> OBI = -0.60 (< -0.40)
+        let bids = vec![BookLevel { price: 0.44, size: 20.0 }];
+        let asks = vec![BookLevel { price: 0.45, size: 80.0 }];
+        let obi = top_of_book_obi(&bids, &asks, 10.0).expect("deep book");
+        assert!((obi - (-0.60)).abs() < 1e-9);
+        assert!(obi < -0.40);
+
+        // Balanced / bid-supported book: 60 bid vs 40 ask -> OBI = +0.20
+        let bids_ok = vec![BookLevel { price: 0.44, size: 60.0 }];
+        let asks_ok = vec![BookLevel { price: 0.45, size: 40.0 }];
+        let obi_ok = top_of_book_obi(&bids_ok, &asks_ok, 10.0).expect("balanced book");
+        assert!((obi_ok - 0.20).abs() < 1e-9);
+        assert!(obi_ok >= -0.40);
+
+        // Dust quote: 1 bid vs 5 ask (total 6 < 10 shares) -> None (fail open)
+        let bids_dust = vec![BookLevel { price: 0.44, size: 1.0 }];
+        let asks_dust = vec![BookLevel { price: 0.45, size: 5.0 }];
+        assert!(top_of_book_obi(&bids_dust, &asks_dust, 10.0).is_none());
+
+        // One-sided book -> None
+        assert!(top_of_book_obi(&[], &asks, 10.0).is_none());
     }
 
     #[test]
