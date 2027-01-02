@@ -1,7 +1,7 @@
 use crate::config::asset_profile;
 use crate::feeds::{
     extract_official_price_to_beat, parse_f64_field, parse_levels, parse_string_list_field,
-    process_clob_event_sides, TickBookSide,
+    process_clob_event_sides, resolve_up_down_indices, TickBookSide,
 };
 use crate::state::{ActiveWindow, AppState, CexQuote, ExtraAssetState};
 use futures_util::{SinkExt, StreamExt};
@@ -207,11 +207,21 @@ pub async fn run_extra_binance_feed(state: AppState) {
                             }
                         }
                         Ok(Message::Ping(p)) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                ws.send(Message::Pong(p)),
-                            )
-                            .await;
+                            if !matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    ws.send(Message::Pong(p)),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                warn!("[MULTI] Binance spot WS Pong send failed; reconnecting");
+                                break;
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            warn!("[MULTI] Binance spot WS closed by server; reconnecting");
+                            break;
                         }
                         Err(e) => {
                             warn!("[MULTI] Binance spot WS read error: {}", e);
@@ -278,6 +288,7 @@ struct ExtraPollCache {
     cached_fee_rate: f64,
     cached_rebate_rate: f64,
     cached_official_ptb: Option<f64>,
+    ptb_ema_recorded_for_slug: String,
     last_ptb_poll_ts: f64,
 }
 
@@ -317,7 +328,7 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
             if cache.cached_slug != slug || cache.cached_up.is_empty() || cache.cached_dn.is_empty()
             {
                 cache.cached_official_ptb = None;
-                cache.last_ptb_poll_ts = 0.0;
+                cache.last_ptb_poll_ts = now;
                 cache.cached_up_pos = None;
                 cache.cached_dn_pos = None;
                 cache.cached_min_size = state.cfg.live_min_order_shares;
@@ -338,6 +349,7 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                                     mkt["conditionId"].as_str().unwrap_or(&slug).to_string();
                                 let token_ids = parse_string_list_field(&mkt["clobTokenIds"]);
                                 let pos_ids = parse_string_list_field(&mkt["positionIds"]);
+                                let (up_i, dn_i) = resolve_up_down_indices(mkt);
                                 if let Some(ms) = parse_f64_field(&mkt["orderMinSize"])
                                     .filter(|v| v.is_finite() && *v > 0.0)
                                 {
@@ -362,18 +374,24 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                                 {
                                     cache.cached_rebate_rate = rr;
                                 }
-                                if token_ids.len() >= 2 {
+                                if let (Some(up_tok), Some(dn_tok)) =
+                                    (token_ids.get(up_i), token_ids.get(dn_i))
+                                {
                                     cache.cached_slug = slug.clone();
                                     cache.cached_cond = cond_id;
-                                    cache.cached_up = token_ids[0].clone();
-                                    cache.cached_dn = token_ids[1].clone();
-                                    if pos_ids.len() >= 2 {
-                                        cache.cached_up_pos = Some(pos_ids[0].clone());
-                                        cache.cached_dn_pos = Some(pos_ids[1].clone());
+                                    cache.cached_up = up_tok.clone();
+                                    cache.cached_dn = dn_tok.clone();
+                                    if let (Some(up_p), Some(dn_p)) =
+                                        (pos_ids.get(up_i), pos_ids.get(dn_i))
+                                    {
+                                        cache.cached_up_pos = Some(up_p.clone());
+                                        cache.cached_dn_pos = Some(dn_p.clone());
                                     }
                                     info!(
-                                        "[MULTI] Discovered active window: {} (fee_rate={:.3}, rebate={:.2}, min_size={:.1}, tick={:.4}, official_ptb={:?})",
+                                        "[MULTI] Discovered active window: {} (up_i={}, dn_i={}, fee_rate={:.3}, rebate={:.2}, min_size={:.1}, tick={:.4}, official_ptb={:?})",
                                         cache.cached_slug,
+                                        up_i,
+                                        dn_i,
                                         cache.cached_fee_rate,
                                         cache.cached_rebate_rate,
                                         cache.cached_min_size,
@@ -403,6 +421,9 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                             if let Some(ea) = inner.extra_assets.get_mut(asset_code) {
                                 let (raw_off, eff_off) =
                                     lock_extra_official_strike(ea, &slug, bucket_start, ptb);
+                                if raw_off.is_some() {
+                                    cache.ptb_ema_recorded_for_slug = slug.clone();
+                                }
                                 info!(
                                     "[MULTI OFFICIAL STRIKE] {} locked priceToBeat=${:.4} (raw_off={:?}, eff_off={:?})",
                                     slug, ptb, raw_off, eff_off
@@ -426,7 +447,19 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                 if needs_sync {
                     let mut inner = state.inner.lock().unwrap();
                     if let Some(ea) = inner.extra_assets.get_mut(asset_code) {
-                        lock_extra_official_strike(ea, &slug, bucket_start, ptb);
+                        if cache.ptb_ema_recorded_for_slug == slug {
+                            let eff = ea.ema_basis_cex_chainlink.map(|_| ea.effective_chainlink_offset());
+                            if let Some(w) = ea.active_window.as_mut().filter(|w| w.window_id == slug) {
+                                w.official_strike_k = Some(ptb);
+                                w.chainlink_basis_offset = eff;
+                            }
+                        } else {
+                            let (raw_off, _) =
+                                lock_extra_official_strike(ea, &slug, bucket_start, ptb);
+                            if raw_off.is_some() {
+                                cache.ptb_ema_recorded_for_slug = slug.clone();
+                            }
+                        }
                     }
                 }
             }
@@ -519,16 +552,19 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
 
                     if let Some(ptb) = official_strike_k {
                         if chainlink_basis_offset.is_none() {
-                            let (local_tw, local_exact) =
-                                ea.twap60_at_with_exactness(bucket_start);
-                            if local_exact {
-                                if let Some(tw) = local_tw {
-                                    let raw_off = (tw - ptb).clamp(-250.0, 250.0);
-                                    let ema = match ea.ema_basis_cex_chainlink {
-                                        Some(prev) => 0.85 * prev + 0.15 * raw_off,
-                                        None => raw_off * 0.50,
-                                    };
-                                    ea.ema_basis_cex_chainlink = Some(ema);
+                            if cache.ptb_ema_recorded_for_slug != slug {
+                                let (local_tw, local_exact) =
+                                    ea.twap60_at_with_exactness(bucket_start);
+                                if local_exact {
+                                    if let Some(tw) = local_tw {
+                                        let raw_off = (tw - ptb).clamp(-250.0, 250.0);
+                                        let ema = match ea.ema_basis_cex_chainlink {
+                                            Some(prev) => 0.85 * prev + 0.15 * raw_off,
+                                            None => raw_off * 0.50,
+                                        };
+                                        ea.ema_basis_cex_chainlink = Some(ema);
+                                        cache.ptb_ema_recorded_for_slug = slug.clone();
+                                    }
                                 }
                             }
                             let eff_off = ea.effective_chainlink_offset();
@@ -619,6 +655,7 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                         win.open_ts,
                         win.close_ts,
                         win.strike_k,
+                        if win.strike_k_is_exact { 1i64 } else { 0i64 },
                     );
                     ea.active_window = Some(win);
                     let _ = inner.db.execute(
@@ -628,7 +665,11 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                             open_ts, close_ts, strike_k, status, updated_at
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ACTIVE', ?8)
                         ON CONFLICT(window_id) DO UPDATE SET
-                            strike_k = COALESCE(excluded.strike_k, market_windows.strike_k),
+                            strike_k = CASE
+                                WHEN market_windows.strike_k IS NULL OR ?9 = 1
+                                THEN COALESCE(excluded.strike_k, market_windows.strike_k)
+                                ELSE market_windows.strike_k
+                            END,
                             updated_at = excluded.updated_at
                         "#,
                         rusqlite::params![
@@ -639,7 +680,8 @@ pub async fn run_extra_polymarket_poller(state: AppState) {
                             db_row.4,
                             db_row.5,
                             db_row.6,
-                            book_ts
+                            book_ts,
+                            db_row.7
                         ],
                     );
                     drop(inner);
@@ -753,8 +795,12 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                     })
                     .collect();
 
-                // Re-verify right after TLS handshake in case another extra asset discovered or rolled over
-                let stale_after_handshake = {
+                // Register rollover waiter BEFORE checking active windows so no notification is lost
+                let notified = state.extra_window_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let check_needs_resub = |state: &AppState, slots: &[ExtraWsSlot]| -> bool {
                     let inner = state.inner.lock().unwrap();
                     let active_ready = state
                         .cfg
@@ -779,7 +825,8 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                                 .unwrap_or(true)
                         })
                 };
-                if stale_after_handshake {
+
+                if check_needs_resub(&state, &slots) {
                     info!("[MULTI] Extra asset set changed during WS handshake; reconnecting with full list");
                     continue;
                 }
@@ -787,12 +834,21 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                 let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
                 ping_iv.tick().await;
                 let mut last_frame_inst = std::time::Instant::now();
+                let mut last_data_inst = std::time::Instant::now();
 
                 loop {
                     tokio::select! {
                         _ = ping_iv.tick() => {
+                            if check_needs_resub(&state, &slots) {
+                                info!("[MULTI] Polymarket WS rotating subscriptions on ping check");
+                                break;
+                            }
                             if last_frame_inst.elapsed() >= Duration::from_secs(25) {
                                 warn!("[MULTI] Polymarket WS silent >=25s on [{}]; reconnecting", label_str);
+                                break;
+                            }
+                            if last_data_inst.elapsed() >= Duration::from_secs(45) {
+                                warn!("[MULTI] Polymarket WS no market data >=45s on [{}] (PONG-only); reconnecting", label_str);
                                 break;
                             }
                             let ping_res = tokio::time::timeout(
@@ -804,23 +860,10 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                                 break;
                             }
                         }
-                        _ = state.extra_window_notify.notified() => {
-                            let needs_resub = {
-                                let inner = state.inner.lock().unwrap();
-                                let active_ready = state.cfg.extra_market_assets.iter().filter(|a| {
-                                    inner.extra_assets.get(*a)
-                                        .and_then(|ea| ea.active_window.as_ref())
-                                        .map(|w| !w.up_token_id.is_empty() && !w.down_token_id.is_empty())
-                                        .unwrap_or(false)
-                                }).count();
-                                active_ready != slots.len() || slots.iter().any(|s| {
-                                    inner.extra_assets.get(&s.asset_code)
-                                        .and_then(|ea| ea.active_window.as_ref())
-                                        .map(|w| w.window_id != s.win_id)
-                                        .unwrap_or(true)
-                                })
-                            };
-                            if needs_resub {
+                        _ = notified.as_mut() => {
+                            notified.set(state.extra_window_notify.notified());
+                            notified.as_mut().enable();
+                            if check_needs_resub(&state, &slots) {
                                 info!("[MULTI] Polymarket WS rotating subscriptions on rollover");
                                 break;
                             }
@@ -833,6 +876,7 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                                     if txt == "PONG" || txt.is_empty() {
                                         continue;
                                     }
+                                    last_data_inst = std::time::Instant::now();
                                     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                                         continue;
                                     };
@@ -924,11 +968,21 @@ pub async fn run_extra_polymarket_ws(state: AppState) {
                                     }
                                 }
                                 Ok(Message::Ping(p)) => {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(5),
-                                        ws.send(Message::Pong(p)),
-                                    )
-                                    .await;
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            ws.send(Message::Pong(p)),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        warn!("[MULTI] Polymarket WS Pong send failed; reconnecting");
+                                        break;
+                                    }
+                                }
+                                Ok(Message::Close(_)) => {
+                                    warn!("[MULTI] Polymarket WS closed by server; reconnecting");
+                                    break;
                                 }
                                 Err(e) => {
                                     warn!("[MULTI] Polymarket WS read error: {}", e);

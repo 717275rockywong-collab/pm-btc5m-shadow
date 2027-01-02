@@ -244,7 +244,17 @@ pub async fn run_binance_feed(state: AppState) {
                             }
                         }
                         Ok(Message::Ping(p)) => {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
+                            if !matches!(
+                                tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await,
+                                Ok(Ok(()))
+                            ) {
+                                warn!("Binance WS Pong send failed; reconnecting");
+                                break;
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            warn!("Binance WS closed by server; reconnecting");
+                            break;
                         }
                         Err(e) => {
                             warn!("Binance WS read error: {}", e);
@@ -339,16 +349,24 @@ pub async fn run_binance_perp_feed(state: AppState) {
                                                 if tick_asset == "btc" {
                                                     inner.record_perp_tick(true, recv, mid);
                                                 }
-                                                let mut ea_wake = false;
                                                 if let Some(ea) = inner.extra_assets.get_mut(tick_asset) {
                                                     ea.record_perp_tick(recv, mid);
-                                                    let eu = ea.perp_adverse_move_bps("UP", recv, 0.45);
-                                                    let ed = ea.perp_adverse_move_bps("DOWN", recv, 0.45);
-                                                    ea_wake = eu >= 0.25 || ed >= 0.25;
                                                 }
-                                                let (u_a, u_b) = inner.perp_adverse_move_bps("UP", recv, 0.45);
-                                                let (d_a, d_b) = inner.perp_adverse_move_bps("DOWN", recv, 0.45);
-                                                ea_wake || u_a >= 0.25 || d_a >= 0.25 || u_b >= 0.22 || d_b >= 0.22
+                                                if state.cfg.maker_enabled {
+                                                    let ea_wake = inner
+                                                        .extra_assets
+                                                        .get(tick_asset)
+                                                        .map(|ea| {
+                                                            ea.perp_adverse_move_bps("UP", recv, 0.45) >= 0.25
+                                                                || ea.perp_adverse_move_bps("DOWN", recv, 0.45) >= 0.25
+                                                        })
+                                                        .unwrap_or(false);
+                                                    let (u_a, u_b) = inner.perp_adverse_move_bps("UP", recv, 0.45);
+                                                    let (d_a, d_b) = inner.perp_adverse_move_bps("DOWN", recv, 0.45);
+                                                    ea_wake || u_a >= 0.25 || d_a >= 0.25 || u_b >= 0.22 || d_b >= 0.22
+                                                } else {
+                                                    false
+                                                }
                                             };
                                             if wake {
                                                 state.eval_notify.notify_one();
@@ -359,7 +377,17 @@ pub async fn run_binance_perp_feed(state: AppState) {
                             }
                         }
                         Ok(Message::Ping(p)) => {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
+                            if !matches!(
+                                tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await,
+                                Ok(Ok(()))
+                            ) {
+                                warn!("Binance Futures Perp WS Pong send failed; reconnecting");
+                                break;
+                            }
+                        }
+                        Ok(Message::Close(_)) => {
+                            warn!("Binance Futures Perp WS closed by server; reconnecting");
+                            break;
                         }
                         Err(e) => {
                             warn!("Binance Futures Perp WS read error: {}", e);
@@ -456,7 +484,7 @@ pub async fn run_coinbase_feed(state: AppState) {
                                         }
                                         Some("heartbeat") => {
                                             // Refresh alive_ts (not recv_ts) so heartbeats bridge brief calm
-                                            // intervals (capped at 30s in feed_health) without masking frozen tickers
+                                            // intervals (capped at 60s in feed_health) without masking frozen tickers
                                             let recv = now_sec();
                                             let mut inner = state.inner.lock().unwrap();
                                             if let Some(q) = inner.coinbase.as_mut() {
@@ -468,7 +496,17 @@ pub async fn run_coinbase_feed(state: AppState) {
                                 }
                             }
                             Ok(Message::Ping(p)) => {
-                                let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
+                                if !matches!(
+                                    tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    warn!("Coinbase WS Pong send failed; reconnecting");
+                                    break;
+                                }
+                            }
+                            Ok(Message::Close(_)) => {
+                                warn!("Coinbase WS closed by server; reconnecting");
+                                break;
                             }
                             Err(e) => {
                                 warn!("Coinbase WS read error: {}", e);
@@ -580,6 +618,25 @@ pub(crate) fn parse_f64_field(v: &Value) -> Option<f64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
+/// Resolves `(up_idx, down_idx)` from Gamma `outcomes` so reversed outcome orderings never swap UP/DOWN tokens.
+pub(crate) fn resolve_up_down_indices(mkt: &Value) -> (usize, usize) {
+    let outcomes = parse_string_list_field(&mkt["outcomes"]);
+    let mut up_idx: Option<usize> = None;
+    let mut dn_idx: Option<usize> = None;
+    for (i, lbl) in outcomes.iter().enumerate() {
+        let u = lbl.trim().to_ascii_uppercase();
+        if u == "UP" {
+            up_idx = Some(i);
+        } else if u == "DOWN" {
+            dn_idx = Some(i);
+        }
+    }
+    match (up_idx, dn_idx) {
+        (Some(u), Some(d)) if u != d => (u, d),
+        _ => (0, 1),
+    }
+}
+
 /// Discovers active Polymarket 5m crypto market via Gamma /events API (capturing official Chainlink
 /// `eventMetadata.priceToBeat` and live `feeSchedule`) and polls UP/DOWN CLOB L2
 /// books as fallback when the real-time CLOB WebSocket is not fresh.
@@ -605,6 +662,7 @@ pub async fn run_polymarket_poller(state: AppState) {
     let mut cached_fee_rate = state.cfg.taker_fee_rate;
     let mut cached_rebate_rate = state.cfg.maker_rebate_rate;
     let mut cached_official_ptb: Option<f64> = None;
+    let mut ptb_ema_recorded_for_slug = String::new();
     let mut last_ptb_poll_ts = 0.0_f64;
 
     loop {
@@ -614,7 +672,7 @@ pub async fn run_polymarket_poller(state: AppState) {
 
         if cached_slug != slug || cached_up.is_empty() || cached_dn.is_empty() {
             cached_official_ptb = None;
-            last_ptb_poll_ts = 0.0;
+            last_ptb_poll_ts = now;
             cached_up_pos = None;
             cached_dn_pos = None;
             cached_min_size = state.cfg.live_min_order_shares;
@@ -633,6 +691,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                             let cond_id = mkt["conditionId"].as_str().unwrap_or(&slug).to_string();
                             let token_ids = parse_string_list_field(&mkt["clobTokenIds"]);
                             let pos_ids = parse_string_list_field(&mkt["positionIds"]);
+                            let (up_i, dn_i) = resolve_up_down_indices(mkt);
                             if let Some(ms) = parse_f64_field(&mkt["orderMinSize"])
                                 .filter(|v| v.is_finite() && *v > 0.0)
                             {
@@ -656,18 +715,24 @@ pub async fn run_polymarket_poller(state: AppState) {
                             {
                                 cached_rebate_rate = rr;
                             }
-                            if token_ids.len() >= 2 {
+                            if let (Some(up_tok), Some(dn_tok)) =
+                                (token_ids.get(up_i), token_ids.get(dn_i))
+                            {
                                 cached_slug = slug.clone();
                                 cached_cond = cond_id;
-                                cached_up = token_ids[0].clone();
-                                cached_dn = token_ids[1].clone();
-                                if pos_ids.len() >= 2 {
-                                    cached_up_pos = Some(pos_ids[0].clone());
-                                    cached_dn_pos = Some(pos_ids[1].clone());
+                                cached_up = up_tok.clone();
+                                cached_dn = dn_tok.clone();
+                                if let (Some(up_p), Some(dn_p)) =
+                                    (pos_ids.get(up_i), pos_ids.get(dn_i))
+                                {
+                                    cached_up_pos = Some(up_p.clone());
+                                    cached_dn_pos = Some(dn_p.clone());
                                 }
                                 info!(
-                                    "Discovered active window: {} (fee_rate={:.3}, rebate={:.2}, min_size={:.1}, tick={:.4}, v2_pos={}, neg_risk={}, official_ptb={:?})",
+                                    "Discovered active window: {} (up_i={}, dn_i={}, fee_rate={:.3}, rebate={:.2}, min_size={:.1}, tick={:.4}, v2_pos={}, neg_risk={}, official_ptb={:?})",
                                     cached_slug,
+                                    up_i,
+                                    dn_i,
                                     cached_fee_rate,
                                     cached_rebate_rate,
                                     cached_min_size,
@@ -695,7 +760,11 @@ pub async fn run_polymarket_poller(state: AppState) {
                             cached_official_ptb = Some(ptb);
                             let (raw_off, eff_off) = {
                                 let mut inner = state.inner.lock().unwrap();
-                                lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
+                                let res = lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec());
+                                if res.0.is_some() {
+                                    ptb_ema_recorded_for_slug = slug.clone();
+                                }
+                                res
                             };
                             info!(
                                 "[OFFICIAL STRIKE] {} locked Chainlink priceToBeat=${:.2} (raw_off={:?}, eff_ema_off={:?})",
@@ -718,7 +787,20 @@ pub async fn run_polymarket_poller(state: AppState) {
                 if needs_sync {
                     let (raw_off, eff_off) = {
                         let mut inner = state.inner.lock().unwrap();
-                        lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec())
+                        if ptb_ema_recorded_for_slug == slug {
+                            let eff = inner.ema_basis_cex_chainlink.map(|_| inner.effective_chainlink_offset());
+                            if let Some(w) = inner.active_window.as_mut().filter(|w| w.window_id == slug) {
+                                w.official_strike_k = Some(ptb);
+                                w.chainlink_basis_offset = eff;
+                            }
+                            (None, eff)
+                        } else {
+                            let res = lock_official_strike_locked(&mut inner, &slug, bucket_start, ptb, now_sec());
+                            if res.0.is_some() {
+                                ptb_ema_recorded_for_slug = slug.clone();
+                            }
+                            res
+                        }
                     };
                     info!(
                         "[OFFICIAL STRIKE] {} synced Chainlink priceToBeat=${:.2} (raw_off={:?}, eff_ema_off={:?})",
@@ -806,15 +888,18 @@ pub async fn run_polymarket_poller(state: AppState) {
                     // Record diagnostic Chainlink PTB offset as telemetry only (never mixed into CEX pricing)
                     if let Some(ptb) = official_strike_k {
                         if chainlink_basis_offset.is_none() {
-                            let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
-                            if local_exact {
-                                if let Some(tw) = local_tw {
-                                    let raw_off = (tw - ptb).clamp(-250.0, 250.0);
-                                    let ema = match inner.ema_basis_cex_chainlink {
-                                        Some(prev) => 0.85 * prev + 0.15 * raw_off,
-                                        None => raw_off * 0.50,
-                                    };
-                                    inner.ema_basis_cex_chainlink = Some(ema);
+                            if ptb_ema_recorded_for_slug != slug {
+                                let (local_tw, local_exact) = inner.twap60_at_with_exactness(bucket_start);
+                                if local_exact {
+                                    if let Some(tw) = local_tw {
+                                        let raw_off = (tw - ptb).clamp(-250.0, 250.0);
+                                        let ema = match inner.ema_basis_cex_chainlink {
+                                            Some(prev) => 0.85 * prev + 0.15 * raw_off,
+                                            None => raw_off * 0.50,
+                                        };
+                                        inner.ema_basis_cex_chainlink = Some(ema);
+                                        ptb_ema_recorded_for_slug = slug.clone();
+                                    }
                                 }
                             }
                             let eff_off = inner.effective_chainlink_offset();
@@ -831,7 +916,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                             let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
                             if tw.is_some() {
                                 (tw, exact)
-                            } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
+                            } else if inner.last_spot_mid > 0.0 {
                                 (Some(inner.last_spot_mid), false)
                             } else {
                                 (None, false)
@@ -841,7 +926,7 @@ pub async fn run_polymarket_poller(state: AppState) {
                         let (tw, exact) = inner.twap60_at_with_exactness(bucket_start);
                         if tw.is_some() {
                             (tw, exact)
-                        } else if inner.coinbase.is_some() && inner.last_spot_mid > 0.0 {
+                        } else if inner.last_spot_mid > 0.0 {
                             (Some(inner.last_spot_mid), false)
                         } else {
                             (None, false)
@@ -908,7 +993,11 @@ pub async fn run_polymarket_poller(state: AppState) {
                             open_ts, close_ts, strike_k, status, updated_at
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ACTIVE', ?8)
                         ON CONFLICT(window_id) DO UPDATE SET
-                            strike_k = COALESCE(excluded.strike_k, market_windows.strike_k),
+                            strike_k = CASE
+                                WHEN market_windows.strike_k IS NULL OR ?9 = 1
+                                THEN COALESCE(excluded.strike_k, market_windows.strike_k)
+                                ELSE market_windows.strike_k
+                            END,
                             updated_at = excluded.updated_at
                         "#,
                         rusqlite::params![
@@ -919,7 +1008,8 @@ pub async fn run_polymarket_poller(state: AppState) {
                             win.open_ts,
                             win.close_ts,
                             win.strike_k,
-                            book_ts
+                            book_ts,
+                            if win.strike_k_is_exact { 1i64 } else { 0i64 }
                         ],
                     );
                     inner.active_window = Some(win);
@@ -949,12 +1039,14 @@ pub(crate) struct TickBookSide {
     bids: std::collections::BTreeMap<i64, f64>,
     asks: std::collections::BTreeMap<i64, f64>,
     last_seq: Option<i64>,
+    has_snapshot: bool,
 }
 
 impl TickBookSide {
     fn replace_snapshot(&mut self, bids_arr: Option<&Vec<Value>>, asks_arr: Option<&Vec<Value>>) {
         self.bids.clear();
         self.asks.clear();
+        self.has_snapshot = true;
         if let Some(items) = bids_arr {
             for item in items {
                 if let (Some(p), Some(s)) = (
@@ -1058,6 +1150,11 @@ pub(crate) fn process_clob_event_sides(
                         continue;
                     };
 
+                    // Never apply incremental deltas onto an uninitialized empty side before its initial book snapshot
+                    if !book.has_snapshot {
+                        continue;
+                    }
+
                     if let Some(seq) = ch["seq"].as_i64() {
                         if let Some(prev) = book.last_seq {
                             if seq <= prev {
@@ -1151,7 +1248,11 @@ pub async fn run_polymarket_ws(state: AppState) {
                     continue;
                 }
 
-                // Re-verify active window in case a rollover fired during the TCP/TLS handshake
+                // Register rollover waiter BEFORE checking active window so no rollover can slip through
+                let notified = state.window_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let still_active = {
                     let inner = state.inner.lock().unwrap();
                     inner
@@ -1172,12 +1273,25 @@ pub async fn run_polymarket_ws(state: AppState) {
                 let mut ping_iv = tokio::time::interval(Duration::from_secs(10));
                 ping_iv.tick().await;
                 let mut last_frame_inst = std::time::Instant::now();
+                let mut last_data_inst = std::time::Instant::now();
 
                 loop {
                     tokio::select! {
                         _ = ping_iv.tick() => {
+                            let cur_win = {
+                                let inner = state.inner.lock().unwrap();
+                                inner.active_window.as_ref().map(|w| w.window_id.clone())
+                            };
+                            if cur_win.as_deref() != Some(win_id.as_str()) {
+                                info!("Polymarket WS switching window on ping check {} -> {:?}", win_id, cur_win);
+                                break;
+                            }
                             if last_frame_inst.elapsed() >= Duration::from_secs(25) {
                                 warn!("Polymarket WS silent for >=25s on {}; reconnecting", win_id);
+                                break;
+                            }
+                            if last_data_inst.elapsed() >= Duration::from_secs(45) {
+                                warn!("Polymarket WS no market data for >=45s on {} (PONG-only); reconnecting", win_id);
                                 break;
                             }
                             let ping_res = tokio::time::timeout(
@@ -1189,7 +1303,9 @@ pub async fn run_polymarket_ws(state: AppState) {
                                 break;
                             }
                         }
-                        _ = state.window_notify.notified() => {
+                        _ = notified.as_mut() => {
+                            notified.set(state.window_notify.notified());
+                            notified.as_mut().enable();
                             let cur_win = {
                                 let inner = state.inner.lock().unwrap();
                                 inner.active_window.as_ref().map(|w| w.window_id.clone())
@@ -1207,6 +1323,7 @@ pub async fn run_polymarket_ws(state: AppState) {
                                     if txt == "PONG" || txt.is_empty() {
                                         continue;
                                     }
+                                    last_data_inst = std::time::Instant::now();
                                     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                                         continue;
                                     };
@@ -1279,7 +1396,17 @@ pub async fn run_polymarket_ws(state: AppState) {
                                     }
                                 }
                                 Ok(Message::Ping(p)) => {
-                                    let _ = tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await;
+                                    if !matches!(
+                                        tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        warn!("Polymarket WS Pong send failed; reconnecting");
+                                        break;
+                                    }
+                                }
+                                Ok(Message::Close(_)) => {
+                                    warn!("Polymarket WS closed by server on {}; reconnecting", win_id);
+                                    break;
                                 }
                                 Err(e) => {
                                     warn!("Polymarket WS read error: {}", e);
@@ -1317,7 +1444,21 @@ pub async fn run_settlement_poller(state: AppState) {
         let pending: Vec<String> = {
             let inner = state.inner.lock().unwrap();
             let res = match inner.db.prepare(
-                "SELECT window_id FROM market_windows WHERE status = 'ACTIVE' AND close_ts <= ?1 AND outcome IS NULL ORDER BY close_ts DESC LIMIT 20",
+                r#"
+                SELECT mw.window_id
+                FROM market_windows mw
+                WHERE mw.status = 'ACTIVE' AND mw.close_ts <= ?1 AND mw.outcome IS NULL
+                ORDER BY
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM paper_trades pt
+                        WHERE pt.window_id = mw.window_id AND pt.fill_status = 'FILLED' AND pt.won IS NULL
+                    ) OR EXISTS (
+                        SELECT 1 FROM live_orders lo
+                        WHERE lo.window_id = mw.window_id AND lo.status IN ('FILLED', 'MATCHED') AND lo.won IS NULL
+                    ) THEN 0 ELSE 1 END ASC,
+                    mw.close_ts ASC
+                LIMIT 30
+                "#,
             ) {
                 Ok(mut stmt) => stmt
                     .query_map(rusqlite::params![now], |r| r.get(0))
@@ -1444,15 +1585,36 @@ fn prune_old_raw_ticks(raw_dir: &str, keep_days: usize) -> usize {
 }
 
 /// Asynchronous raw JSONL recorder + Fail-Closed health state transition logger.
-/// Builds the JSON line under lock, releases the mutex immediately, then writes via
-/// a persistent rotated BufWriter<File> so disk I/O never stalls WS feeds or HTTP.
+/// Builds the JSON line under lock, releases the mutex immediately, then sends it to a
+/// dedicated `spawn_blocking` writer thread so disk I/O never stalls async WS feeds or HTTP.
 pub async fn run_raw_recorder(state: AppState) {
     const RAW_KEEP_DAYS: usize = 3;
     let raw_dir = state.cfg.raw_dir();
-    let _ = fs::create_dir_all(&raw_dir);
-    prune_old_raw_ticks(&raw_dir, RAW_KEEP_DAYS);
-    let mut current_date = String::new();
-    let mut writer: Option<BufWriter<std::fs::File>> = None;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, String)>(128);
+    let writer_dir = raw_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = fs::create_dir_all(&writer_dir);
+        prune_old_raw_ticks(&writer_dir, RAW_KEEP_DAYS);
+        let mut current_date = String::new();
+        let mut writer: Option<BufWriter<std::fs::File>> = None;
+        while let Some((date, line)) = rx.blocking_recv() {
+            if date != current_date || writer.is_none() {
+                let path = format!("{}/ticks_{}.jsonl", writer_dir, date);
+                if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
+                    current_date = date;
+                    writer = Some(BufWriter::new(f));
+                    prune_old_raw_ticks(&writer_dir, RAW_KEEP_DAYS);
+                }
+            }
+            if let Some(w) = writer.as_mut() {
+                if let Err(e) = writeln!(w, "{}", line).and_then(|()| w.flush()) {
+                    warn!("Raw tick recorder write/flush failed: {}", e);
+                    writer = None;
+                }
+            }
+        }
+    });
+
     let mut ever_healthy = false;
     let mut stale_since_ts: Option<f64> = None;
     let mut stale_alert_sent = false;
@@ -1546,7 +1708,9 @@ pub async fn run_raw_recorder(state: AppState) {
                 "basis_bn_cb": inner.ema_basis_bn_cb,
                 "basis_usdt_usdc": inner.ema_basis_usdt_usdc,
                 "inst_basis": inner.last_inst_basis,
-                "sigma_ewma": inner.vol_tracker.pricing_sigma(state.cfg.har_rv_floor),
+                "sigma_ewma": inner
+                    .vol_tracker
+                    .pricing_sigma_for_mode(&state.cfg.vol_model, state.cfg.har_rv_floor),
                 "sigma_fast": inner.vol_tracker.fast_sigma(),
                 "sigma_10m": inner.vol_tracker.baseline_10m_sigma(),
                 "vol_shock_ratio": inner.vol_tracker.vol_shock_ratio(),
@@ -1572,22 +1736,8 @@ pub async fn run_raw_recorder(state: AppState) {
             .to_string()
         };
 
-        // Mutex released before any filesystem I/O
         let date = chrono::Utc::now().format("%Y%m%d").to_string();
-        if date != current_date || writer.is_none() {
-            let path = format!("{}/ticks_{}.jsonl", raw_dir, date);
-            if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
-                current_date = date;
-                writer = Some(BufWriter::new(f));
-                prune_old_raw_ticks(&raw_dir, RAW_KEEP_DAYS);
-            }
-        }
-        if let Some(w) = writer.as_mut() {
-            if let Err(e) = writeln!(w, "{}", line).and_then(|()| w.flush()) {
-                warn!("Raw tick recorder write/flush failed: {}", e);
-                writer = None;
-            }
-        }
+        let _ = tx.try_send((date, line));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -1723,6 +1873,26 @@ mod tests {
         assert_eq!(up.top_asks(1)[0].price, 0.57);
         assert!(dn.top_bids(1).is_empty());
 
+        // Pre-snapshot price_change for uninitialized DN_TOK must be ignored
+        let pre_dn = serde_json::json!({
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "DN_TOK", "side": "BUY", "price": "0.49", "size": "50", "seq": 1}
+            ]
+        });
+        let (u_pre, gap_pre) = process_clob_event(&pre_dn, "UP_TOK", "DN_TOK", &mut up, &mut dn);
+        assert!(!u_pre && !gap_pre);
+        assert!(dn.top_bids(1).is_empty());
+
+        let snap_dn = serde_json::json!({
+            "event_type": "book",
+            "asset_id": "DN_TOK",
+            "bids": [{"price": "0.41", "size": "10"}],
+            "asks": [{"price": "0.43", "size": "20"}]
+        });
+        let (u_dn, gap_dn) = process_clob_event(&snap_dn, "UP_TOK", "DN_TOK", &mut up, &mut dn);
+        assert!(u_dn && !gap_dn);
+
         // Mirrored price_change carrying both UP and DN entries + removal (size "0")
         let delta = serde_json::json!({
             "event_type": "price_change",
@@ -1737,7 +1907,7 @@ mod tests {
         assert_eq!(up.top_asks(1)[0].price, 0.58);
         assert_eq!(up.top_asks(1)[0].size, 15.0);
         assert_eq!(dn.top_bids(1)[0].price, 0.42);
-        assert!(dn.top_asks(1).is_empty());
+        assert_eq!(dn.top_asks(1)[0].price, 0.43);
 
         // Out-of-order stale seq (seq=1 <= last_seq=2) must be ignored
         let stale = serde_json::json!({
@@ -1749,6 +1919,18 @@ mod tests {
         let (u3, gap3) = process_clob_event(&stale, "UP_TOK", "DN_TOK", &mut up, &mut dn);
         assert!(!u3 && !gap3);
         assert_eq!(up.top_asks(1)[0].size, 15.0);
+    }
+
+    #[test]
+    fn resolve_up_down_indices_handles_normal_and_reversed_outcomes() {
+        let normal = serde_json::json!({ "outcomes": ["Up", "Down"] });
+        assert_eq!(resolve_up_down_indices(&normal), (0, 1));
+
+        let reversed = serde_json::json!({ "outcomes": "[\"Down\", \"Up\"]" });
+        assert_eq!(resolve_up_down_indices(&reversed), (1, 0));
+
+        let missing = serde_json::json!({});
+        assert_eq!(resolve_up_down_indices(&missing), (0, 1));
     }
 
     #[test]
@@ -1886,6 +2068,7 @@ mod tests {
             started_at_ts: 0.0,
             extra_assets: std::collections::HashMap::new(),
             bucket_exposure_usd: std::collections::HashMap::new(),
+            bucket_trade_count: std::collections::HashMap::new(),
         };
 
         update_spot_composite_locked(&mut inner, 1000.0);

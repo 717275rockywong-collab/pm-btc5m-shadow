@@ -50,6 +50,7 @@ struct ActiveConfigSummary {
     max_value_exposure_pct: f64,
     max_high_price_exposure_pct: f64,
     max_bucket_exposure_pct: f64,
+    max_trades_per_bucket: usize,
     maker_enabled: bool,
     maker_min_margin: f64,
     maker_max_secs: f64,
@@ -128,6 +129,7 @@ impl ActiveConfigSummary {
             max_value_exposure_pct: cfg.max_value_exposure_pct,
             max_high_price_exposure_pct: cfg.max_high_price_exposure_pct,
             max_bucket_exposure_pct: cfg.max_bucket_exposure_pct,
+            max_trades_per_bucket: cfg.max_trades_per_bucket,
             maker_enabled: cfg.maker_enabled,
             maker_min_margin: cfg.maker_min_margin,
             maker_max_secs: cfg.maker_max_secs,
@@ -253,7 +255,7 @@ async fn paper_json_handler(
         let mut inner = state.inner.lock().unwrap();
         active_config.watchdog_enabled = inner.watchdog.enabled;
         let cached = match &inner.metrics_cache {
-            Some(c) if is_default_limits && (now_ts - c.cached_at_ts) < 1.0 => c.clone(),
+            Some(c) if is_default_limits && (now_ts - c.cached_at_ts) < 5.0 => c.clone(),
             _ => {
                 let fresh_res = (|| -> anyhow::Result<CachedApiMetrics> {
                     Ok(CachedApiMetrics {
@@ -418,7 +420,7 @@ async function refresh(){
   const modeEl = document.getElementById('mode');
   modeEl.textContent = d.mode || 'SHADOW_READ_ONLY';
   modeEl.className = `badge ${d.mode === 'LIVE_ARMED' ? 'fail' : d.mode === 'LIVE_DISARMED' ? 'warn' : 'pass'}`;
-  document.getElementById('title').textContent = `Polymarket ${assetGroup} 5m 執行監控（${d.strategy_version || 'v12.4'} · Fee ${feePct}%${makerState}）`;
+  document.getElementById('title').textContent = `Polymarket ${assetGroup} 5m 執行監控（${d.strategy_version || 'v12.5'} · Fee ${feePct}%${makerState}）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';
@@ -483,6 +485,19 @@ struct TestNotifyReq {
     discord_webhook_url: Option<String>,
 }
 
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_admin_auth(
     state: &AppState,
     headers: &HeaderMap,
@@ -493,7 +508,7 @@ fn check_admin_auth(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim())
             .unwrap_or("");
-        if provided != expected.as_str() {
+        if !ct_eq_str(provided, expected.as_str()) {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({
@@ -734,10 +749,8 @@ async fn reset_watchdog_handler(
         let mut inner = state.inner.lock().unwrap();
         let bankroll_c = inner.plan_c_bankroll;
         let prev_reason = inner.watchdog.trigger_reason.clone();
-        inner
-            .watchdog
-            .manual_reset(bankroll_c, req.reset_drawdown_baseline);
-        let wd_snap = inner.watchdog.clone();
+        let mut wd_snap = inner.watchdog.clone();
+        wd_snap.manual_reset(bankroll_c, req.reset_drawdown_baseline);
         if let Err(e) = db::save_watchdog(&inner.db, &wd_snap) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -747,6 +760,7 @@ async fn reset_watchdog_handler(
                 })),
             );
         }
+        inner.watchdog = wd_snap.clone();
         let summary = format!(
             "Manual Watchdog reset (prev: {}, reset_drawdown_baseline={}, daily_dd={:.2}%)",
             prev_reason.as_deref().unwrap_or("NONE"),
@@ -805,9 +819,9 @@ async fn update_watchdog_config_handler(
         let mut inner = state.inner.lock().unwrap();
         let prev_enabled = inner.watchdog.enabled;
         let bankroll_c = inner.plan_c_bankroll;
-        inner.watchdog.set_enabled(req.enabled);
-        inner.watchdog.enabled_overridden = true;
-        let wd_snap = inner.watchdog.clone();
+        let mut wd_snap = inner.watchdog.clone();
+        wd_snap.set_enabled(req.enabled);
+        wd_snap.enabled_overridden = true;
         if let Err(e) = db::save_watchdog(&inner.db, &wd_snap) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -817,6 +831,7 @@ async fn update_watchdog_config_handler(
                 })),
             );
         }
+        inner.watchdog = wd_snap.clone();
         let summary = format!(
             "Watchdog runtime toggle: {} -> {} (daily_dd={:.2}%, consec_losses={})",
             if prev_enabled { "ON" } else { "OFF" },

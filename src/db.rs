@@ -88,13 +88,50 @@ fn sanitize_epoch_label(s: &str) -> String {
     }
 }
 
-fn read_meta_epoch(conn: &Connection) -> Option<String> {
-    conn.query_row(
+fn read_meta_epoch(conn: &Connection) -> Result<Option<String>> {
+    match conn.query_row(
         "SELECT value FROM engine_meta WHERE key = 'ledger_epoch'",
         [],
         |r| r.get::<_, String>(0),
-    )
-    .ok()
+    ) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) if e.to_string().contains("no such table") => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn prune_db_archives(dir: &Path, stem: &str, keep: usize) {
+    let prefix = format!("{stem}_archive_");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut archives: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".db") {
+                let path = e.path();
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((mtime, name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if archives.len() <= keep {
+        return;
+    }
+    archives.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, p) in archives.into_iter().skip(keep) {
+        let s = p.to_string_lossy().to_string();
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(format!("{s}-wal"));
+        let _ = fs::remove_file(format!("{s}-shm"));
+    }
 }
 
 fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -130,9 +167,19 @@ pub fn init_db_with_epoch(
     if path.exists() {
         let existing_epoch = {
             let existing_conn = Connection::open(db_path)?;
-            let ep = read_meta_epoch(&existing_conn);
+            existing_conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+            let ep = read_meta_epoch(&existing_conn)?;
             if ep.as_deref() != Some(ledger_epoch) {
-                let _ = existing_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let (busy, _, _): (i64, i64, i64) = existing_conn.query_row(
+                    "PRAGMA wal_checkpoint(TRUNCATE)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if busy != 0 {
+                    anyhow::bail!(
+                        "Refusing to archive DB {db_path}: WAL checkpoint busy (busy={busy})"
+                    );
+                }
             }
             ep
         };
@@ -145,13 +192,15 @@ pub fn init_db_with_epoch(
                 .unwrap_or("shadow");
             let ts_ms = chrono::Utc::now().timestamp_millis();
             let archive_name = format!("{}_archive_{}_{}.db", stem, old_label, ts_ms);
-            let archive_path = match path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.join(&archive_name),
-                _ => Path::new(&archive_name).to_path_buf(),
+            let archive_dir = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => Path::new(".").to_path_buf(),
             };
+            let archive_path = archive_dir.join(&archive_name);
             fs::rename(path, &archive_path)?;
             let _ = fs::remove_file(format!("{}-wal", db_path));
             let _ = fs::remove_file(format!("{}-shm", db_path));
+            prune_db_archives(&archive_dir, stem, 3);
             archived_from = Some(archive_path.to_string_lossy().to_string());
         }
     }
@@ -251,9 +300,11 @@ pub fn init_db(db_path: &str) -> Result<Connection> {
 
         CREATE INDEX IF NOT EXISTS idx_trades_ledger_window ON paper_trades(ledger_type, window_id);
         CREATE INDEX IF NOT EXISTS idx_trades_ledger_id ON paper_trades(ledger_type, id);
+        CREATE INDEX IF NOT EXISTS idx_trades_ledger_fill_won ON paper_trades(ledger_type, fill_status, won, id);
         CREATE INDEX IF NOT EXISTS idx_trades_win_fill_won ON paper_trades(window_id, fill_status, won);
         CREATE INDEX IF NOT EXISTS idx_trades_fill_won_ts ON paper_trades(fill_status, won, fill_ts);
         CREATE INDEX IF NOT EXISTS idx_trades_bucket ON paper_trades(bucket_id, fill_status);
+        CREATE INDEX IF NOT EXISTS idx_windows_status_close ON market_windows(status, close_ts);
 
         CREATE TABLE IF NOT EXISTS markouts (
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -440,6 +491,14 @@ pub fn load_watchdog(conn: &Connection) -> Option<HardWatchdog> {
     serde_json::from_str::<HardWatchdog>(&raw).ok()
 }
 
+pub fn prune_old_system_events(conn: &Connection, keep: usize) -> Result<usize> {
+    let deleted = conn.execute(
+        "DELETE FROM system_events WHERE id NOT IN (SELECT id FROM system_events ORDER BY id DESC LIMIT ?1)",
+        params![keep as i64],
+    )?;
+    Ok(deleted)
+}
+
 pub fn compute_ledger_metrics(
     conn: &Connection,
     ledger_type: &str,
@@ -451,18 +510,35 @@ pub fn compute_ledger_metrics(
         ..Default::default()
     };
 
+    let (total_signals, filled_trades, skipped_trades, blocked_by_bandit): (i64, i64, i64, i64) =
+        conn.query_row(
+            r#"
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN fill_status = 'FILLED' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN fill_status != 'FILLED' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN fill_status != 'FILLED' AND (skip_reason LIKE '%SOFT_BAN%' OR skip_reason LIKE '%WATCHDOG%') THEN 1 ELSE 0 END), 0)
+            FROM paper_trades
+            WHERE ledger_type = ?1
+            "#,
+            params![ledger_type],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    m.total_signals = total_signals.max(0) as u64;
+    m.filled_trades = filled_trades.max(0) as u64;
+    m.skipped_trades = skipped_trades.max(0) as u64;
+    m.blocked_by_bandit = blocked_by_bandit.max(0) as u64;
+
     let mut stmt = conn.prepare(
-        "SELECT fill_status, won, p_true, net_pnl, attribution, skip_reason, fill_price_vwap FROM paper_trades WHERE ledger_type = ?1 ORDER BY id ASC",
+        "SELECT won, p_true, net_pnl, attribution, fill_price_vwap FROM paper_trades WHERE ledger_type = ?1 AND fill_status = 'FILLED' AND won IS NOT NULL ORDER BY id ASC",
     )?;
     let rows = stmt.query_map(params![ledger_type], |r| {
         Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<i64>>(1)?,
-            r.get::<_, f64>(2)?,
-            r.get::<_, Option<f64>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<f64>>(6)?,
+            r.get::<_, i64>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, Option<f64>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<f64>>(4)?,
         ))
     })?;
 
@@ -479,54 +555,38 @@ pub fn compute_ledger_metrics(
     let mut bin_win_sum = [0.0f64; 10];
 
     for row in rows {
-        let (status, won, p_true, net_pnl, attribution, skip_reason, fill_price_vwap) = row?;
-        m.total_signals += 1;
-
-        if status == "FILLED" {
-            m.filled_trades += 1;
-            if let Some(w) = won {
-                m.settled_trades += 1;
-                let y = if w == 1 {
-                    wins += 1;
-                    1.0
-                } else {
-                    0.0
-                };
-                sum_pred += p_true;
-                brier_model_sum += (p_true - y).powi(2);
-                if let Some(px) = fill_price_vwap {
-                    if px.is_finite() && px > 0.0 && px < 1.0 {
-                        brier_market_sum += (px - y).powi(2);
-                        brier_market_n += 1;
-                    }
-                }
-                let idx = ((p_true.clamp(0.0, 0.999999) * 10.0).floor() as usize).min(9);
-                bin_counts[idx] += 1;
-                bin_pred_sum[idx] += p_true;
-                bin_win_sum[idx] += y;
-                let pnl = net_pnl.unwrap_or(0.0);
-                pnl_vals.push(pnl);
-                running += pnl;
-                if running > peak {
-                    peak = running;
-                }
-                let dd = peak - running;
-                if dd > m.max_drawdown_usd {
-                    m.max_drawdown_usd = dd;
-                }
-                if attribution.as_deref() == Some("ADVERSE_SELECTION") {
-                    m.adverse_selection_count += 1;
-                }
-            }
+        let (w, p_true, net_pnl, attribution, fill_price_vwap) = row?;
+        m.settled_trades += 1;
+        let y = if w == 1 {
+            wins += 1;
+            1.0
         } else {
-            m.skipped_trades += 1;
-            if skip_reason
-                .as_deref()
-                .map(|s| s.contains("SOFT_BAN") || s.contains("WATCHDOG"))
-                .unwrap_or(false)
-            {
-                m.blocked_by_bandit += 1;
+            0.0
+        };
+        sum_pred += p_true;
+        brier_model_sum += (p_true - y).powi(2);
+        if let Some(px) = fill_price_vwap {
+            if px.is_finite() && px > 0.0 && px < 1.0 {
+                brier_market_sum += (px - y).powi(2);
+                brier_market_n += 1;
             }
+        }
+        let idx = ((p_true.clamp(0.0, 0.999999) * 10.0).floor() as usize).min(9);
+        bin_counts[idx] += 1;
+        bin_pred_sum[idx] += p_true;
+        bin_win_sum[idx] += y;
+        let pnl = net_pnl.unwrap_or(0.0);
+        pnl_vals.push(pnl);
+        running += pnl;
+        if running > peak {
+            peak = running;
+        }
+        let dd = peak - running;
+        if dd > m.max_drawdown_usd {
+            m.max_drawdown_usd = dd;
+        }
+        if attribution.as_deref() == Some("ADVERSE_SELECTION") {
+            m.adverse_selection_count += 1;
         }
     }
 
@@ -759,48 +819,73 @@ pub fn compute_live_daily_stats(conn: &Connection, utc_day: &str) -> Result<Live
         ..Default::default()
     };
     let mut stmt = conn.prepare(
-        "SELECT status, requested_notional_usd, filled_cost_usd, estimated_fee_usd, won, net_pnl FROM live_orders WHERE utc_day = ?1",
+        r#"
+        SELECT utc_day, status, requested_notional_usd, filled_cost_usd, estimated_fee_usd, won, net_pnl
+        FROM live_orders
+        WHERE utc_day = ?1
+           OR status IN ('RESERVED', 'SUBMITTING', 'LIVE', 'DELAYED', 'AMBIGUOUS_TIMEOUT')
+           OR (status IN ('FILLED', 'MATCHED') AND won IS NULL)
+        "#,
     )?;
     let rows = stmt.query_map(params![utc_day], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, Option<f64>>(1)?,
-            r.get::<_, f64>(2)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<f64>>(2)?,
             r.get::<_, f64>(3)?,
-            r.get::<_, Option<i64>>(4)?,
-            r.get::<_, Option<f64>>(5)?,
+            r.get::<_, f64>(4)?,
+            r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<f64>>(6)?,
         ))
     })?;
 
     for row in rows {
-        let (status, req_notional, filled_cost, est_fee, won, net_pnl) = row?;
+        let (row_day, status, req_notional, filled_cost, est_fee, won, net_pnl) = row?;
+        let is_today = row_day == utc_day;
         match status.as_str() {
             "RESERVED" | "SUBMITTING" | "LIVE" | "DELAYED" => {
-                stats.submitted_count += 1;
+                if is_today {
+                    stats.submitted_count += 1;
+                }
                 stats.open_exposure_usd += req_notional.unwrap_or(0.0).max(0.0);
             }
             "AMBIGUOUS_TIMEOUT" => {
-                stats.submitted_count += 1;
+                if is_today {
+                    stats.submitted_count += 1;
+                }
                 stats.ambiguous_count += 1;
                 stats.open_exposure_usd += req_notional.unwrap_or(0.0).max(0.0);
             }
             "FILLED" | "MATCHED" => {
-                stats.submitted_count += 1;
-                stats.filled_count += 1;
+                if is_today {
+                    stats.submitted_count += 1;
+                    stats.filled_count += 1;
+                }
                 if won.is_some() {
-                    stats.realized_pnl_usd += net_pnl.unwrap_or(0.0);
+                    if is_today {
+                        stats.realized_pnl_usd += net_pnl.unwrap_or(0.0);
+                    }
                 } else {
-                    stats.open_exposure_usd += (filled_cost + est_fee).max(0.0);
+                    let eff_cost = if status == "MATCHED" && filled_cost <= 0.0 {
+                        req_notional.unwrap_or(0.0).max(0.0)
+                    } else {
+                        (filled_cost + est_fee).max(0.0)
+                    };
+                    stats.open_exposure_usd += eff_cost;
                 }
             }
             "REJECTED" | "UNMATCHED" | "FAILED_BUILD" | "FAILED_SIGN" => {
-                stats.submitted_count += 1;
-                if status != "UNMATCHED" {
-                    stats.rejected_count += 1;
+                if is_today {
+                    stats.submitted_count += 1;
+                    if status != "UNMATCHED" {
+                        stats.rejected_count += 1;
+                    }
                 }
             }
             _ => {
-                stats.skipped_count += 1;
+                if is_today {
+                    stats.skipped_count += 1;
+                }
             }
         }
     }
@@ -1144,6 +1229,39 @@ mod tests {
         let rows = recent_live_orders(&conn, 10).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].live_uid, "l-skip");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_midnight_ambiguous_and_matched_zero_fill_exposure_preserved() {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pm_shadow_xmid_test_{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        let db_str = dir.join("shadow.db").to_string_lossy().to_string();
+        let conn = init_db(&db_str).unwrap();
+
+        // Yesterday's AMBIGUOUS_TIMEOUT and MATCHED (0 fill_cost fallback) must still block/reserve today
+        conn.execute(
+            r#"INSERT INTO live_orders (
+                live_uid, shadow_trade_uid, window_id, direction, asset_id, is_v2_position,
+                order_type, status, limit_price, requested_shares, requested_notional_usd,
+                best_ask_at_sig, p_true, min_edge_used, fee_rate, filled_shares, filled_cost_usd,
+                estimated_fee_usd, utc_day, created_at, updated_at
+            ) VALUES
+            ('x-1','sc-1','w1','UP','1',1,'FAK','AMBIGUOUS_TIMEOUT',0.90,5.0,2.50,0.90,0.95,0.01,0.01,0.0,0.0,0.0,'2026-12-31',1.0,1.0),
+            ('x-2','sc-2','w2','DOWN','2',1,'FAK','MATCHED',0.90,5.0,2.10,0.90,0.95,0.01,0.01,0.0,0.0,0.0,'2027-01-01',2.0,2.0)"#,
+            [],
+        )
+        .unwrap();
+
+        let next_day = compute_live_daily_stats(&conn, "2027-01-01").unwrap();
+        assert_eq!(next_day.ambiguous_count, 1);
+        assert_eq!(next_day.submitted_count, 1); // only today's row counts in submitted_count
+        assert!((next_day.open_exposure_usd - 4.60).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

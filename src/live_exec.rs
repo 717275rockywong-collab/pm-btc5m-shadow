@@ -28,6 +28,7 @@ pub struct LiveOrderRequest {
     pub direction: &'static str,
     pub asset_id: String,
     pub is_v2_position: bool,
+    pub neg_risk: bool,
     pub tick_size: f64,
     pub market_min_size: f64,
     pub best_ask_at_sig: f64,
@@ -214,6 +215,36 @@ impl LiveExecutor {
         }
         let cfg = &state.cfg;
         let now_ts = now_sec();
+
+        // 0. Crash-recovery sweep: escalate stranded SUBMITTING -> AMBIGUOUS_TIMEOUT and RESERVED -> FAILED_BUILD
+        let (stranded_submitting, stranded_reserved) = {
+            let mut inner = state.inner.lock().unwrap();
+            let sub_cnt = inner
+                .db
+                .execute(
+                    "UPDATE live_orders SET status = 'AMBIGUOUS_TIMEOUT', error_msg = COALESCE(error_msg, 'Stranded SUBMITTING on restart; manual verification required'), updated_at = ?1 WHERE status = 'SUBMITTING'",
+                    params![now_ts],
+                )
+                .unwrap_or(0);
+            let res_cnt = inner
+                .db
+                .execute(
+                    "UPDATE live_orders SET status = 'FAILED_BUILD', error_msg = COALESCE(error_msg, 'Stranded RESERVED on restart before submit'), updated_at = ?1 WHERE status = 'RESERVED'",
+                    params![now_ts],
+                )
+                .unwrap_or(0);
+            if sub_cnt > 0 || res_cnt > 0 {
+                inner.metrics_cache = None;
+            }
+            (sub_cnt, res_cnt)
+        };
+        if stranded_submitting > 0 || stranded_reserved > 0 {
+            let msg = format!(
+                "Live startup recovery: escalated {stranded_submitting} SUBMITTING->AMBIGUOUS_TIMEOUT, cleaned {stranded_reserved} RESERVED->FAILED_BUILD"
+            );
+            warn!("[LIVE] {msg}");
+            log_live_event(state, "LIVE_STARTUP_RECOVERY", "WARN", &msg);
+        }
 
         let unauth = match ClobClient::new(&cfg.live_clob_host, ClobConfig::default()) {
             Ok(c) => c,
@@ -531,11 +562,47 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
         return;
     }
 
-    // 5. Persist RESERVED row before building/signing/posting
+    // 4b. Re-check signal staleness after potential async geoblock refresh
+    let post_geo_ts = now_sec();
+    if req.signal_ts <= 0.0 || (post_geo_ts - req.signal_ts) > 2.5 {
+        record_skip_once(
+            &state,
+            &req,
+            &utc_day,
+            "SKIPPED_STALE_SIGNAL",
+            &format!(
+                "Signal too old after geoblock check ({:.2}s > 2.50s)",
+                post_geo_ts - req.signal_ts
+            ),
+            post_geo_ts,
+        );
+        return;
+    }
+
+    // 5. Atomically re-check idempotency, ambiguous lock, and daily loss budget before RESERVED insert
     let live_uid = format!("live-{}", Uuid::new_v4());
     {
         let mut inner = state.inner.lock().unwrap();
         if db::has_active_live_order_for_window(&inner.db, &req.window_id).unwrap_or(true) {
+            return;
+        }
+        let fresh_stats = match db::compute_live_daily_stats(&inner.db, &utc_day) {
+            Ok(s) => s,
+            Err(e) => {
+                error!("[LIVE] DB daily stats re-check failed (fail-closed): {e}");
+                return;
+            }
+        };
+        if fresh_stats.ambiguous_count > 0 {
+            return;
+        }
+        let rem_budget =
+            cfg.live_max_daily_loss_usd + fresh_stats.realized_pnl_usd - fresh_stats.open_exposure_usd;
+        if !rem_budget.is_finite() || plan.total_reserved_usd > rem_budget + 1e-9 {
+            warn!(
+                "[LIVE] Skipping order under lock: reserved=${:.2} > remaining_budget=${:.2}",
+                plan.total_reserved_usd, rem_budget
+            );
             return;
         }
         let res = inner.db.execute(
@@ -562,7 +629,7 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
                 req.min_edge_used,
                 req.fee_rate,
                 utc_day,
-                now_ts,
+                post_geo_ts,
             ],
         );
         if let Err(e) = res {
@@ -599,6 +666,7 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
     };
     let sdk_tick = quantize_tick_size(plan.tick_size_f64);
     client.set_tick_size(asset_u256, sdk_tick);
+    client.set_neg_risk(asset_u256, req.neg_risk);
 
     let ord_type = if cfg.live_order_type == "FOK" {
         OrderType::FOK
@@ -611,17 +679,24 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
     } else {
         builder.token_id(asset_u256)
     };
-    let signable = match builder
-        .side(Side::Buy)
-        .price(price_dec)
-        .size(size_dec)
-        .order_type(ord_type)
-        .build()
-        .await
+    let signable = match tokio::time::timeout(
+        Duration::from_secs(5),
+        builder
+            .side(Side::Buy)
+            .price(price_dec)
+            .size(size_dec)
+            .order_type(ord_type)
+            .build(),
+    )
+    .await
     {
-        Ok(o) => o,
-        Err(e) => {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
             finalize_live_error(&state, &live_uid, "FAILED_BUILD", &format!("Order build failed: {e}"));
+            return;
+        }
+        Err(_) => {
+            finalize_live_error(&state, &live_uid, "FAILED_BUILD", "Order build timed out (5s)");
             return;
         }
     };
@@ -638,10 +713,14 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
             return;
         }
     };
-    let signed = match client.sign(&signer, signable).await {
-        Ok(s) => s,
-        Err(e) => {
+    let signed = match tokio::time::timeout(Duration::from_secs(5), client.sign(&signer, signable)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             finalize_live_error(&state, &live_uid, "FAILED_SIGN", &format!("Order sign failed: {e}"));
+            return;
+        }
+        Err(_) => {
+            finalize_live_error(&state, &live_uid, "FAILED_SIGN", "Order sign timed out (5s)");
             return;
         }
     };
@@ -682,10 +761,10 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
         }
         Ok(Err(e)) => {
             let err_text = format!("{e}");
-            let is_geo_block = e
+            let http_code = e
                 .downcast_ref::<ClobHttpStatus>()
-                .map(|s| matches!(s.status_code.as_u16(), 403 | 451))
-                .unwrap_or(false)
+                .map(|s| s.status_code.as_u16());
+            let is_geo_block = matches!(http_code, Some(403 | 451))
                 || err_text.to_ascii_lowercase().contains("geoblock")
                 || err_text.to_ascii_lowercase().contains("restricted");
             if is_geo_block {
@@ -693,10 +772,11 @@ pub async fn submit_plan_c_order(state: AppState, req: LiveOrderRequest) {
                     .live_executor
                     .disarm(format!("HTTP_RESTRICTED: {err_text}"));
             }
-            let status_label = if e.downcast_ref::<ClobHttpStatus>().is_some() {
+            // Only explicit HTTP 4xx proves the matching engine rejected the order;
+            // HTTP 5xx and transport drops could still have executed server-side.
+            let status_label = if matches!(http_code, Some(400..=499)) {
                 "REJECTED"
             } else {
-                // Transport drop without HTTP response could still have reached matching engine
                 "AMBIGUOUS_TIMEOUT"
             };
             let mut inner = state.inner.lock().unwrap();
@@ -951,8 +1031,9 @@ pub fn compute_limit_order_plan(
     let mut cap_price = floor_to_tick(raw_cap, tick);
 
     // Step down until worst-case fill at cap_price preserves required EV floor
+    let max_steps = ((slip_cap / tick).ceil() as usize + 5).min(2000);
     let mut guard = 0usize;
-    while cap_price >= best_ask_at_sig - 1e-9 && guard < 200 {
+    while cap_price >= best_ask_at_sig - 1e-9 && guard < max_steps {
         let fee = dynamic_taker_fee_with_rate(cap_price, fee_rate);
         if net_ev(p_true, cap_price, fee, 0.0) >= min_edge_used {
             break;
@@ -961,7 +1042,12 @@ pub fn compute_limit_order_plan(
         guard += 1;
     }
 
-    if cap_price < tick || cap_price > 1.0 - tick || cap_price < best_ask_at_sig - 1e-9 {
+    let final_fee_check = dynamic_taker_fee_with_rate(cap_price, fee_rate);
+    if cap_price < tick
+        || cap_price > 1.0 - tick
+        || cap_price < best_ask_at_sig - 1e-9
+        || net_ev(p_true, cap_price, final_fee_check, 0.0) + 1e-12 < min_edge_used
+    {
         return Err((
             "SKIPPED_NO_EV_AT_CAP",
             format!(
@@ -1136,5 +1222,24 @@ mod tests {
         let exec = LiveExecutor::from_config(&cfg);
         assert!(!exec.is_armed());
         assert_eq!(exec.mode_label(), "SHADOW_READ_ONLY");
+    }
+
+    #[test]
+    fn order_plan_fine_tick_post_loop_ev_check() {
+        // Fine 0.0001 tick: 0.02 / 0.0001 = 200 steps — dynamic max_steps handles stepping all the way down cleanly
+        let plan = compute_limit_order_plan(
+            0.50, 0.542, 0.039, 0.01, 5.00, 0.0001, 5.0, 0.75, 0.02, 10.0, 5.0, false, 6.0, 0.0, 0.0,
+        )
+        .expect("fine tick should step down >200 steps cleanly");
+        assert!((plan.cap_price - 0.50).abs() < 0.001);
+        let fee = dynamic_taker_fee_with_rate(plan.cap_price, 0.01);
+        assert!(net_ev(0.542, plan.cap_price, fee, 0.0) + 1e-12 >= 0.039);
+
+        // If p_true fails min_edge even at best_ask, MUST reject with SKIPPED_NO_EV_AT_CAP
+        let err = compute_limit_order_plan(
+            0.50, 0.51, 0.039, 0.01, 5.00, 0.0001, 5.0, 0.75, 0.02, 10.0, 5.0, false, 6.0, 0.0, 0.0,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "SKIPPED_NO_EV_AT_CAP");
     }
 }

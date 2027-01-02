@@ -85,8 +85,8 @@ impl EwmaVolTracker {
             ret_sq_15s: VecDeque::with_capacity(600),
             ret_sq_60s: VecDeque::with_capacity(600),
             var_1m: VecDeque::with_capacity(240),
-            history: VecDeque::with_capacity(900),
-            max_history: 900,
+            history: VecDeque::with_capacity(360),
+            max_history: 360,
             updates: 0,
         }
     }
@@ -171,6 +171,7 @@ impl EwmaVolTracker {
             return;
         }
         let floor_var = self.sigma_min * self.sigma_min;
+        let mut rolled_minute = false;
         let min_bucket = sec / 60;
         if let (Some(prev_m), Some(prev_mp)) = (self.last_minute_bucket, self.last_minute_price) {
             if min_bucket > prev_m {
@@ -183,6 +184,7 @@ impl EwmaVolTracker {
                 self.var_1m.push_back(v_1m);
                 self.last_minute_bucket = Some(min_bucket);
                 self.last_minute_price = Some(price);
+                rolled_minute = true;
             }
         } else {
             self.last_minute_bucket = Some(min_bucket);
@@ -238,11 +240,13 @@ impl EwmaVolTracker {
                 }
             }
 
-            let sig = self.short_term_sigma();
-            if self.history.len() >= self.max_history {
-                self.history.pop_front();
+            if rolled_minute {
+                let sig = self.short_term_sigma();
+                if self.history.len() >= self.max_history {
+                    self.history.pop_front();
+                }
+                self.history.push_back(sig);
             }
-            self.history.push_back(sig);
             self.updates += 1;
         } else {
             self.prices_1s.push_back((sec, price));
@@ -375,7 +379,8 @@ impl EwmaVolTracker {
         eff_var.max(floor_var).sqrt()
     }
 
-    /// Sigma used by the pricing engine (legacy boolean selector preserved for backwards compatibility).
+    /// Sigma used by the pricing engine (legacy boolean selector preserved for unit tests).
+    #[cfg(test)]
     pub fn pricing_sigma(&self, har_floor: bool) -> f64 {
         if har_floor {
             self.current_sigma()
@@ -1324,5 +1329,20 @@ mod tests {
         assert!((d2_n - d2_t).abs() < 1e-12);
         assert!((p_n - normal_cdf(d2_n)).abs() < 1e-12);
         assert!(p_n > p_t, "normal CDF ({p_n:.5}) should exceed fat-tailed Student-t ({p_t:.5}) deep in-the-money");
+    }
+
+    #[test]
+    fn ewma_vol_tracker_history_only_pushes_on_rolled_minute() {
+        let mut vt = EwmaVolTracker::new(0.96, 0.000025);
+        // Feed 180 seconds (3 minutes) of 1s ticks -> history should hold ~2-3 entries, NOT 180 entries
+        for s in 0..180 {
+            let px = 1600.0 + ((s % 5) as f64) * 0.2;
+            vt.update_1s(px, 1_000_000 + s);
+        }
+        assert!(
+            vt.history.len() <= 4,
+            "expected 1m-cadence history (<=4 entries for 3m), got {}",
+            vt.history.len()
+        );
     }
 }

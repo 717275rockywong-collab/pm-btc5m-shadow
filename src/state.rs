@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v12.4-twap-lock-4asset";
+pub const STRATEGY_VERSION: &str = "plan-c-v12.5-twap-lock-4asset";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
@@ -155,10 +155,13 @@ impl ExtraAssetState {
     }
 
     pub fn record_price_1s(&mut self, sec: i64, price: f64) {
-        if price <= 0.0 {
+        if price <= 0.0 || !price.is_finite() {
             return;
         }
         if let Some((last_sec, last_p)) = self.price_history_1s.back_mut() {
+            if sec < *last_sec {
+                return;
+            }
             if *last_sec == sec {
                 *last_p = price;
                 return;
@@ -209,8 +212,11 @@ impl ExtraAssetState {
         }
         let q = &mut self.perp_hist;
         if let Some((last_ts, last_mid)) = q.back_mut() {
+            if ts < *last_ts {
+                return;
+            }
             if (ts - *last_ts) < 0.015 {
-                *last_ts = ts;
+                // Keep bucket anchor timestamp fixed so high-frequency bursts still append history samples
                 *last_mid = mid;
                 return;
             }
@@ -488,24 +494,42 @@ impl ActiveWindow {
     pub fn record_best_asks(&mut self, ts: f64) {
         if let Some(a) = self.up_asks.first() {
             if a.price.is_finite() && a.price > 0.0 && a.price < 1.0 {
-                self.up_ask_hist.push_back((ts, a.price));
-                while let Some(&(t, _)) = self.up_ask_hist.front() {
-                    if ts - t > 3.5 || self.up_ask_hist.len() > 200 {
-                        self.up_ask_hist.pop_front();
-                    } else {
-                        break;
+                let skip = self
+                    .up_ask_hist
+                    .back()
+                    .map(|&(last_ts, last_px)| {
+                        (last_px - a.price).abs() < 1e-12 && (ts - last_ts) < 0.10
+                    })
+                    .unwrap_or(false);
+                if !skip {
+                    self.up_ask_hist.push_back((ts, a.price));
+                    while let Some(&(t, _)) = self.up_ask_hist.front() {
+                        if ts - t > 3.5 || self.up_ask_hist.len() > 200 {
+                            self.up_ask_hist.pop_front();
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
         }
         if let Some(a) = self.down_asks.first() {
             if a.price.is_finite() && a.price > 0.0 && a.price < 1.0 {
-                self.down_ask_hist.push_back((ts, a.price));
-                while let Some(&(t, _)) = self.down_ask_hist.front() {
-                    if ts - t > 3.5 || self.down_ask_hist.len() > 200 {
-                        self.down_ask_hist.pop_front();
-                    } else {
-                        break;
+                let skip = self
+                    .down_ask_hist
+                    .back()
+                    .map(|&(last_ts, last_px)| {
+                        (last_px - a.price).abs() < 1e-12 && (ts - last_ts) < 0.10
+                    })
+                    .unwrap_or(false);
+                if !skip {
+                    self.down_ask_hist.push_back((ts, a.price));
+                    while let Some(&(t, _)) = self.down_ask_hist.front() {
+                        if ts - t > 3.5 || self.down_ask_hist.len() > 200 {
+                            self.down_ask_hist.pop_front();
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -670,6 +694,8 @@ pub struct InnerState {
     pub extra_assets: HashMap<String, ExtraAssetState>,
     /// Committed/in-flight USD exposure per "{ledger_type}:{bucket_open_sec}" across all assets
     pub bucket_exposure_usd: HashMap<String, f64>,
+    /// Committed/in-flight trade count per "{ledger_type}:{bucket_open_sec}" across all assets
+    pub bucket_trade_count: HashMap<String, usize>,
 }
 
 impl InnerState {
@@ -742,10 +768,13 @@ impl InnerState {
     }
 
     pub fn record_price_1s(&mut self, sec: i64, price: f64) {
-        if price <= 0.0 {
+        if price <= 0.0 || !price.is_finite() {
             return;
         }
         if let Some((last_sec, last_p)) = self.price_history_1s.back_mut() {
+            if sec < *last_sec {
+                return;
+            }
             if *last_sec == sec {
                 *last_p = price;
                 return;
@@ -797,15 +826,20 @@ impl InnerState {
         if !mid.is_finite() || mid <= 0.0 {
             return;
         }
-        self.perp_last_recv_ts = ts;
+        if ts > self.perp_last_recv_ts {
+            self.perp_last_recv_ts = ts;
+        }
         let q = if is_btc {
             &mut self.perp_btc_hist
         } else {
             &mut self.perp_asset_hist
         };
         if let Some((last_ts, last_mid)) = q.back_mut() {
+            if ts < *last_ts {
+                return;
+            }
             if (ts - *last_ts) < 0.015 {
-                *last_ts = ts;
+                // Keep bucket anchor timestamp fixed so high-frequency bursts still append history samples
                 *last_mid = mid;
                 return;
             }
@@ -992,6 +1026,7 @@ impl AppState {
 
         let mut filled_window_dir = HashMap::new();
         let mut bucket_exposure_usd: HashMap<String, f64> = HashMap::new();
+        let mut bucket_trade_count: HashMap<String, usize> = HashMap::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT ledger_type, window_id, direction, COALESCE(notional_usd, 0.0), settled_ts FROM paper_trades WHERE fill_status = 'FILLED' AND ledger_type IN ('plan_b', 'plan_c') AND (settled_ts IS NULL OR signal_ts >= ?1)",
         ) {
@@ -1006,11 +1041,11 @@ impl AppState {
             }) {
                 for row in rows.flatten() {
                     filled_window_dir.insert(format!("{}:{}", row.0, row.1), row.2);
-                    if row.4.is_none() && row.3.is_finite() && row.3 > 0.0 {
-                        if let Some(open_sec) = bucket_sec_from_window_id(&row.1) {
-                            *bucket_exposure_usd
-                                .entry(format!("{}:{}", row.0, open_sec))
-                                .or_insert(0.0) += row.3;
+                    if let Some(open_sec) = bucket_sec_from_window_id(&row.1) {
+                        let bkt_key = format!("{}:{}", row.0, open_sec);
+                        *bucket_trade_count.entry(bkt_key.clone()).or_insert(0) += 1;
+                        if row.4.is_none() && row.3.is_finite() && row.3 > 0.0 {
+                            *bucket_exposure_usd.entry(bkt_key).or_insert(0.0) += row.3;
                         }
                     }
                 }
@@ -1099,7 +1134,7 @@ impl AppState {
             "FEED_RECOVERED",
             "INFO",
             &format!(
-                "Shadow engine {} (asset={}, extra={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + vol={} + smin={:.2}bp + dist={}({}) + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, sp<={:.2}, confirm={:.1}s, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}% (5m_bkt<={:.2}%), maker=[{:.2},{:.2}]<={:.0}s",
+                "Shadow engine {} (asset={}, extra={}, fee={:.2}%, epoch={}, 50/50 BN USDT+USDC + +{}s Chainlink TWAP60 lag + vol={} + smin={:.2}bp + dist={}({}) + CEX 5s/15s reversal guard + 3-stage exec latency sign=[{},{}]ms/probe={}/queue=[{},{}]ms/tail={:.0}%+[{},{}]ms) started (READ-ONLY). Bankroll=${:.2}, win=[{:.0},{:.0}]s, price=[{:.2},{:.2}], hi_max_s={:.0}s, edge={:.3}/{:.3}(>60s), alpha={:.2}, sp<={:.2}, confirm={:.1}s, max_slip={:.2}, cap={:.2}%/{:.2}%/{:.2}% (5m_bkt<={:.2}%, max_n={}), maker=[{:.2},{:.2}]<={:.0}s",
                 STRATEGY_VERSION,
                 cfg.asset_upper(),
                 extra_label,
@@ -1134,6 +1169,7 @@ impl AppState {
                 cfg.max_value_exposure_pct * 100.0,
                 cfg.max_high_price_exposure_pct * 100.0,
                 cfg.max_bucket_exposure_pct * 100.0,
+                cfg.max_trades_per_bucket,
                 cfg.maker_price_min,
                 cfg.maker_price_max,
                 cfg.maker_max_secs,
@@ -1203,6 +1239,7 @@ impl AppState {
                     started_at_ts: now_ts,
                     extra_assets,
                     bucket_exposure_usd,
+                    bucket_trade_count,
                 })),
             },
             notify_rx,
@@ -1392,6 +1429,7 @@ mod tests {
             started_at_ts: 0.0,
             extra_assets: HashMap::new(),
             bucket_exposure_usd: HashMap::new(),
+            bucket_trade_count: HashMap::new(),
         };
 
         // Populate [1000 - 64 ..= 1000 - 5] with 50000.0 (verified +5s Chainlink lag) and
@@ -1544,5 +1582,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perp_tick_burst_preserves_history_and_detects_crash() {
+        let mut ea = ExtraAssetState::new("btc".to_string(), 0.96, 0.000025);
+        // Simulate continuous 100Hz ticks (every 10ms) plunging -5 bps over 0.5s
+        for i in 0..=50 {
+            let ts = 1000.0 + i as f64 * 0.010;
+            let mid = 50000.0 - i as f64 * 0.50; // -$25 (-5 bps)
+            ea.record_perp_tick(ts, mid);
+        }
+        let adv = ea.perp_adverse_move_bps("UP", 1000.51, 0.45);
+        assert!(adv > 4.0, "expected >4 bps adverse perp move during 100Hz burst, got {adv}");
+        // Out-of-order stale tick must be ignored
+        ea.record_perp_tick(1000.40, 50500.0);
+        let adv_after = ea.perp_adverse_move_bps("UP", 1000.51, 0.45);
+        assert!((adv_after - adv).abs() < 1e-9);
     }
 }

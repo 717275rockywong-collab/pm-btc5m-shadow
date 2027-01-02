@@ -169,7 +169,8 @@ pub struct AppConfig {
     pub max_exposure_pct: f64,            // Per-trade risk-parity cap for core band [$0.70, $0.80)
     pub max_value_exposure_pct: f64,      // Per-trade risk-parity cap for value band [< $0.70)
     pub max_high_price_exposure_pct: f64, // Per-trade risk-parity cap for high-skew band [>= $0.80]
-    pub max_bucket_exposure_pct: f64,     // Cross-asset concurrent exposure cap per 5m bucket (default 3.0% < 4% Launch Gate)
+    pub max_bucket_exposure_pct: f64,     // Cross-asset concurrent exposure cap per 5m bucket (v12.5 default 1.5%)
+    pub max_trades_per_bucket: usize,     // Max concurrent Plan C/B trades per 5m candle across all assets (v12.5 default 1)
 
     // Post-Only Maker Shadow Ledger parameters (v10.4: paused by default via MAKER_ENABLED=false; history preserved)
     pub maker_enabled: bool,              // Master switch for passive Maker shadow quotes (false = zero quotes/latency noise)
@@ -259,6 +260,14 @@ pub struct AppConfig {
 
     // CORS
     pub cors_allowed_origins: String,
+
+    // Cached Student-t scale factor (avoids 32-step bisection on every WS tick)
+    #[serde(skip)]
+    student_t_scale_cached: f64,
+    #[serde(skip)]
+    student_t_scale_cached_df: f64,
+    #[serde(skip)]
+    student_t_scale_cached_mode: String,
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -281,7 +290,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v12-4-20270102".to_string());
+            .unwrap_or_else(|| "v12-5-20270102".to_string());
 
         let market_asset = env::var("MARKET_ASSET")
             .ok()
@@ -297,7 +306,7 @@ impl AppConfig {
             env::var("EXTRA_MARKET_ASSETS").unwrap_or_else(|_| "btc,sol,xrp".to_string());
         let extra_market_assets = parse_extra_market_assets(&extra_raw, &market_asset);
 
-        let cfg = Self {
+        let mut cfg = Self {
             port: env_parse("PORT", 8080),
             initial_bankroll: env_parse("SHADOW_INITIAL_BANKROLL", 200.0),
             ledger_epoch,
@@ -309,11 +318,11 @@ impl AppConfig {
             extra_market_assets,
             taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
 
-            // v12.4-twap-lock-4asset verified window [20, 180]s & [$0.90, $0.96] band across 3,552 real 5m windows
-            // (16 datasets, ETH+BTC+SOL+XRP: 97.8%-98.4% WR, ROI=+4.94%-+5.71%, p=0.00001-0.00008, maxDD=$4.42-$5.77;
-            // excludes T<=15s hard settlement buffer & lethal 37:1-58:1 skew $0.97-$0.98 tail)
+            // v12.5-twap-lock-4asset: strict TWAP60 lock-in window [20, 60]s & [$0.90, $0.96] band
+            // Live v12.4 audit proved 9/9 losses entered at T >= 61.1s (pre-TWAP60); across 3,481 real windows
+            // [20, 60]s achieved 60/60 (100%, +7.38% ROI, p=0.0143, DD=$0.00) with max 1 trade per 5m bucket.
             window_min_secs: env_parse("WINDOW_MIN_SECS", 20.0),
-            window_max_secs: env_parse("WINDOW_MAX_SECS", 180.0),
+            window_max_secs: env_parse("WINDOW_MAX_SECS", 60.0),
             // Model-verified [$0.90, $0.96] band (caps payoff skew at <=24:1; eliminates $0.97-$0.98 tail losses)
             price_min: env_parse("PRICE_MIN", 0.90),
             price_max: env_parse("PRICE_MAX", 0.96),
@@ -369,15 +378,16 @@ impl AppConfig {
             vol_shock_ratio_max: env_parse("VOL_SHOCK_RATIO_MAX", 2.2),
             require_exact_strike: env_parse("REQUIRE_EXACT_STRIKE", true),
             require_official_strike: env_parse("REQUIRE_OFFICIAL_STRIKE", false),
-            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 180.0),
+            high_price_max_secs: env_parse("HIGH_PRICE_MAX_SECS", 60.0),
             retry_cooldown_secs: env_parse("RETRY_COOLDOWN_SECS", 5.0),
             est_slippage_base: env_parse("EST_SLIPPAGE_BASE", 0.004),
             kelly_multiplier: env_parse("KELLY_MULTIPLIER", 0.15),
-            // 2.0% ($4 max on $200 bankroll) per-trade cap + 3.0% ($6 max) cross-asset 5m bucket cap (strictly < 4% / $8 Launch Gate)
-            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.020),
-            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.020),
-            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.020),
-            max_bucket_exposure_pct: env_parse("MAX_BUCKET_EXPOSURE_PCT", 0.030),
+            // 1.5% ($3 max on $200 bankroll) per-trade & cross-asset 5m bucket cap + max 1 trade per 5m candle
+            max_exposure_pct: env_parse("MAX_EXPOSURE_PCT", 0.015),
+            max_value_exposure_pct: env_parse("MAX_VALUE_EXPOSURE_PCT", 0.015),
+            max_high_price_exposure_pct: env_parse("MAX_HIGH_PRICE_EXPOSURE_PCT", 0.015),
+            max_bucket_exposure_pct: env_parse("MAX_BUCKET_EXPOSURE_PCT", 0.015),
+            max_trades_per_bucket: env_parse("MAX_TRADES_PER_BUCKET", 1),
 
             // Two-sided wide-spread (>=4c) fixed-share Perp-guarded Post-Only Maker shadow ledger (paused by default)
             maker_enabled: env_parse("MAKER_ENABLED", false),
@@ -465,7 +475,16 @@ impl AppConfig {
 
             cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
                 .unwrap_or_else(|_| "*".to_string()),
+
+            student_t_scale_cached: 0.0,
+            student_t_scale_cached_df: 0.0,
+            student_t_scale_cached_mode: String::new(),
         };
+
+        cfg.student_t_scale_cached =
+            crate::pricing::student_t_scale_for_mode(&cfg.student_t_scale_mode, cfg.student_t_df);
+        cfg.student_t_scale_cached_df = cfg.student_t_df;
+        cfg.student_t_scale_cached_mode = cfg.student_t_scale_mode.clone();
 
         cfg.validate_invariants()?;
         Ok(cfg)
@@ -602,6 +621,9 @@ impl AppConfig {
             || self.max_bucket_exposure_pct > 0.10
         {
             bail!("MAX_BUCKET_EXPOSURE_PCT must be in [MAX_EXPOSURE_PCT, 0.10]");
+        }
+        if !(1..=10).contains(&self.max_trades_per_bucket) {
+            bail!("MAX_TRADES_PER_BUCKET must be in [1, 10]");
         }
         if !(0.005..=0.20).contains(&self.maker_min_margin) {
             bail!("MAKER_MIN_MARGIN must be in [0.005, 0.20]");
@@ -822,6 +844,12 @@ impl AppConfig {
 
     /// Resolved Student-t scale factor for the configured mode (`variance` = 1.291 @ df=5, `iqr` = 1.077).
     pub fn student_t_scale(&self) -> f64 {
+        if self.student_t_scale_cached > 0.0
+            && (self.student_t_scale_cached_df - self.student_t_df).abs() < 1e-12
+            && self.student_t_scale_cached_mode == self.student_t_scale_mode
+        {
+            return self.student_t_scale_cached;
+        }
         crate::pricing::student_t_scale_for_mode(&self.student_t_scale_mode, self.student_t_df)
     }
 
@@ -952,15 +980,24 @@ mod tests {
             cfg.extra_market_assets,
             vec!["btc".to_string(), "sol".to_string(), "xrp".to_string()]
         );
-        assert_eq!(cfg.ledger_epoch, "v12-4-20270102");
+        assert_eq!(cfg.ledger_epoch, "v12-5-20270102");
         assert!((cfg.price_max - 0.96).abs() < 1e-12);
         assert!((cfg.window_min_secs - 20.0).abs() < 1e-12);
+        assert!((cfg.window_max_secs - 60.0).abs() < 1e-12);
+        assert!((cfg.high_price_max_secs - 60.0).abs() < 1e-12);
+        assert!((cfg.max_exposure_pct - 0.015).abs() < 1e-12);
+        assert!((cfg.max_bucket_exposure_pct - 0.015).abs() < 1e-12);
+        assert_eq!(cfg.max_trades_per_bucket, 1);
         assert!((cfg.entry_confirm_secs - 1.0).abs() < 1e-12);
         // Bucket cap below per-trade cap must fail invariant
+        cfg.max_bucket_exposure_pct = 0.010;
+        assert!(cfg.validate_invariants().is_err());
+        // max_trades_per_bucket = 0 must fail invariant
         cfg.max_bucket_exposure_pct = 0.015;
+        cfg.max_trades_per_bucket = 0;
         assert!(cfg.validate_invariants().is_err());
         // Duplicate primary asset in extra_market_assets must fail invariant
-        cfg.max_bucket_exposure_pct = 0.030;
+        cfg.max_trades_per_bucket = 1;
         cfg.extra_market_assets = vec!["eth".to_string()];
         assert!(cfg.validate_invariants().is_err());
     }

@@ -59,6 +59,7 @@ pub fn classify_bucket(vol_quantile: f64, time_remaining_s: f64) -> (&'static st
     (vol_regime, time_regime, format!("{vol_regime}_{time_regime}"))
 }
 
+#[derive(Debug, Clone)]
 pub struct BanditManager {
     pub base_edge: f64,
     pub buckets: HashMap<String, BucketSnapshot>,
@@ -159,30 +160,30 @@ impl BanditManager {
             _ => 0.0,
         };
 
-        b.w_k = (b.w_k + delta).clamp(0.0, 1.0);
+        b.w_k = ((b.w_k + delta).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
 
-        // State transitions with hysteresis
+        // State transitions with hysteresis (+ 1e-9 float boundary guard)
         b.state = match b.state {
             BucketState::SOFT_BAN => {
-                if b.w_k >= 0.65 && b.consecutive_pos_probes >= 2 {
+                if b.w_k + 1e-9 >= 0.65 && b.consecutive_pos_probes >= 2 {
                     BucketState::THROTTLE
                 } else {
                     BucketState::SOFT_BAN
                 }
             }
             BucketState::THROTTLE => {
-                if b.w_k < 0.40 {
+                if b.w_k + 1e-9 < 0.40 {
                     BucketState::SOFT_BAN
-                } else if b.w_k >= 0.70 {
+                } else if b.w_k + 1e-9 >= 0.70 {
                     BucketState::ALLOW
                 } else {
                     BucketState::THROTTLE
                 }
             }
             BucketState::ALLOW => {
-                if b.w_k < 0.40 {
+                if b.w_k + 1e-9 < 0.40 {
                     BucketState::SOFT_BAN
-                } else if b.w_k < 0.70 {
+                } else if b.w_k + 1e-9 < 0.70 {
                     BucketState::THROTTLE
                 } else {
                     BucketState::ALLOW
@@ -704,5 +705,17 @@ mod tests {
         assert!(wd.on_plan_c_settlement_at(true, 110.0, 2_000.0).is_none());
         assert_eq!(wd.consecutive_losses, 0);
         assert!(!wd.kill_switch_active);
+    }
+
+    #[test]
+    fn bandit_float_boundary_rounding_stays_exact() {
+        let mut bm = BanditManager::new(0.01);
+        // 1.0 -> 0.8 -> 0.6 -> 0.4 (in IEEE 754, 0.6 - 0.2 = 0.39999999999999997 without rounding)
+        for _ in 0..3 {
+            bm.apply_attribution("LOW_LATE", "ADVERSE_SELECTION", false);
+        }
+        let b = &bm.buckets["LOW_LATE"];
+        assert!((b.w_k - 0.40).abs() < 1e-12, "expected exact 0.40, got {}", b.w_k);
+        assert_eq!(b.state, BucketState::THROTTLE, "0.40 must stay THROTTLE, not falsely SOFT_BAN");
     }
 }
