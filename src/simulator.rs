@@ -278,8 +278,9 @@ pub fn walk_asks_for_fill_guarded_with_fee(
     let fee_per_share = dynamic_taker_fee_with_rate(vwap, fee_rate);
     let ev_after = net_ev(p_true, vwap, fee_per_share, 0.0);
 
-    // Anti-falling-knife guard #1: never fill below configured price_min band
-    if vwap < price_min {
+    // Anti-falling-knife guard #1: never fill below configured price_min band (1e-9 float tolerance
+    // prevents exact boundary orders like $2.00 / ($2.00 / 0.90) = 0.8999999999999999 false skips)
+    if vwap < price_min - 1e-9 {
         return FillOutcome {
             status: "MISSED_SLIPPAGE".to_string(),
             vwap_price: Some(vwap),
@@ -295,7 +296,7 @@ pub fn walk_asks_for_fill_guarded_with_fee(
     // Anti-falling-knife guard #2: a sudden drop below best_ask_at_sig during 150-250ms flight
     // is toxic-flow repricing, NOT a bargain — reject instead of catching the knife.
     let drop_from_sig = best_ask_at_sig - vwap;
-    if max_adverse_drop > 0.0 && drop_from_sig > max_adverse_drop {
+    if max_adverse_drop > 0.0 && drop_from_sig > max_adverse_drop + 1e-9 {
         return FillOutcome {
             status: "MISSED_SLIPPAGE".to_string(),
             vwap_price: Some(vwap),
@@ -327,7 +328,7 @@ pub fn walk_asks_for_fill_guarded_with_fee(
         };
     }
 
-    if vwap > price_max {
+    if vwap > price_max + 1e-9 {
         return FillOutcome {
             status: "MISSED_SLIPPAGE".to_string(),
             vwap_price: Some(vwap),
@@ -550,6 +551,38 @@ mod tests {
             0.02,
         );
         assert_eq!(out_ok.status, "FILLED");
+    }
+
+    #[test]
+    fn exact_price_band_boundaries_tolerate_float_rounding() {
+        // Reproduces live v12.2 false skips:
+        // $2.00 / ($2.00 / 0.90) = 0.8999999999999999 -> previously rejected as VWAP_BELOW_MIN
+        let asks_min = vec![BookLevel { price: 0.90, size: 100.0 }];
+        let out_min = walk_asks_for_fill_guarded_with_fee(
+            &asks_min, 2.0, 0.90, 0.95, 0.90, 0.96, 0.005, 0.03, 0.04, 0.01,
+        );
+        assert_eq!(out_min.status, "FILLED", "exact $0.90 boundary must fill");
+
+        // $2.00 / ($2.00 / 0.98) = 0.9800000000000001 -> previously rejected as VWAP_ABOVE_CAP
+        let asks_max98 = vec![BookLevel { price: 0.98, size: 100.0 }];
+        let out_max98 = walk_asks_for_fill_guarded_with_fee(
+            &asks_max98, 2.0, 0.98, 0.995, 0.90, 0.98, 0.005, 0.03, 0.04, 0.01,
+        );
+        assert_eq!(out_max98.status, "FILLED", "exact $0.98 boundary must fill");
+
+        // Exact $0.96 v12.4 cap must fill, while $0.97 must still be rejected
+        let asks_max96 = vec![BookLevel { price: 0.96, size: 100.0 }];
+        let out_max96 = walk_asks_for_fill_guarded_with_fee(
+            &asks_max96, 4.0, 0.96, 0.985, 0.90, 0.96, 0.005, 0.03, 0.04, 0.01,
+        );
+        assert_eq!(out_max96.status, "FILLED", "exact $0.96 boundary must fill");
+
+        let asks_above = vec![BookLevel { price: 0.97, size: 100.0 }];
+        let out_above = walk_asks_for_fill_guarded_with_fee(
+            &asks_above, 4.0, 0.96, 0.995, 0.90, 0.96, 0.005, 0.03, 0.04, 0.01,
+        );
+        assert_eq!(out_above.status, "MISSED_SLIPPAGE");
+        assert!(out_above.skip_reason.unwrap().contains("VWAP_ABOVE_CAP"));
     }
 
     #[test]

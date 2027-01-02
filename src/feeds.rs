@@ -319,6 +319,8 @@ pub async fn run_binance_perp_feed(state: AppState) {
                                     "eth"
                                 } else if s_low.starts_with("sol") {
                                     "sol"
+                                } else if s_low.starts_with("xrp") {
+                                    "xrp"
                                 } else {
                                     ""
                                 };

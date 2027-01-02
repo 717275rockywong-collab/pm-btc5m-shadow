@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
 
-pub const STRATEGY_VERSION: &str = "plan-c-v12.3-twap-lock-multi";
+pub const STRATEGY_VERSION: &str = "plan-c-v12.4-twap-lock-4asset";
 /// Empirically verified Chainlink twap-60s lag vs Binance 1s spot (+5s: BTC RMSE $1.22, ETH RMSE $0.0395)
 pub const CHAINLINK_TWAP_LAG_SECS: i64 = 5;
 /// Telemetry clamp for diagnostic CEX-to-Chainlink EMA basis (never applied to same-coord pricing)
 pub const CHAINLINK_BASIS_MAX_CLAMP_USD: f64 = 50.0;
 
-/// Extracts the canonical lowercase asset code (`"eth" | "btc" | "sol"`) from a Polymarket 5m window ID.
+/// Extracts the canonical lowercase asset code (`"eth" | "btc" | "sol" | "xrp"`) from a Polymarket 5m window ID.
 pub fn extract_asset_from_window_id(window_id: &str) -> Option<&'static str> {
     if window_id.starts_with("eth-updown-5m-") {
         Some("eth")
@@ -28,6 +28,8 @@ pub fn extract_asset_from_window_id(window_id: &str) -> Option<&'static str> {
         Some("btc")
     } else if window_id.starts_with("sol-updown-5m-") {
         Some("sol")
+    } else if window_id.starts_with("xrp-updown-5m-") {
+        Some("xrp")
     } else {
         None
     }

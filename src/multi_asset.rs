@@ -114,6 +114,8 @@ pub fn parse_multi_binance_book_ticker(
         "eth"
     } else if stream_lower.starts_with("sol") {
         "sol"
+    } else if stream_lower.starts_with("xrp") {
+        "xrp"
     } else {
         return None;
     };
@@ -972,6 +974,15 @@ mod tests {
         assert!((bid2 - 60.85).abs() < 1e-9);
         assert!((ask2 - 60.86).abs() < 1e-9);
         assert!(ts2.is_none());
+
+        let xrp_usdt = r#"{"stream":"xrpusdt@bookTicker","data":{"s":"XRPUSDT","b":"0.7178","a":"0.7179"}}"#;
+        let (a3, is_usdc3, bid3, ask3, ts3) =
+            parse_multi_binance_book_ticker(xrp_usdt).expect("valid xrpusdt");
+        assert_eq!(a3, "xrp");
+        assert!(!is_usdc3);
+        assert!((bid3 - 0.7178).abs() < 1e-9);
+        assert!((ask3 - 0.7179).abs() < 1e-9);
+        assert!(ts3.is_none());
 
         // Unsupported asset or inverted book fails closed
         assert!(parse_multi_binance_book_ticker(

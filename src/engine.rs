@@ -67,7 +67,7 @@ pub fn cex_reversal_breach(
     spot: f64,
     sigma: f64,
 ) -> Option<(&'static str, f64, f64)> {
-    let s = spot.max(1.0);
+    let s = spot.max(0.01);
     let sig = sigma.max(1e-7);
     let lim_5s = (1.15 * sig * s * 5.0_f64.sqrt()).max(s * 0.00012);
     if adverse_5s > lim_5s {
@@ -437,8 +437,8 @@ fn execute_virtual_fill_locked(
     } else {
         spot_at_fill - sig.spot_s_at_sig
     };
-    let flight_spot_limit = (sig.sigma_ewma * spot_at_fill.max(1.0) * 1.5)
-        .max(spot_at_fill.max(1.0) * 0.00015);
+    let flight_spot_limit = (sig.sigma_ewma * spot_at_fill.max(0.01) * 1.5)
+        .max(spot_at_fill.max(0.01) * 0.00015);
     let divergence_too_wide = if book_healthy {
         mid_now
             .map(|m| (p_cal_at_fill - m).abs() > cfg.max_model_market_divergence)
@@ -1967,7 +1967,7 @@ fn evaluate_asset_taker_locked(
                     edge_confirm_ts.remove(&confirm_key);
                     continue;
                 };
-                if best_ask < cfg.price_min || best_ask > cfg.price_max {
+                if best_ask < cfg.price_min - 1e-9 || best_ask > cfg.price_max + 1e-9 {
                     edge_confirm_ts.remove(&confirm_key);
                     continue;
                 }
@@ -3211,13 +3211,21 @@ mod tests {
         // Sustained 15s reversal (-$4 over 5s, -$16 over 15s) -> blocked on 15s guard
         let b15 = cex_reversal_breach(4.0, 16.0, spot, sigma).expect("expected 15s breach");
         assert_eq!(b15.0, "15s");
+        // Sub-dollar asset (XRP ~$0.72) scales proportionally without inflating threshold to $1.00
+        let xrp_spot = 0.72;
+        let xrp_5s_lim = (1.15 * sigma * xrp_spot * 5.0_f64.sqrt()).max(xrp_spot * 0.00012);
+        assert!(cex_reversal_breach(xrp_5s_lim * 1.10, 0.0, xrp_spot, sigma).is_some());
     }
 
     #[test]
     fn v12_twap_lock_defaults_and_tiered_edge_behavior() {
         let mut cfg = AppConfig::from_env().unwrap();
+        assert_eq!(cfg.ledger_epoch, "v12-4-20270102");
         assert_eq!(cfg.market_asset, "eth");
-        assert_eq!(cfg.extra_market_assets, vec!["btc".to_string(), "sol".to_string()]);
+        assert_eq!(
+            cfg.extra_market_assets,
+            vec!["btc".to_string(), "sol".to_string(), "xrp".to_string()]
+        );
         assert!((cfg.taker_fee_rate - 0.01).abs() < 1e-12);
         assert_eq!(cfg.slug_prefix(), "eth-updown-5m");
         assert_eq!(cfg.coinbase_product(), "ETH-USD");
@@ -3226,17 +3234,17 @@ mod tests {
         assert_eq!(cfg.vol_model, "short_term");
         assert!((cfg.sigma_min - 0.000025).abs() < 1e-12);
         assert_eq!(cfg.market_prior_mode, "logit");
-        assert!((cfg.window_min_secs - 26.0).abs() < 1e-9);
+        assert!((cfg.window_min_secs - 20.0).abs() < 1e-9);
         assert!((cfg.window_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.price_min - 0.90).abs() < 1e-9);
-        assert!((cfg.price_max - 0.98).abs() < 1e-9);
+        assert!((cfg.price_max - 0.96).abs() < 1e-9);
         assert!((cfg.high_price_max_secs - 180.0).abs() < 1e-9);
         assert!((cfg.market_prior_alpha - 1.0).abs() < 1e-9);
         assert!((cfg.base_edge - 0.010).abs() < 1e-9);
         assert!((cfg.pre_twap_min_edge - 0.010).abs() < 1e-9);
         assert!((cfg.value_min_edge - 0.010).abs() < 1e-9);
         assert!((cfg.max_entry_spread - 0.06).abs() < 1e-9);
-        assert!((cfg.entry_confirm_secs - 2.0).abs() < 1e-9);
+        assert!((cfg.entry_confirm_secs - 1.0).abs() < 1e-9);
         assert!((cfg.entry_min_obi - (-0.75)).abs() < 1e-9);
         assert!((cfg.entry_obi_min_depth - 10.0).abs() < 1e-9);
         assert!((cfg.max_ask_drop_2s - 0.20).abs() < 1e-9);

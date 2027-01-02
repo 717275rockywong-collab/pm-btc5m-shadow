@@ -80,6 +80,19 @@ pub fn asset_profile(asset: &str) -> Option<AssetProfile> {
             default_oracle_usd: 0.002,
             default_oracle_bps: 0.35,
         }),
+        "xrp" => Some(AssetProfile {
+            code: "xrp",
+            upper: "XRP",
+            slug_prefix: "xrp-updown-5m",
+            usdt_stream: "xrpusdt@bookTicker",
+            usdc_stream: "xrpusdc@bookTicker",
+            binance_streams: "xrpusdt@bookTicker/xrpusdc@bookTicker",
+            perp_stream: "xrpusdt@bookTicker",
+            coinbase_product: "XRP-USD",
+            default_fee_rate: 0.01,
+            default_oracle_usd: 0.0002,
+            default_oracle_bps: 0.35,
+        }),
         _ => None,
     }
 }
@@ -268,7 +281,7 @@ impl AppConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "v12-twaplock-20270101".to_string());
+            .unwrap_or_else(|| "v12-4-20270102".to_string());
 
         let market_asset = env::var("MARKET_ASSET")
             .ok()
@@ -280,7 +293,8 @@ impl AppConfig {
         let default_oracle_usd = primary_prof.default_oracle_usd;
         let default_oracle_bps = primary_prof.default_oracle_bps;
 
-        let extra_raw = env::var("EXTRA_MARKET_ASSETS").unwrap_or_else(|_| "btc,sol".to_string());
+        let extra_raw =
+            env::var("EXTRA_MARKET_ASSETS").unwrap_or_else(|_| "btc,sol,xrp".to_string());
         let extra_market_assets = parse_extra_market_assets(&extra_raw, &market_asset);
 
         let cfg = Self {
@@ -295,14 +309,14 @@ impl AppConfig {
             extra_market_assets,
             taker_fee_rate: env_parse("TAKER_FEE_RATE", default_fee_rate),
 
-            // v12.3-twap-lock-multi verified window [26, 180]s (2,642 real windows across 12 datasets:
-            // 98.4%-98.5% WR, ROI=+4.80%-4.84%, p=0.0004-0.0007, +12/12 datasets, CALM 7.2h: 27/27-30/30;
-            // excludes T<=25s PolyBolt Chainlink zone)
-            window_min_secs: env_parse("WINDOW_MIN_SECS", 26.0),
+            // v12.4-twap-lock-4asset verified window [20, 180]s & [$0.90, $0.96] band across 3,552 real 5m windows
+            // (16 datasets, ETH+BTC+SOL+XRP: 97.8%-98.4% WR, ROI=+4.94%-+5.71%, p=0.00001-0.00008, maxDD=$4.42-$5.77;
+            // excludes T<=15s hard settlement buffer & lethal 37:1-58:1 skew $0.97-$0.98 tail)
+            window_min_secs: env_parse("WINDOW_MIN_SECS", 20.0),
             window_max_secs: env_parse("WINDOW_MAX_SECS", 180.0),
-            // Model-verified [$0.90, $0.98] band (blind buying loses -1.3% to -1.6%)
+            // Model-verified [$0.90, $0.96] band (caps payoff skew at <=24:1; eliminates $0.97-$0.98 tail losses)
             price_min: env_parse("PRICE_MIN", 0.90),
-            price_max: env_parse("PRICE_MAX", 0.98),
+            price_max: env_parse("PRICE_MAX", 0.96),
 
             // Short-term 10m multi-horizon vol + 0.25 bps calm floor (eliminates calm-session sigma clamping) + Normal CDF
             ewma_lambda: env_parse("EWMA_LAMBDA", 0.96),
@@ -326,7 +340,7 @@ impl AppConfig {
                 })
                 .unwrap_or_else(|| "short_term".to_string()),
             har_rv_floor: env_parse("HAR_RV_FLOOR", false),
-            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps; BTC $2.20 / 0.50bps; SOL $0.002 / 0.35bps
+            // Calibrated ~1.5x RMSE cushion: ETH $0.04 / 0.35bps; BTC $2.20 / 0.50bps; SOL $0.002 / 0.35bps; XRP $0.0002 / 0.35bps
             oracle_noise_usd: env_parse("ORACLE_NOISE_USD", default_oracle_usd),
             oracle_noise_bps: env_parse("ORACLE_NOISE_BPS", default_oracle_bps),
             oracle_noise_bps_unanchored: env_parse("ORACLE_NOISE_BPS_UNANCHORED", default_oracle_bps),
@@ -342,10 +356,10 @@ impl AppConfig {
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| s == "logit" || s == "linear")
                 .unwrap_or_else(|| "logit".to_string()),
-            // Hold-to-settlement [$0.90,$0.98] never pays exit spread -> allow <=6c entry spread (+ 2s persistence + extreme ask-wall OBI gate)
+            // Hold-to-settlement [$0.90,$0.96] never pays exit spread -> allow <=6c entry spread (+ 1s persistence + extreme ask-wall OBI gate)
             max_model_market_divergence: env_parse("MAX_MODEL_MARKET_DIVERGENCE", 0.20),
             max_entry_spread: env_parse("MAX_ENTRY_SPREAD", 0.06),
-            entry_confirm_secs: env_parse("ENTRY_CONFIRM_SECS", 2.0),
+            entry_confirm_secs: env_parse("ENTRY_CONFIRM_SECS", 1.0),
             entry_min_obi: env_parse("ENTRY_MIN_OBI", -0.75),
             entry_obi_min_depth: env_parse("ENTRY_OBI_MIN_DEPTH", 10.0),
             // Relaxed 2s ask-drop cap (20c) so retail liquidity sweeps are not blocked; CEX/Perp guards still stop real falling knives
@@ -463,7 +477,7 @@ impl AppConfig {
             bail!("SHADOW_INITIAL_BANKROLL must be finite and positive");
         }
         if asset_profile(&self.market_asset).is_none() {
-            bail!("MARKET_ASSET must be 'eth', 'btc', or 'sol'");
+            bail!("MARKET_ASSET must be 'eth', 'btc', 'sol', or 'xrp'");
         }
         for ea in &self.extra_market_assets {
             if asset_profile(ea).is_none() {
@@ -914,8 +928,8 @@ mod tests {
     #[test]
     fn multi_asset_config_parsing_and_bucket_cap_invariants() {
         assert_eq!(
-            parse_extra_market_assets("BTC, sol, eth, btc, unknown, none", "eth"),
-            vec!["btc".to_string(), "sol".to_string()]
+            parse_extra_market_assets("BTC, sol, XRP, eth, btc, unknown, none", "eth"),
+            vec!["btc".to_string(), "sol".to_string(), "xrp".to_string()]
         );
         assert!(parse_extra_market_assets("", "eth").is_empty());
         assert!(parse_extra_market_assets("none", "eth").is_empty());
@@ -927,9 +941,21 @@ mod tests {
         let sol = asset_profile("sol").expect("sol profile");
         assert_eq!(sol.slug_prefix, "sol-updown-5m");
         assert!((sol.default_fee_rate - 0.01).abs() < 1e-12);
+        let xrp = asset_profile("xrp").expect("xrp profile");
+        assert_eq!(xrp.slug_prefix, "xrp-updown-5m");
+        assert_eq!(xrp.coinbase_product, "XRP-USD");
+        assert!((xrp.default_fee_rate - 0.01).abs() < 1e-12);
+        assert!((xrp.default_oracle_usd - 0.0002).abs() < 1e-12);
 
         let mut cfg = AppConfig::from_env().expect("default config valid");
-        assert_eq!(cfg.extra_market_assets, vec!["btc".to_string(), "sol".to_string()]);
+        assert_eq!(
+            cfg.extra_market_assets,
+            vec!["btc".to_string(), "sol".to_string(), "xrp".to_string()]
+        );
+        assert_eq!(cfg.ledger_epoch, "v12-4-20270102");
+        assert!((cfg.price_max - 0.96).abs() < 1e-12);
+        assert!((cfg.window_min_secs - 20.0).abs() < 1e-12);
+        assert!((cfg.entry_confirm_secs - 1.0).abs() < 1e-12);
         // Bucket cap below per-trade cap must fail invariant
         cfg.max_bucket_exposure_pct = 0.015;
         assert!(cfg.validate_invariants().is_err());

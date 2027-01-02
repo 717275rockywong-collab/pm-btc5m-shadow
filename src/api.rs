@@ -418,7 +418,7 @@ async function refresh(){
   const modeEl = document.getElementById('mode');
   modeEl.textContent = d.mode || 'SHADOW_READ_ONLY';
   modeEl.className = `badge ${d.mode === 'LIVE_ARMED' ? 'fail' : d.mode === 'LIVE_DISARMED' ? 'warn' : 'pass'}`;
-  document.getElementById('title').textContent = `Polymarket ${assetGroup} 5m 執行監控（${d.strategy_version || 'v12.3'} · Fee ${feePct}%${makerState}）`;
+  document.getElementById('title').textContent = `Polymarket ${assetGroup} 5m 執行監控（${d.strategy_version || 'v12.4'} · Fee ${feePct}%${makerState}）`;
   const el = d.execution_latency;
   const rttTxt = el && el.probe && el.probe.ewma_rtt_ms != null ? `${el.probe.ewma_rtt_ms.toFixed(0)}ms (${el.probe.status})` : (el && el.probe ? el.probe.status : '--');
   const simLatTxt = el && el.sample_count > 0 ? `p50=${el.p50_ms}ms p95=${el.p95_ms}ms` : '--';

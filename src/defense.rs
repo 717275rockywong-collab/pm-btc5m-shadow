@@ -233,7 +233,7 @@ pub fn classify_attribution_vol(
     spot_at_fill: f64,
     sigma_1s: f64,
 ) -> (&'static str, bool) {
-    let spot = spot_at_fill.max(1.0);
+    let spot = spot_at_fill.max(0.01);
     let sig = sigma_1s.max(0.000035);
     let thresh_3s = (sig * 3.0_f64.sqrt() * spot * 1.3)
         .max(spread_at_fill * 2.0)
